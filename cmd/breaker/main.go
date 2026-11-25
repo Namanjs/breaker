@@ -6,14 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Namanjs/breaker/internal/config"
 	"github.com/Namanjs/breaker/internal/db"
 	"github.com/Namanjs/breaker/internal/flagsmith"
+	"github.com/Namanjs/breaker/internal/mcp"
 	"github.com/Namanjs/breaker/internal/seed"
 )
 
@@ -56,11 +61,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	case "serve", "store-mcp":
-		if _, err := config.Load(); err != nil {
+		if len(args) != 1 {
+			fmt.Fprintf(stderr, "breaker %s: unexpected arguments\n\n%s", args[0], usage)
+			return 2
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := runServerCommand(ctx, args[0]); err != nil {
 			fmt.Fprintf(stderr, "breaker %s: %v\n", args[0], err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "breaker %s will be wired in a later milestone.\n", args[0])
 		return 0
 	default:
 		fmt.Fprintf(stderr, "breaker: unknown command %q\n\n%s", args[0], usage)
@@ -115,4 +125,103 @@ func runSetupCommand(ctx context.Context, command string, dbOnly bool, stdout io
 		return errors.Join(err, report.Encode(result))
 	}
 	return report.Encode(result)
+}
+
+func runServerCommand(ctx context.Context, command string) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	if command == "serve" {
+		if err := cfg.RequireFlagsmithServerKey(); err != nil {
+			return err
+		}
+	}
+
+	store, err := db.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		return err
+	}
+	if command == "store-mcp" {
+		err := mcp.RunStoreServer(ctx, store)
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
+		return err
+	}
+	return serve(ctx, cfg, store)
+}
+
+func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) {
+	startup, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	edge := flagsmith.NewEdgeClient(cfg.FlagsmithEdgeURL, cfg.FlagsmithServerKey)
+	var resolver mcp.TraitResolver = mcp.HeaderAndArgResolver{}
+	if strings.TrimSpace(cfg.UpstreamCmd) == "" {
+		resolver = mcp.CompositeTraitResolver{resolver, mcp.OrderTraitResolver{Store: store}}
+	}
+	gateway, err := mcp.NewGateway(startup, cfg, store, edge, resolver, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, gateway.Close()) }()
+
+	poller := mcp.NewPoller(gateway, 0)
+	defer poller.Close()
+	if err := poller.SyncNow(startup); err != nil {
+		return fmt.Errorf("initial Flagsmith sync: %w", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", gateway.HTTPHandler())
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /api/flagsmith/state", func(w http.ResponseWriter, r *http.Request) {
+		_, doc, err := edge.FetchEnvironmentDocument(r.Context())
+		if err != nil {
+			slog.Warn("fetch Flagsmith state", "error", err)
+			http.Error(w, "Flagsmith state unavailable", http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, doc.Summary())
+	})
+	mux.HandleFunc("GET /api/traces", func(w http.ResponseWriter, r *http.Request) {
+		runs, err := store.ListRunsWithCalls(r.Context(), r.URL.Query().Get("source"))
+		if err != nil {
+			slog.Error("list traces", "error", err)
+			http.Error(w, "traces unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, runs)
+	})
+
+	server := &http.Server{
+		Addr: fmt.Sprintf("127.0.0.1:%d", cfg.Port), Handler: mux, ReadHeaderTimeout: 5 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.ListenAndServe() }()
+	select {
+	case err := <-serverDone:
+		return err
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdown); err != nil {
+			return errors.Join(err, server.Close())
+		}
+		return nil
+	}
+}
+
+func writeJSON(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		slog.Warn("write HTTP response", "error", err)
+	}
 }

@@ -236,3 +236,36 @@ func (s *Store) DeleteSeededRuns(ctx context.Context) error {
 	_, err := s.executor().Exec(ctx, "DELETE FROM agent_runs WHERE source = 'seeded'")
 	return err
 }
+
+// RecordRunToolCall serializes gateway calls within a run so the budget check
+// and step allocation see every previously recorded call.
+func (s *Store) RecordRunToolCall(ctx context.Context, run AgentRun, call *ToolCall, execute func(recorded int) error) error {
+	return pgx.BeginFunc(ctx, s.executor(), func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO agent_runs (run_id, source, ticket_id, order_id, customer_tier, customer_message, status)
+			VALUES ($1, 'live', $2, $3, $4, '', 'running') ON CONFLICT (run_id) DO NOTHING`,
+			run.RunID, run.TicketID, run.OrderID, run.CustomerTier)
+		if err != nil {
+			return err
+		}
+		var lockedRunID string
+		err = tx.QueryRow(ctx, "SELECT run_id FROM agent_runs WHERE run_id = $1 FOR UPDATE", run.RunID).Scan(&lockedRunID)
+		if err != nil {
+			return err
+		}
+		var count int
+		err = tx.QueryRow(ctx, `
+			SELECT COUNT(*), COALESCE(MAX(step_index), 0) + 1 FROM tool_calls WHERE run_id = $1`,
+			run.RunID).Scan(&count, &call.StepIndex)
+		if err != nil {
+			return err
+		}
+		if err := execute(count); err != nil {
+			return err
+		}
+		call.RunID = run.RunID
+		store := &Store{pool: s.pool, tx: tx}
+		call.ID, err = store.InsertToolCall(ctx, *call)
+		return err
+	})
+}
