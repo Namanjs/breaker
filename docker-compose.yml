@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: breaker
+      POSTGRES_PASSWORD: breaker
+      POSTGRES_DB: breaker
+    ports:
+      - "5439:5432"
+    volumes:
+      - breaker_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "breaker", "-d", "breaker"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  breaker_pgdata:

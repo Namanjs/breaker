@@ -1,0 +1,122 @@
+package config
+
+import (
+	"os"
+	"testing"
+)
+
+func clearConfigEnv(t *testing.T) {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	for _, name := range []string{
+		"DATABASE_URL", "PORT", "FLAGSMITH_SERVER_KEY", "FLAGSMITH_ORG_API_KEY",
+		"FLAGSMITH_EDGE_URL", "FLAGSMITH_API_URL", "UPSTREAM_CMD", "GEMINI_API_KEY",
+		"LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL",
+		"COPILOT_LLM_BASE_URL", "COPILOT_LLM_API_KEY", "COPILOT_LLM_MODEL",
+		"SUPPORT_LLM_BASE_URL", "SUPPORT_LLM_API_KEY", "SUPPORT_LLM_MODEL",
+	} {
+		t.Setenv(name, "")
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestLoadDefaults(t *testing.T) {
+	clearConfigEnv(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := Config{
+		DatabaseURL:       "postgres://breaker:breaker@localhost:5439/breaker?sslmode=disable",
+		Port:              3001,
+		FlagsmithEdgeURL:  "https://edge.api.flagsmith.com/api/v1",
+		FlagsmithAPIURL:   "https://api.flagsmith.com/api/v1",
+		LLMBaseURL:        "https://generativelanguage.googleapis.com/v1beta/openai",
+		LLMModel:          "gemini-2.5-flash",
+		CopilotLLMBaseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+		CopilotLLMModel:   "gemini-2.5-flash",
+		SupportLLMBaseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+		SupportLLMModel:   "gemini-2.5-flash-lite",
+	}
+	if got != want {
+		t.Fatalf("Load() = %+v, want %+v", got, want)
+	}
+	if got.RequireFlagsmithServerKey() == nil || got.RequireFlagsmithOrgKey() == nil || got.RequireLLMKey() == nil {
+		t.Fatal("expected validation to require missing API keys")
+	}
+}
+
+func TestLoadOverrides(t *testing.T) {
+	clearConfigEnv(t)
+	dotenv := `PORT=4000
+FLAGSMITH_SERVER_KEY=ser.example
+FLAGSMITH_ORG_API_KEY=org-example
+GEMINI_API_KEY=gemini-example
+`
+	if err := os.WriteFile(".env", []byte(dotenv), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PORT", "8080")
+	t.Setenv("DATABASE_URL", "postgres://example/test")
+	t.Setenv("FLAGSMITH_EDGE_URL", "https://edge.example/api/v1")
+	t.Setenv("FLAGSMITH_API_URL", "https://management.example/api/v1")
+	t.Setenv("UPSTREAM_CMD", "breaker store-mcp")
+	t.Setenv("LLM_BASE_URL", "https://llm.example/v1")
+	t.Setenv("LLM_MODEL", "default-model")
+	t.Setenv("COPILOT_LLM_API_KEY", "copilot-example")
+	t.Setenv("SUPPORT_LLM_BASE_URL", "https://support.example/v1")
+	t.Setenv("SUPPORT_LLM_MODEL", "support-model")
+
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Config{
+		DatabaseURL:        "postgres://example/test",
+		Port:               8080,
+		FlagsmithServerKey: "ser.example",
+		FlagsmithOrgAPIKey: "org-example",
+		FlagsmithEdgeURL:   "https://edge.example/api/v1",
+		FlagsmithAPIURL:    "https://management.example/api/v1",
+		UpstreamCmd:        "breaker store-mcp",
+		LLMBaseURL:         "https://llm.example/v1",
+		LLMAPIKey:          "gemini-example",
+		LLMModel:           "default-model",
+		CopilotLLMBaseURL:  "https://llm.example/v1",
+		CopilotLLMAPIKey:   "copilot-example",
+		CopilotLLMModel:    "default-model",
+		SupportLLMBaseURL:  "https://support.example/v1",
+		SupportLLMAPIKey:   "gemini-example",
+		SupportLLMModel:    "support-model",
+	}
+	if got != want {
+		t.Fatalf("Load() = %+v, want %+v", got, want)
+	}
+	for _, validate := range []func() error{got.RequireFlagsmithServerKey, got.RequireFlagsmithOrgKey, got.RequireLLMKey} {
+		if err := validate(); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestRequireLLMKeyPerRoute(t *testing.T) {
+	cfg := Config{CopilotLLMAPIKey: "copilot-example"}
+	if cfg.RequireLLMKey() == nil {
+		t.Fatal("expected an error for the missing support key")
+	}
+	cfg.SupportLLMAPIKey = "support-example"
+	if err := cfg.RequireLLMKey(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadRejectsInvalidPort(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("PORT", "65536")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load() accepted an invalid port")
+	}
+}
