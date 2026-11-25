@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -14,6 +15,7 @@ var schema string
 
 type Store struct {
 	pool *pgxpool.Pool
+	tx   pgx.Tx
 }
 
 func New(ctx context.Context, databaseURL string) (*Store, error) {
@@ -45,4 +47,28 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return fmt.Errorf("migrate database: %w", err)
 	}
 	return nil
+}
+
+type executor interface {
+	Begin(context.Context) (pgx.Tx, error)
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func (s *Store) executor() executor {
+	if s.tx != nil {
+		return s.tx
+	}
+	return s.pool
+}
+
+// WithSeedTransaction serializes demo seed/reset operations and commits their writes together.
+func (s *Store) WithSeedTransaction(ctx context.Context, fn func(*Store) error) error {
+	return pgx.BeginFunc(ctx, s.executor(), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('breaker.demo_seed'))"); err != nil {
+			return err
+		}
+		return fn(&Store{pool: s.pool, tx: tx})
+	})
 }

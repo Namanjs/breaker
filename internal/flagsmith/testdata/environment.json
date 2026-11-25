@@ -1,0 +1,63 @@
+{
+  "id": 17,
+  "name": "Production",
+  "api_key": "fixture-environment-key",
+  "updated_at": "2026-11-25T10:00:00Z",
+  "unknown_field": {"keep": [1, 2]},
+  "project": {
+    "id": 23,
+    "name": "Breaker",
+    "hide_disabled_flags": false,
+    "organisation": {"id": 1, "name": "Breaker", "stop_serving_flags": false},
+    "segments": [
+      {
+        "id": 31,
+        "name": "vip_customers",
+        "rules": [{"type": "ALL", "rules": [{"type": "ANY", "conditions": [
+          {"operator": "EQUAL", "property_": "customer_tier", "value": "vip"}
+        ]}]}],
+        "feature_states": [
+          {
+            "django_id": 205,
+            "enabled": true,
+            "feature": {"id": 105, "name": "policy_issue_refund", "type": "STANDARD"},
+            "feature_segment": {"priority": 0},
+            "feature_state_value": "{\"max_refund_amount\":250,\"fallback_message\":\"VIP refunds over $250 require expedited human billing approval.\"}"
+          }
+        ]
+      },
+      {
+        "id": 32,
+        "name": "standard_customers",
+        "rules": [{"type": "ALL", "rules": [{"type": "ANY", "conditions": [
+          {"operator": "EQUAL", "property_": "customer_tier", "value": "standard"}
+        ]}]}],
+        "feature_states": []
+      },
+      {
+        "id": 33,
+        "name": "rollout_20_pct",
+        "rules": [{"type": "ALL", "rules": [{"type": "ANY", "conditions": [
+          {"operator": "PERCENTAGE_SPLIT", "property_": null, "value": "20"}
+        ]}]}],
+        "feature_states": [{
+          "django_id": 204,
+          "enabled": true,
+          "feature": {"id": 104, "name": "tool_cancel_order", "type": "STANDARD"},
+          "feature_segment": {"priority": 0},
+          "feature_state_value": null
+        }]
+      }
+    ]
+  },
+  "feature_states": [
+    {"django_id": 104, "enabled": false, "feature": {"id": 104, "name": "tool_cancel_order", "type": "STANDARD"}, "feature_state_value": null},
+    {
+      "django_id": 105,
+      "enabled": true,
+      "feature": {"id": 105, "name": "policy_issue_refund", "type": "STANDARD"},
+      "feature_state_value": "{\"max_refund_amount\":500,\"fallback_message\":\"Refund exceeds automated cap. Escalate to billing-support.\"}"
+    }
+  ],
+  "identity_overrides": []
+}

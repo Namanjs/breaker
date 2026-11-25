@@ -74,15 +74,23 @@ const deploymentColumns = `id, prompt, summary, rationale, ops_json, before_snap
 	status, created_at, rolled_back_at`
 
 func (s *Store) UpsertOrder(ctx context.Context, order Order) error {
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO orders (`+orderColumns+`) VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (order_id) DO UPDATE SET
+	return s.insertOrder(ctx, order, `DO UPDATE SET
 			customer_name = EXCLUDED.customer_name,
 			customer_tier = EXCLUDED.customer_tier,
 			item_name = EXCLUDED.item_name,
 			amount = EXCLUDED.amount,
 			status = EXCLUDED.status,
-			refunded_amount = EXCLUDED.refunded_amount`,
+			refunded_amount = EXCLUDED.refunded_amount`)
+}
+
+func (s *Store) InsertOrderIfMissing(ctx context.Context, order Order) error {
+	return s.insertOrder(ctx, order, "DO NOTHING")
+}
+
+func (s *Store) insertOrder(ctx context.Context, order Order, onConflict string) error {
+	_, err := s.executor().Exec(ctx, `
+		INSERT INTO orders (`+orderColumns+`) VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (order_id) `+onConflict,
 		order.OrderID, order.CustomerName, order.CustomerTier, order.ItemName, order.Amount, order.Status, order.RefundedAmount)
 	return err
 }
@@ -120,7 +128,7 @@ func (s *Store) UpsertAgentRun(ctx context.Context, run AgentRun) error {
 	if !run.CreatedAt.IsZero() {
 		createdAt = &run.CreatedAt
 	}
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.executor().Exec(ctx, `
 		INSERT INTO agent_runs (`+runColumns+`) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, NOW()))
 		ON CONFLICT (run_id) DO UPDATE SET
 			source = EXCLUDED.source,
@@ -135,7 +143,7 @@ func (s *Store) UpsertAgentRun(ctx context.Context, run AgentRun) error {
 }
 
 func (s *Store) UpdateAgentRun(ctx context.Context, runID string, finalReply *string, status string) error {
-	result, err := s.pool.Exec(ctx, "UPDATE agent_runs SET final_reply = $2, status = $3 WHERE run_id = $1", runID, finalReply, status)
+	result, err := s.executor().Exec(ctx, "UPDATE agent_runs SET final_reply = $2, status = $3 WHERE run_id = $1", runID, finalReply, status)
 	if err == nil && result.RowsAffected() == 0 {
 		return pgx.ErrNoRows
 	}
@@ -144,7 +152,7 @@ func (s *Store) UpdateAgentRun(ctx context.Context, runID string, finalReply *st
 
 func (s *Store) InsertToolCall(ctx context.Context, call ToolCall) (int64, error) {
 	var id int64
-	err := s.pool.QueryRow(ctx, `
+	err := s.executor().QueryRow(ctx, `
 		INSERT INTO tool_calls (
 			run_id, step_index, tool_name, arguments_json, resolved_traits_json, decision,
 			block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json
@@ -173,13 +181,13 @@ func (s *Store) GetToolCall(ctx context.Context, id int64) (ToolCall, error) {
 }
 
 func (s *Store) DeleteLiveRuns(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, "DELETE FROM agent_runs WHERE source = 'live'")
+	_, err := s.executor().Exec(ctx, "DELETE FROM agent_runs WHERE source = 'live'")
 	return err
 }
 
 func (s *Store) InsertPolicyDeployment(ctx context.Context, deployment PolicyDeployment) (int64, error) {
 	var id int64
-	err := s.pool.QueryRow(ctx, `
+	err := s.executor().QueryRow(ctx, `
 		INSERT INTO policy_deployments (
 			prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json, status, rolled_back_at
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -197,7 +205,7 @@ func (s *Store) GetPolicyDeployment(ctx context.Context, id int64) (PolicyDeploy
 }
 
 func (s *Store) MarkDeploymentRolledBack(ctx context.Context, id int64) error {
-	result, err := s.pool.Exec(ctx, `
+	result, err := s.executor().Exec(ctx, `
 		UPDATE policy_deployments
 		SET status = 'rolled_back', rolled_back_at = COALESCE(rolled_back_at, NOW())
 		WHERE id = $1`, id)
@@ -208,7 +216,7 @@ func (s *Store) MarkDeploymentRolledBack(ctx context.Context, id int64) error {
 }
 
 func queryOne[T any](ctx context.Context, s *Store, sql string, args ...any) (T, error) {
-	rows, err := s.pool.Query(ctx, sql, args...)
+	rows, err := s.executor().Query(ctx, sql, args...)
 	if err != nil {
 		var zero T
 		return zero, err
@@ -217,9 +225,14 @@ func queryOne[T any](ctx context.Context, s *Store, sql string, args ...any) (T,
 }
 
 func queryMany[T any](ctx context.Context, s *Store, sql string, args ...any) ([]T, error) {
-	rows, err := s.pool.Query(ctx, sql, args...)
+	rows, err := s.executor().Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowToStructByName[T])
+}
+
+func (s *Store) DeleteSeededRuns(ctx context.Context) error {
+	_, err := s.executor().Exec(ctx, "DELETE FROM agent_runs WHERE source = 'seeded'")
+	return err
 }

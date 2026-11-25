@@ -1,0 +1,185 @@
+package flagsmith
+
+import (
+	"context"
+	"fmt"
+)
+
+const (
+	refundTool      = "tool_issue_refund"
+	refundPolicy    = "policy_issue_refund"
+	cancelTool      = "tool_cancel_order"
+	vipSegment      = "vip_customers"
+	standardSegment = "standard_customers"
+	rolloutSegment  = "rollout_20_pct"
+)
+
+func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*EnvironmentSummary, error) {
+	_, doc, err := m.edge.FetchEnvironmentDocument(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("discover Flagsmith environment: %w", err)
+	}
+	projectID, envID, envKey := doc.Project.ID, doc.ID, doc.APIKey
+
+	segmentIDs := make(map[string]int)
+	for _, segment := range []struct{ name, operator, property, value string }{
+		{vipSegment, "EQUAL", "customer_tier", "vip"},
+		{standardSegment, "EQUAL", "customer_tier", "standard"},
+		{rolloutSegment, "PERCENTAGE_SPLIT", "", "20"},
+		{"prod_env", "EQUAL", "env", "prod"},
+	} {
+		id, err := m.EnsureSegment(ctx, projectID, segment.name, segment.operator, segment.property, segment.value)
+		if err != nil {
+			return nil, err
+		}
+		segmentIDs[segment.name] = id
+	}
+
+	defaultRefund := `{"max_refund_amount":500,"fallback_message":"Refund exceeds automated cap. Escalate to billing-support."}`
+	vipRefund := `{"max_refund_amount":250,"fallback_message":"VIP refunds over $250 require expedited human billing approval."}`
+	guardrails := `{"max_actions_per_run":6}`
+	defaults := []struct {
+		name    string
+		enabled bool
+		value   *string
+	}{
+		{"tool_lookup_order", true, nil},
+		{"tool_send_reply", true, nil},
+		{refundTool, true, nil},
+		{cancelTool, false, nil},
+		{refundPolicy, true, &defaultRefund},
+		{"agent_guardrails", true, &guardrails},
+	}
+	featureIDs := make(map[string]int)
+	for _, flag := range defaults {
+		id, err := m.EnsureFeature(ctx, projectID, envKey, flag.name, flag.enabled, flag.value)
+		if err != nil {
+			return nil, err
+		}
+		featureIDs[flag.name] = id
+	}
+
+	killSwitchOverrides, err := m.listFeatureSegments(ctx, envID, featureIDs[refundTool])
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range killSwitchOverrides {
+		if err := m.deleteFeatureSegment(ctx, item.ID); err != nil {
+			return nil, err
+		}
+	}
+	if err := m.RemoveSegmentOverride(ctx, envID, featureIDs[refundPolicy], segmentIDs[standardSegment]); err != nil {
+		return nil, err
+	}
+	overrides := []struct {
+		feature string
+		segment string
+		value   *string
+	}{
+		{cancelTool, rolloutSegment, nil},
+		{refundPolicy, vipSegment, &vipRefund},
+	}
+	for _, override := range overrides {
+		err := m.upsertSegmentOverride(ctx, envID, featureIDs[override.feature], segmentIDs[override.segment], 0, true, override.value)
+		if err != nil {
+			return nil, fmt.Errorf("set %s override on %s: %w", override.feature, override.segment, err)
+		}
+	}
+
+	// A changed timestamp can represent an intermediate write. Wait for Edge
+	// to show the entire baseline, which also supports a no-op second setup.
+	_, synced, err := m.edge.waitForDocument(ctx, 0, func(doc *EnvironmentDocument) bool {
+		summary := doc.Summary()
+		for _, flag := range defaults {
+			actual, ok := summary.Flags[flag.name]
+			if !ok || !matchesFlag(actual, flag.enabled, flag.value) {
+				return false
+			}
+		}
+		matchedSegments := 0
+		for _, segment := range summary.Segments {
+			if id, exists := segmentIDs[segment.Name]; exists && id == segment.ID {
+				matchedSegments++
+			}
+		}
+		if matchedSegments != len(segmentIDs) {
+			return false
+		}
+		matchedOverrides := 0
+		for _, actual := range summary.Overrides {
+			if actual.FeatureName == refundTool || (actual.FeatureName == refundPolicy && actual.SegmentName == standardSegment) {
+				return false
+			}
+			for _, expected := range overrides {
+				if actual.FeatureName == expected.feature && actual.SegmentName == expected.segment &&
+					actual.Priority == 0 && matchesFlag(actual.FlagEval, true, expected.value) {
+					matchedOverrides++
+				}
+			}
+		}
+		return matchedOverrides == len(overrides)
+	})
+	if synced == nil {
+		return nil, err
+	}
+	return synced.Summary(), err
+}
+
+func matchesFlag(flag FlagEval, enabled bool, value *string) bool {
+	if flag.Enabled != enabled {
+		return false
+	}
+	if value == nil {
+		return flag.Value == nil
+	}
+	actual, ok := flag.Value.(string)
+	return ok && actual == *value
+}
+
+type VerifyReport struct {
+	ProjectID              int         `json:"project_id"`
+	EnvironmentID          int         `json:"environment_id"`
+	EnvironmentAPIKey      string      `json:"-"`
+	UpdatedAt              string      `json:"updated_at"`
+	FlagCount              int         `json:"flag_count"`
+	SegmentCount           int         `json:"segment_count"`
+	EdgeEvaluation         *EvalResult `json:"edge_evaluation"`
+	OfflineEvaluation      *EvalResult `json:"offline_evaluation"`
+	ManagementFeatureCount int         `json:"management_feature_count"`
+	ManagementSegmentCount int         `json:"management_segment_count"`
+}
+
+func (m *ManagementClient) VerifyLive(ctx context.Context) (*VerifyReport, error) {
+	raw, doc, err := m.edge.FetchEnvironmentDocument(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("discover Flagsmith environment: %w", err)
+	}
+	const identifier = "breaker-verify:smoke-1"
+	traits := map[string]any{"agent_id": "support-bot", "env": "prod", "customer_tier": "vip"}
+	remote, err := m.edge.EvaluateIdentity(ctx, identifier, traits)
+	if err != nil {
+		return nil, fmt.Errorf("Edge identity evaluation: %w", err)
+	}
+	features, err := listManagement[Feature](ctx, m, projectPath(doc.Project.ID, "features"))
+	if err != nil {
+		return nil, fmt.Errorf("verify Management API feature access: %w", err)
+	}
+	segments, err := listManagement[SegmentSummary](ctx, m, projectPath(doc.Project.ID, "segments"))
+	if err != nil {
+		return nil, fmt.Errorf("verify Management API segment access: %w", err)
+	}
+	client, err := NewOfflineClient(raw)
+	if err != nil {
+		return nil, err
+	}
+	defer client.Close(ctx)
+	local, err := EvaluateOffline(ctx, client, identifier, traits)
+	if err != nil {
+		return nil, fmt.Errorf("SDK offline identity evaluation: %w", err)
+	}
+	return &VerifyReport{
+		ProjectID: doc.Project.ID, EnvironmentID: doc.ID, EnvironmentAPIKey: doc.APIKey, UpdatedAt: doc.UpdatedAt,
+		FlagCount: len(doc.FeatureStates), SegmentCount: len(doc.Project.Segments),
+		EdgeEvaluation: remote, OfflineEvaluation: local, ManagementFeatureCount: len(features), ManagementSegmentCount: len(segments),
+	}, nil
+}
