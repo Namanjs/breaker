@@ -97,12 +97,6 @@ function CallTimelineRow({
             blockReason={call.block_reason}
             compact
           />
-          {call.matched_flag && (
-            <code className="call-flag-name">
-              {call.matched_flag}
-              {call.matched_segment ? ` · ${call.matched_segment}` : ''}
-            </code>
-          )}
           {isWriteTool && (
             <button
               type="button"
@@ -121,19 +115,27 @@ function CallTimelineRow({
       )}
 
       <div className="timeline-inspect">
-        <button
-          type="button"
-          className="disclosure-btn"
-          aria-expanded={inspectOpen}
-          onClick={() => setInspectOpen(open => !open)}
-        >
-          <ChevronRight
-            size={14}
-            strokeWidth={1.5}
-            className={`disclosure-chevron ${inspectOpen ? 'is-open' : ''}`}
-          />
-          <span>{inspectOpen ? 'Hide request & response' : 'Show request & response'}</span>
-        </button>
+        <div className="timeline-inspect-bar">
+          <button
+            type="button"
+            className="disclosure-btn"
+            aria-expanded={inspectOpen}
+            onClick={() => setInspectOpen(open => !open)}
+          >
+            <ChevronRight
+              size={14}
+              strokeWidth={1.5}
+              className={`disclosure-chevron ${inspectOpen ? 'is-open' : ''}`}
+            />
+            <span>{inspectOpen ? 'Hide request & response' : 'Show request & response'}</span>
+          </button>
+          {call.matched_flag && (
+            <code className="call-flag-name">
+              {call.matched_flag}
+              {call.matched_segment ? ` · ${call.matched_segment}` : ''}
+            </code>
+          )}
+        </div>
 
         {inspectOpen && (
           <div className="inspect-payload">

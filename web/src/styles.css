@@ -927,6 +927,18 @@
     color: var(--text-2);
   }
 
+  .call-arg.tone-text-block {
+    color: var(--block);
+    font-weight: 500;
+  }
+
+  .timeline-inspect-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+  }
+
   .timeline-right {
     display: flex;
     align-items: center;
@@ -1892,7 +1904,7 @@
 
   .split-bar-row {
     display: grid;
-    grid-template-columns: 76px 1fr 164px;
+    grid-template-columns: 76px 1fr minmax(200px, auto);
     align-items: center;
     gap: 14px;
   }
@@ -1912,7 +1924,6 @@
 
   .stacked-seg {
     height: 100%;
-    transition: width 220ms var(--ease);
   }
 
   .stacked-empty {
@@ -1968,7 +1979,6 @@
     display: block;
     height: 100%;
     background: var(--text);
-    transition: width 160ms var(--ease);
   }
 
   /* Comparison table */
@@ -2038,6 +2048,14 @@
     font-size: 16px;
     font-weight: 600;
     color: var(--text);
+  }
+
+  .compare-primary.tone-text-allow {
+    color: var(--allow);
+  }
+
+  .compare-primary.text-secondary {
+    color: var(--text-2);
   }
 
   .compare-sub {

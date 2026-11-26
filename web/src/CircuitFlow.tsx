@@ -257,9 +257,9 @@ export function CircuitFlow({
             className={`call-packet ${callBlocked ? 'is-blocked' : 'is-allowed'}`}
           >
             <rect
-              x="-72"
+              x="-88"
               y="-13"
-              width="144"
+              width="176"
               height="24"
               rx="12"
               fill="#171A1F"
@@ -267,20 +267,20 @@ export function CircuitFlow({
               strokeWidth="1.25"
             />
             <circle
-              cx="-58"
+              cx="-74"
               cy="-1"
               r="3"
               fill={callBlocked ? 'var(--block)' : 'var(--allow)'}
             />
             <text
-              x="6"
+              x="-64"
               y="3"
-              textAnchor="middle"
+              textAnchor="start"
               fill="var(--text)"
               fontSize="11"
               fontFamily="var(--font-mono)"
             >
-              {packetLabel.length > 20 ? `${packetLabel.slice(0, 19)}…` : packetLabel}
+              {packetLabel.length > 21 ? `${packetLabel.slice(0, 20)}…` : packetLabel}
             </text>
           </g>
         )}
