@@ -168,44 +168,83 @@ export function CircuitFlow({
         {/* Agent (120) -> Breaker left terminal (368) */}
         <line
           x1="136"
-          y1="64"
+          y1="66"
           x2="366"
-          y2="64"
+          y2="66"
           stroke={leftWireTone}
           strokeWidth="2"
           strokeLinecap="round"
           className="wire-seg"
         />
+        {callAllowed && !switchOpen && (
+          <line
+            x1="136"
+            y1="66"
+            x2="366"
+            y2="66"
+            stroke="rgba(255,255,255,0.45)"
+            strokeWidth="1.5"
+            strokeDasharray="3 15"
+            strokeLinecap="round"
+            className="wire-current"
+          />
+        )}
 
         {/* Breaker right terminal (434) -> Flagsmith (680) */}
         <line
           x1="434"
-          y1="64"
+          y1="66"
           x2="664"
-          y2="64"
+          y2="66"
           stroke={rightWireTone}
           strokeWidth="2"
           strokeLinecap="round"
           strokeDasharray={switchOpen ? '5 6' : undefined}
           className="wire-seg"
         />
+        {callAllowed && !switchOpen && (
+          <line
+            x1="434"
+            y1="66"
+            x2="664"
+            y2="66"
+            stroke="rgba(255,255,255,0.45)"
+            strokeWidth="1.5"
+            strokeDasharray="3 15"
+            strokeLinecap="round"
+            className="wire-current"
+          />
+        )}
 
         {/* Flagsmith (680) -> Tools (960) */}
         <line
           x1="696"
-          y1="64"
+          y1="66"
           x2="944"
-          y2="64"
+          y2="66"
           stroke={rightWireTone}
           strokeWidth="2"
           strokeLinecap="round"
           strokeDasharray={switchOpen ? '5 6' : undefined}
           className="wire-seg"
         />
+        {callAllowed && !switchOpen && (
+          <line
+            x1="696"
+            y1="66"
+            x2="944"
+            y2="66"
+            stroke="rgba(255,255,255,0.45)"
+            strokeWidth="1.5"
+            strokeDasharray="3 15"
+            strokeLinecap="round"
+            className="wire-current"
+          />
+        )}
 
         {/* Policy signal link from Flagsmith down and over to Breaker switch */}
         <path
-          d="M 680 80 L 680 106 L 400 106 L 400 84"
+          d="M 680 82 L 680 108 L 400 108 L 400 86"
           fill="none"
           stroke={syncPulse ? 'var(--text)' : 'var(--line)'}
           strokeWidth="1.25"
@@ -213,18 +252,40 @@ export function CircuitFlow({
           className="wire-seg"
         />
 
+        {/* Quiet instrument tags */}
+        <text
+          x="400"
+          y="96"
+          textAnchor="middle"
+          fill="var(--text-3)"
+          fontSize="10.5"
+          fontFamily="var(--font-mono)"
+        >
+          /mcp
+        </text>
+        <text
+          x="680"
+          y="42"
+          textAnchor="middle"
+          fill="var(--text-3)"
+          fontSize="10.5"
+          fontFamily="var(--font-mono)"
+        >
+          edge
+        </text>
+
         {/* Escalation return path from Breaker back to Agent when blocked */}
         {callBlocked && activeCall && (
           <g className="escalation-path">
             <path
-              d="M 372 78 C 330 112, 180 112, 134 78"
+              d="M 372 80 C 330 114, 180 114, 134 80"
               fill="none"
               stroke="var(--hold)"
               strokeWidth="1.75"
               strokeDasharray="4 4"
             />
-            <polygon points="130,74 140,76 135,84" fill="var(--hold)" />
-            <g transform="translate(252, 114)">
+            <polygon points="130,76 140,78 135,86" fill="var(--hold)" />
+            <g transform="translate(252, 116)">
               <rect
                 x="-76"
                 y="-11"
@@ -286,7 +347,7 @@ export function CircuitFlow({
         )}
 
         {/* Station 1: Agent */}
-        <g transform="translate(120, 64)">
+        <g transform="translate(120, 66)">
           <circle
             r="14"
             fill="var(--panel)"
@@ -300,7 +361,7 @@ export function CircuitFlow({
         </g>
 
         {/* Station 2: Breaker mechanical switch */}
-        <g transform="translate(400, 64)">
+        <g transform="translate(400, 66)">
           {/* Left pivot terminal */}
           <circle
             cx="-34"
@@ -336,7 +397,7 @@ export function CircuitFlow({
         </g>
 
         {/* Station 3: Flagsmith */}
-        <g transform="translate(680, 64)">
+        <g transform="translate(680, 66)">
           <circle
             r="14"
             fill="var(--panel)"
@@ -350,7 +411,7 @@ export function CircuitFlow({
         </g>
 
         {/* Station 4: Tools */}
-        <g transform="translate(960, 64)">
+        <g transform="translate(960, 66)">
           <circle
             r="14"
             fill={toolsFlash ? 'var(--allow-bg)' : 'var(--panel)'}

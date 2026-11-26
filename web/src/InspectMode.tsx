@@ -78,7 +78,13 @@ function CallTimelineRow({
   const argSummary = callArgSummary(call)
 
   return (
-    <li className={`timeline-item ${isRisk ? 'is-risk' : ''}`}>
+    <li className={`timeline-item ${isRisk ? 'is-risk' : ''} ${call.decision !== 'ALLOWED' ? 'is-blocked' : ''}`}>
+      <span
+        className={`timeline-node ${
+          isRisk || call.decision !== 'ALLOWED' ? 'node-block' : 'node-allow'
+        }`}
+        aria-hidden="true"
+      />
       <div className="timeline-row">
         <div className="timeline-left">
           <span className="mono timeline-step">#{call.step_index}</span>
@@ -226,6 +232,7 @@ function RunListItem({
               ))}
               {run.final_reply && (
                 <li className="timeline-reply">
+                  <span className="timeline-node node-muted" aria-hidden="true" />
                   <blockquote>{run.final_reply}</blockquote>
                 </li>
               )}

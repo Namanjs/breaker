@@ -169,6 +169,8 @@ export function Header({
           </span>
         </div>
 
+        <span className="topbar-divider" aria-hidden="true" />
+
         <span
           className="approval-text"
           title={

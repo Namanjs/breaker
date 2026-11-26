@@ -123,42 +123,46 @@ function CurrentPolicySection({ environment }: { environment?: EnvironmentSummar
         </div>
       ) : (
         <>
-          <ul className="policy-sentences">
-            <li>
-              {flags.policy_transfer_funds?.enabled ? (
-                <>
-                  Transfers: up to{' '}
-                  <strong>{standardLimit !== undefined ? money(standardLimit) : 'unlimited'}</strong> standard
-                  {vipLimit !== undefined && (
-                    <>
-                      , <strong>{money(vipLimit)}</strong> VIP
-                    </>
-                  )}
-                </>
-              ) : (
-                <>
-                  Transfers policy: <strong>off</strong>
-                </>
-              )}
-            </li>
-            <li>
-              {flags.policy_modify_infra?.enabled && infraDefault?.blocked_envs?.length ? (
-                <>
-                  {infraDefault.blocked_envs.includes('prod') ? 'Production' : infraDefault.blocked_envs.join(', ')}{' '}
-                  infrastructure changes: <strong>blocked</strong>
-                </>
-              ) : (
-                <>
-                  Infrastructure policy: <strong>unrestricted</strong>
-                </>
-              )}
-            </li>
+          <dl className="policy-dl">
+            <div className="policy-dl-row">
+              <dt>Transfers</dt>
+              <dd>
+                {flags.policy_transfer_funds?.enabled ? (
+                  <>
+                    Up to <strong>{standardLimit !== undefined ? money(standardLimit) : 'unlimited'}</strong> standard
+                    {vipLimit !== undefined && (
+                      <>
+                        , <strong>{money(vipLimit)}</strong> VIP
+                      </>
+                    )}
+                  </>
+                ) : (
+                  <strong>Policy off</strong>
+                )}
+              </dd>
+            </div>
+            <div className="policy-dl-row">
+              <dt>Infrastructure</dt>
+              <dd>
+                {flags.policy_modify_infra?.enabled && infraDefault?.blocked_envs?.length ? (
+                  <>
+                    {infraDefault.blocked_envs.includes('prod') ? 'Production' : infraDefault.blocked_envs.join(', ')}{' '}
+                    changes <strong>blocked</strong>
+                  </>
+                ) : (
+                  <strong>Unrestricted</strong>
+                )}
+              </dd>
+            </div>
             {flags.agent_guardrails?.enabled && guardrails?.max_actions_per_run !== undefined && (
-              <li>
-                Agents: max <strong>{guardrails.max_actions_per_run}</strong> actions per run
-              </li>
+              <div className="policy-dl-row">
+                <dt>Guardrail</dt>
+                <dd>
+                  Max <strong>{guardrails.max_actions_per_run}</strong> actions per run
+                </dd>
+              </div>
             )}
-          </ul>
+          </dl>
 
           <div className="tool-switch-strip" aria-label="Tool switches">
             {toolNames.map(flagName => {
@@ -484,6 +488,12 @@ export function InspectPolicyPanel({
               disabled={busy}
               required
               onChange={event => onPrompt(event.target.value)}
+              onKeyDown={event => {
+                if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && prompt.trim() && !busy) {
+                  event.preventDefault()
+                  onDraft()
+                }
+              }}
             />
 
             <div className="prompt-suggestions" aria-label="Example rules">
@@ -491,7 +501,7 @@ export function InspectPolicyPanel({
                 <button
                   key={suggestion}
                   type="button"
-                  className="btn btn-ghost btn-xs suggestion-btn"
+                  className="suggestion-chip"
                   disabled={busy}
                   onClick={() => {
                     onPrompt(suggestion)
@@ -511,6 +521,9 @@ export function InspectPolicyPanel({
               >
                 {pending === 'draft' ? 'Simulating Dry Run…' : 'Preview Dry Run'}
               </button>
+              <span className="kbd-hint" aria-hidden="true">
+                <kbd>⌘</kbd><kbd>↵</kbd>
+              </span>
             </div>
           </form>
 

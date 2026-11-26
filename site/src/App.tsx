@@ -118,7 +118,7 @@ const EXPERIMENT_ROWS = [
   },
 ] as const
 
-const FLAGSMITH_SPECS = [
+const FLAGSMITH_FLAGS = [
   { name: 'tool_read_data', purpose: 'Kill switch for read_data. Turning it off hides the tool from tools/list and blocks direct calls.' },
   { name: 'tool_transfer_funds', purpose: 'Kill switch for transfer_funds. Flipping it off pushes tools/list_changed to every connected agent.' },
   { name: 'tool_modify_infra', purpose: 'Off by default and enabled for rollout_20_pct, gating infrastructure mutations to a 20% cohort.' },
@@ -128,10 +128,13 @@ const FLAGSMITH_SPECS = [
   { name: 'agent_guardrails', purpose: 'Remote config enforcing max_actions_per_run (default 6) across every agent session.' },
   { name: 'policy_auto_approve', purpose: 'Operator-managed autonomy gate. Off by default; auto-applies proposals only when all 4 safety checks pass.' },
   { name: 'experiment_transfer_policy', purpose: 'Multivariate flag (34% Control / 33% Strict / 33% Balanced) splitting cohort identities across live policies.' },
-  { name: 'vip_accounts', purpose: 'Segment matching account_tier == "vip". Protected override that outranks experiments.' },
-  { name: 'standard_accounts', purpose: 'Segment matching account_tier == "standard". Target for standard transfer caps and promoted winners.' },
+] as const
+
+const FLAGSMITH_SEGMENTS = [
+  { name: 'vip_accounts', purpose: 'Matches account_tier == "vip". Protected override that outranks experiments.' },
+  { name: 'standard_accounts', purpose: 'Matches account_tier == "standard". Target for standard transfer caps and promoted winners.' },
   { name: 'rollout_20_pct', purpose: 'Percentage split segment (20%) controlling gradual exposure of modify_infra.' },
-  { name: 'prod_env', purpose: 'Segment matching env == "prod" to isolate production infrastructure rules.' },
+  { name: 'prod_env', purpose: 'Matches env == "prod" to isolate production infrastructure rules.' },
 ] as const
 
 function BreakerMark() {
@@ -147,6 +150,9 @@ function BreakerMark() {
 }
 
 export function App() {
+  const isOgCard =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('og') === '1'
   const [scrolled, setScrolled] = useState(false)
   const [copied, setCopied] = useState(false)
 
@@ -198,6 +204,25 @@ export function App() {
 
   const demoHref = SITE_CONFIG.DEMO_VIDEO_URL || '#capabilities'
   const demoIsExternal = Boolean(SITE_CONFIG.DEMO_VIDEO_URL)
+
+  if (isOgCard) {
+    return (
+      <div className="og-card">
+        <div className="og-brand">
+          <BreakerMark />
+          <span>Breaker</span>
+        </div>
+        <h1 className="og-title">Circuit breakers for AI agents.</h1>
+        <p className="og-sub">
+          Flagsmith flags decide, live, which MCP tool calls go through, which wait for a human, and
+          which tools disappear.
+        </p>
+        <div className="og-circuit">
+          <HeroCircuit initialPhase={2} staticMode />
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="site-shell">
@@ -457,14 +482,33 @@ export function App() {
               evaluates them live via Edge and offline via the Go SDK v5.
             </p>
 
-            <dl className="spec-list">
-              {FLAGSMITH_SPECS.map(item => (
-                <div key={item.name} className="spec-row">
-                  <dt className="mono">{item.name}</dt>
-                  <dd>{item.purpose}</dd>
-                </div>
-              ))}
-            </dl>
+            <div className="spec-group">
+              <h3 className="spec-group-title">
+                Flags <span className="mono text-meta">9</span>
+              </h3>
+              <dl className="spec-list">
+                {FLAGSMITH_FLAGS.map(item => (
+                  <div key={item.name} className="spec-row">
+                    <dt className="mono">{item.name}</dt>
+                    <dd>{item.purpose}</dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+
+            <div className="spec-group">
+              <h3 className="spec-group-title">
+                Segments <span className="mono text-meta">4</span>
+              </h3>
+              <dl className="spec-list">
+                {FLAGSMITH_SEGMENTS.map(item => (
+                  <div key={item.name} className="spec-row">
+                    <dt className="mono">{item.name}</dt>
+                    <dd>{item.purpose}</dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
 
             <p className="closing-statement">Remove Flagsmith and nothing is enforced.</p>
           </div>
@@ -517,7 +561,14 @@ export function App() {
                 </button>
               </div>
               <pre className="site-code-block">
-                <code>{QUICKSTART_SH}</code>
+                <code>
+                  {QUICKSTART_SH.split('\n').map((line, index) => (
+                    <span key={index} className={line.startsWith('#') ? 'code-comment' : undefined}>
+                      {line}
+                      {index < QUICKSTART_SH.split('\n').length - 1 ? '\n' : ''}
+                    </span>
+                  ))}
+                </code>
               </pre>
             </div>
           </div>
