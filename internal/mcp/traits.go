@@ -2,13 +2,13 @@ package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
 	"strings"
 
 	"github.com/Namanjs/breaker/internal/db"
+	"github.com/Namanjs/breaker/internal/flagsmith"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -57,7 +57,7 @@ func (HeaderAndArgResolver) Resolve(_ context.Context, meta CallContext, _ strin
 	maps.Copy(traits, meta.ExtraTraits)
 	traits["agent_id"] = meta.AgentID
 	traits["env"] = meta.Env
-	if amount, ok := numeric(args["amount"]); ok {
+	if amount, ok := flagsmith.Numeric(args["amount"]); ok {
 		traits["order_amount"] = amount
 	}
 	return traits, nil
@@ -80,7 +80,7 @@ func (r OrderTraitResolver) Resolve(ctx context.Context, meta CallContext, _ str
 	if err != nil {
 		return nil, err
 	}
-	amount, ok := numeric(args["amount"])
+	amount, ok := flagsmith.Numeric(args["amount"])
 	if !ok {
 		amount = order.Amount
 	}
@@ -106,18 +106,4 @@ func orderID(meta CallContext, args map[string]any) string {
 		return id
 	}
 	return meta.OrderID
-}
-
-func numeric(value any) (float64, bool) {
-	switch number := value.(type) {
-	case float64:
-		return number, true
-	case json.Number:
-		f, err := number.Float64()
-		return f, err == nil
-	case int:
-		return float64(number), true
-	default:
-		return 0, false
-	}
 }

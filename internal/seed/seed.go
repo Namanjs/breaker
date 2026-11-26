@@ -65,40 +65,55 @@ func seedHistoricalTrace(ctx context.Context, store *db.Store) (int, error) {
 	if err := store.DeleteSeededRuns(ctx); err != nil {
 		return 0, fmt.Errorf("delete previous seeded runs: %w", err)
 	}
-	calls := 0
-	now := time.Now()
+	runs, err := HistoricalTrace(time.Now())
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, run := range runs {
+		if err := store.UpsertAgentRun(ctx, run.AgentRun); err != nil {
+			return 0, fmt.Errorf("seed run %s: %w", run.RunID, err)
+		}
+		for _, call := range run.Calls {
+			if _, err := store.InsertToolCall(ctx, call); err != nil {
+				return 0, fmt.Errorf("seed call %d for %s: %w", call.StepIndex, run.RunID, err)
+			}
+			count++
+		}
+	}
+	return count, nil
+}
+
+// HistoricalTrace builds the demo history without a database.
+func HistoricalTrace(now time.Time) ([]db.RunWithCalls, error) {
+	runs := make([]db.RunWithCalls, 0, len(historicalTickets))
 	for i, ticket := range historicalTickets {
 		order := demoOrders[i]
-		run := db.AgentRun{
+		run := db.RunWithCalls{AgentRun: db.AgentRun{
 			RunID: fmt.Sprintf("run-hist-%d", i+1), Source: "seeded",
 			TicketID: fmt.Sprintf("ticket-hist-%d", i+1), OrderID: order.OrderID, CustomerTier: order.CustomerTier,
 			CustomerMessage: ticket.message, Status: "completed",
 			CreatedAt: now.AddDate(0, 0, i-len(historicalTickets)),
-		}
+		}}
 		if ticket.reply != "" {
 			run.FinalReply = &ticket.reply
 		}
-		if err := store.UpsertAgentRun(ctx, run); err != nil {
-			return 0, fmt.Errorf("seed run %s: %w", run.RunID, err)
+		if err := buildCalls(&run, order, ticket.refund, ticket.reply); err != nil {
+			return nil, fmt.Errorf("build calls for %s: %w", run.RunID, err)
 		}
-		recorded, err := seedCalls(ctx, store, run, order, ticket.refund, ticket.reply)
-		if err != nil {
-			return 0, fmt.Errorf("seed calls for %s: %w", run.RunID, err)
-		}
-		calls += recorded
+		runs = append(runs, run)
 	}
-	return calls, nil
+	return runs, nil
 }
 
-func seedCalls(ctx context.Context, store *db.Store, run db.AgentRun, order db.Order, refund bool, reply string) (int, error) {
+func buildCalls(run *db.RunWithCalls, order db.Order, refund bool, reply string) error {
 	traits, err := json.Marshal(map[string]any{
 		"agent_id": "support-bot", "env": "prod", "customer_tier": order.CustomerTier, "order_amount": order.Amount,
 	})
 	if err != nil {
-		return 0, err
+		return err
 	}
 
-	step := 0
 	record := func(tool string, args, response any, segment *string, policy *json.RawMessage) error {
 		argumentsJSON, err := json.Marshal(args)
 		if err != nil {
@@ -108,18 +123,17 @@ func seedCalls(ctx context.Context, store *db.Store, run db.AgentRun, order db.O
 		if err != nil {
 			return err
 		}
-		step++
 		flag := "tool_" + tool
-		_, err = store.InsertToolCall(ctx, db.ToolCall{
-			RunID: run.RunID, StepIndex: step, ToolName: tool, ArgumentsJSON: argumentsJSON,
+		run.Calls = append(run.Calls, db.ToolCall{
+			RunID: run.RunID, StepIndex: len(run.Calls) + 1, ToolName: tool, ArgumentsJSON: argumentsJSON,
 			ResolvedTraitsJSON: traits, Decision: "ALLOWED", MatchedFlag: &flag,
 			MatchedSegment: segment, PolicySnapshotJSON: policy, ResponseJSON: responseJSON,
 		})
-		return err
+		return nil
 	}
 
 	if err := record("lookup_order", map[string]any{"order_id": order.OrderID}, order, nil, nil); err != nil {
-		return 0, err
+		return err
 	}
 	if refund {
 		var segment *string
@@ -132,17 +146,17 @@ func seedCalls(ctx context.Context, store *db.Store, run db.AgentRun, order db.O
 		args := map[string]any{"order_id": order.OrderID, "amount": order.Amount}
 		response := map[string]any{"order_id": order.OrderID, "refunded_amount": order.Amount, "status": "refunded"}
 		if err := record("issue_refund", args, response, segment, &policy); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	if reply != "" {
 		args := map[string]any{"ticket_id": run.TicketID, "message": reply}
 		response := map[string]any{"ticket_id": run.TicketID, "status": "sent"}
 		if err := record("send_reply", args, response, nil, nil); err != nil {
-			return 0, err
+			return err
 		}
 	}
-	return step, nil
+	return nil
 }
 
 func SeedAll(ctx context.Context, store *db.Store) (Counts, error) {

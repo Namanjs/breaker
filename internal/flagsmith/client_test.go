@@ -35,7 +35,7 @@ func TestFetchEnvironmentDocument(t *testing.T) {
 		t.Fatal("raw environment document was not preserved")
 	}
 	if doc.ID != 17 || doc.Project.ID != 23 || doc.APIKey != "fixture-environment-key" ||
-		doc.UpdatedAt != "2026-11-25T10:00:00Z" || len(doc.Project.Segments) != 3 || len(doc.FeatureStates) != 2 {
+		doc.UpdatedAt != "2026-11-25T10:00:00Z" || len(doc.Project.Segments) != 4 || len(doc.FeatureStates) != 6 {
 		t.Fatalf("incorrect environment document: %+v", doc.Summary())
 	}
 	if summary := doc.Summary(); len(summary.Overrides) != 2 || summary.Flags[cancelTool].Enabled {

@@ -123,13 +123,6 @@ func (g *Gateway) Close() error {
 
 func (g *Gateway) SyncToolVisibility(doc *flagsmith.EnvironmentDocument) []ToolVisibilityChange {
 	summary := doc.Summary()
-	segmentEnables := make(map[string]bool)
-	for _, override := range summary.Overrides {
-		if override.Enabled {
-			segmentEnables[override.FeatureName] = true
-		}
-	}
-
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !bytes.Equal(g.offlineDocument, doc.Raw) {
@@ -145,8 +138,7 @@ func (g *Gateway) SyncToolVisibility(doc *flagsmith.EnvironmentDocument) []ToolV
 	var changes []ToolVisibilityChange
 	for _, name := range g.names {
 		flagName := "tool_" + name
-		flag, exists := summary.Flags[flagName]
-		hidden := exists && !flag.Enabled && !segmentEnables[flagName]
+		hidden := summary.ToolHidden(name)
 		if g.hidden[name] == hidden {
 			continue
 		}
@@ -212,11 +204,7 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 			meta.RunID = "live:" + rand.Text()
 		}
 	}
-	ticketOrRunID := meta.TicketID
-	if ticketOrRunID == "" {
-		ticketOrRunID = meta.RunID
-	}
-	identifier := fmt.Sprintf("%s:ticket-%s", meta.AgentID, ticketOrRunID)
+	identifier := flagsmith.ScopedIdentity(meta.AgentID, meta.TicketID, meta.RunID)
 
 	rawArgs := req.Params.Arguments
 	args := make(map[string]any)
@@ -260,7 +248,7 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 					matches = local.MatchedSegments
 				}
 			}
-			call.MatchedSegment = matchedSegment(summary, *call.MatchedFlag, eval.Flags[*call.MatchedFlag], matches)
+			call.MatchedSegment = flagsmith.MatchedSegment(summary, *call.MatchedFlag, eval.Flags[*call.MatchedFlag], matches)
 		}
 		if result == nil {
 			result, toolErr = g.forward(ctx, req)
@@ -284,100 +272,19 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 }
 
 func applyPolicy(call *db.ToolCall, eval *flagsmith.EvalResult, evalErr error, hidden bool, count int, args, traits map[string]any) *sdk.CallToolResult {
-	tool := call.ToolName
-	killFlag := "tool_" + tool
-	var flags map[string]flagsmith.FlagEval
-	if eval != nil {
-		flags = eval.Flags
+	policy := flagsmith.EvaluateToolPolicy(call.ToolName, eval, evalErr, hidden, count, flagsmith.RefundAmount(args, traits))
+	call.Decision = policy.Decision
+	if policy.Flag != "" {
+		// Policy snapshots come from parsed JSON or static values.
+		raw, _ := json.Marshal(policy.Snapshot)
+		snapshot := json.RawMessage(raw)
+		call.MatchedFlag = &policy.Flag
+		call.PolicySnapshotJSON = &snapshot
 	}
-	kill, hasKill := flags[killFlag]
-	if hidden || (hasKill && !kill.Enabled) {
-		setPolicy(call, killFlag, map[string]bool{"enabled": false})
-		message := fmt.Sprintf("Tool %s is currently disabled by Flagsmith kill switch. Do not retry; escalate or inform the user cleanly.", tool)
-		return blockTool(call, "BLOCKED_KILL_SWITCH", message, map[string]any{"message": message, "flag": killFlag})
-	}
-	if evalErr != nil {
-		message := "Unable to evaluate tool policy. No action was taken."
-		return blockTool(call, "BLOCKED_EVALUATION_ERROR", message, map[string]any{"message": message})
-	}
-
-	call.Decision = "ALLOWED"
-	if hasKill {
-		setPolicy(call, killFlag, kill)
-	}
-	const capFlag = "agent_guardrails"
-	if flag := flags[capFlag]; flag.Enabled && tool != "send_reply" {
-		config, err := flag.AgentGuardrails()
-		if err != nil {
-			return invalidPolicy(call, capFlag, flag)
-		}
-		if config.MaxActionsPerRun > 0 && count >= config.MaxActionsPerRun {
-			setPolicy(call, capFlag, config)
-			message := "The run reached its action limit. Send a final reply or escalate."
-			return blockTool(call, "BLOCKED_RATE_LIMIT", message, map[string]any{
-				"message": message, "flag": capFlag, "max_actions_per_run": config.MaxActionsPerRun,
-			})
-		}
-		if !hasKill {
-			setPolicy(call, capFlag, config)
-		}
-	}
-
-	const refundFlag = "policy_issue_refund"
-	if flag := flags[refundFlag]; tool == "issue_refund" && flag.Enabled {
-		policy, err := flag.RefundPolicy()
-		if err != nil {
-			return invalidPolicy(call, refundFlag, flag)
-		}
-		setPolicy(call, refundFlag, policy)
-		amount, ok := numeric(args["amount"])
-		if !ok {
-			amount, _ = numeric(traits["order_amount"])
-		}
-		if amount > policy.MaxRefundAmount {
-			return blockTool(call, "BLOCKED_REMOTE_CONFIG", policy.FallbackMessage, map[string]any{
-				"flag": refundFlag, "requested_amount": amount, "max_refund_amount": policy.MaxRefundAmount,
-				"fallback_message": policy.FallbackMessage,
-			})
-		}
-	}
-	return nil
-}
-
-func setPolicy(call *db.ToolCall, flag string, policy any) {
-	// Policy snapshots come from parsed JSON or static values.
-	raw, _ := json.Marshal(policy)
-	snapshot := json.RawMessage(raw)
-	call.MatchedFlag = &flag
-	call.PolicySnapshotJSON = &snapshot
-}
-
-func invalidPolicy(call *db.ToolCall, flag string, value flagsmith.FlagEval) *sdk.CallToolResult {
-	setPolicy(call, flag, value)
-	message := "Tool policy configuration is invalid. No action was taken."
-	return blockTool(call, "BLOCKED_EVALUATION_ERROR", message, map[string]any{"message": message, "flag": flag})
-}
-
-func blockTool(call *db.ToolCall, decision, reason string, body map[string]any) *sdk.CallToolResult {
-	call.Decision, call.BlockReason = decision, &reason
-	body["blocked"], body["decision"] = true, decision
-	raw, _ := json.Marshal(body)
-	return &sdk.CallToolResult{IsError: true, StructuredContent: body, Content: []sdk.Content{&sdk.TextContent{Text: string(raw)}}}
-}
-
-func matchedSegment(summary *flagsmith.EnvironmentSummary, name string, flag flagsmith.FlagEval, matches []string) *string {
-	if summary == nil {
+	if policy.BlockResponse == nil {
 		return nil
 	}
-	var best *flagsmith.FeatureOverride
-	for _, override := range summary.Overrides {
-		if override.FeatureName == name && slices.Contains(matches, override.SegmentName) &&
-			(best == nil || override.Priority < best.Priority) {
-			best = &override
-		}
-	}
-	if best == nil || best.Enabled != flag.Enabled || best.StringValue != flag.StringValue {
-		return nil
-	}
-	return &best.SegmentName
+	call.BlockReason = &policy.Reason
+	raw, _ := json.Marshal(policy.BlockResponse)
+	return &sdk.CallToolResult{IsError: true, StructuredContent: policy.BlockResponse, Content: []sdk.Content{&sdk.TextContent{Text: string(raw)}}}
 }

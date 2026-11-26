@@ -47,10 +47,45 @@
           "feature_segment": {"priority": 0},
           "feature_state_value": null
         }]
+      },
+      {
+        "id": 34,
+        "name": "prod_env",
+        "rules": [
+          {
+            "type": "ALL",
+            "rules": [{"type": "ANY", "conditions": [{"operator": "EQUAL", "property_": "env", "value": "prod"}]}]
+          }
+        ],
+        "feature_states": []
       }
     ]
   },
   "feature_states": [
+    {
+      "django_id": 101,
+      "enabled": true,
+      "feature": {"id": 101, "name": "tool_lookup_order", "type": "STANDARD"},
+      "feature_state_value": null
+    },
+    {
+      "django_id": 102,
+      "enabled": true,
+      "feature": {"id": 102, "name": "tool_send_reply", "type": "STANDARD"},
+      "feature_state_value": null
+    },
+    {
+      "django_id": 103,
+      "enabled": true,
+      "feature": {"id": 103, "name": "tool_issue_refund", "type": "STANDARD"},
+      "feature_state_value": null
+    },
+    {
+      "django_id": 106,
+      "enabled": true,
+      "feature": {"id": 106, "name": "agent_guardrails", "type": "STANDARD"},
+      "feature_state_value": "{\"max_actions_per_run\":6}"
+    },
     {"django_id": 104, "enabled": false, "feature": {"id": 104, "name": "tool_cancel_order", "type": "STANDARD"}, "feature_state_value": null},
     {
       "django_id": 105,
