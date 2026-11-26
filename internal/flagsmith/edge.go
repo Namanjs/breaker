@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -153,10 +154,50 @@ func NewOfflineClient(rawEnvDoc []byte) (*sdk.Client, error) {
 type responseError struct {
 	Method string
 	Status int
+	Detail string
 }
 
 func (e *responseError) Error() string {
-	return fmt.Sprintf("Flagsmith %s returned HTTP %d %s", e.Method, e.Status, http.StatusText(e.Status))
+	message := fmt.Sprintf("Flagsmith %s returned HTTP %d %s", e.Method, e.Status, http.StatusText(e.Status))
+	if e.Detail != "" {
+		message += ": " + e.Detail
+	}
+	return message
+}
+
+var responseURL = regexp.MustCompile(`https?://[^\s"'<>]+`)
+
+func responseDetail(res *http.Response, req *http.Request, token string) string {
+	const limit = 512
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, limit))
+	detail := string(raw)
+	secrets := []string{token, strings.TrimPrefix(token, "Api-Key "), req.URL.RequestURI(), req.URL.Path}
+	if _, path, ok := strings.Cut(req.URL.Path, "/environments/"); ok {
+		envKey, _, _ := strings.Cut(path, "/")
+		secrets = append(secrets, envKey, url.PathEscape(envKey))
+	}
+	for _, secret := range secrets {
+		if secret == "" || secret == "/" {
+			continue
+		}
+		detail = strings.ReplaceAll(detail, secret, "[redacted]")
+	}
+	if len(raw) == limit {
+		// The read limit can cut through a credential echoed at the end.
+		longest := 0
+		for _, secret := range secrets {
+			for n := min(len(secret)-1, len(detail)); n > longest; n-- {
+				if strings.HasSuffix(detail, secret[:n]) {
+					longest = n
+					break
+				}
+			}
+		}
+		if longest > 0 {
+			detail = detail[:len(detail)-longest] + "[redacted]"
+		}
+	}
+	return strings.TrimSpace(responseURL.ReplaceAllString(detail, "[redacted]"))
 }
 
 func requestJSON(ctx context.Context, method, endpoint, header, token string, body any) ([]byte, error) {
@@ -188,8 +229,7 @@ func requestJSON(ctx context.Context, method, endpoint, header, token string, bo
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
-		return nil, &responseError{Method: method, Status: res.StatusCode}
+		return nil, &responseError{Method: method, Status: res.StatusCode, Detail: responseDetail(res, req, token)}
 	}
 	return io.ReadAll(res.Body)
 }

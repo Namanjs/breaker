@@ -89,7 +89,10 @@ func projectPath(projectID int, resource string) string {
 type managementState struct {
 	ID             int             `json:"id"`
 	Feature        int             `json:"feature"`
+	Environment    int             `json:"environment"`
 	FeatureSegment int             `json:"feature_segment"`
+	Identity       int             `json:"identity"`
+	Version        string          `json:"environment_feature_version"`
 	Enabled        bool            `json:"enabled"`
 	Value          json.RawMessage `json:"feature_state_value"`
 }
@@ -143,12 +146,20 @@ func (m *ManagementClient) EnsureFeature(ctx context.Context, projectID int, env
 		return 0, fmt.Errorf("list environment states for %q: %w", name, err)
 	}
 	for _, state := range states {
-		if state.Feature != feature.ID || state.FeatureSegment != 0 {
+		if state.Feature != feature.ID || state.FeatureSegment != 0 || state.Identity != 0 {
 			continue
 		}
 		if !state.isCurrent(enabled, value) {
-			update := map[string]any{"enabled": enabled, "feature_state_value": value}
-			if err := m.request(ctx, http.MethodPut, fmt.Sprintf("%s%s%d/", m.url, statesPath, state.ID), update, nil); err != nil {
+			var err error
+			if state.Version != "" {
+				err = m.publishVersion(ctx, state.Environment, feature.ID, versionChanges{
+					Update: []versionState{{Enabled: enabled, Value: unicodeValue(value)}},
+				})
+			} else {
+				update := map[string]any{"enabled": enabled, "feature_state_value": value}
+				err = m.request(ctx, http.MethodPut, fmt.Sprintf("%s%s%d/", m.url, statesPath, state.ID), update, nil)
+			}
+			if err != nil {
 				return 0, fmt.Errorf("set environment default for %q: %w", name, err)
 			}
 		}
@@ -193,6 +204,59 @@ func (m *ManagementClient) EnsureSegment(ctx context.Context, projectID int, nam
 }
 
 const featureSegmentsPath = "/features/feature-segments/"
+const featureStatesPath = "/features/featurestates/"
+
+type featureStateValue struct {
+	Type   string  `json:"type"`
+	String *string `json:"string_value"`
+}
+
+func unicodeValue(value *string) featureStateValue {
+	return featureStateValue{Type: "unicode", String: value}
+}
+
+type versionSegment struct {
+	ID       int `json:"segment"`
+	Priority int `json:"priority"`
+}
+
+type versionState struct {
+	Enabled bool              `json:"enabled"`
+	Value   featureStateValue `json:"feature_state_value"`
+	Segment *versionSegment   `json:"feature_segment,omitempty"`
+}
+
+type versionChanges struct {
+	Create []versionState `json:"feature_states_to_create,omitempty"`
+	Update []versionState `json:"feature_states_to_update,omitempty"`
+	Delete []int          `json:"segment_ids_to_delete_overrides,omitempty"`
+}
+
+func (m *ManagementClient) publishVersion(ctx context.Context, envID, featureID int, changes versionChanges) error {
+	body := struct {
+		versionChanges
+		PublishImmediately bool `json:"publish_immediately"`
+	}{changes, true}
+	endpoint := fmt.Sprintf("%s/environments/%d/features/%d/versions/", m.url, envID, featureID)
+	return m.request(ctx, http.MethodPost, endpoint, body, nil)
+}
+
+func (m *ManagementClient) listFeatureStates(ctx context.Context, envID, featureID int) ([]managementState, error) {
+	states, err := listManagement[managementState](ctx, m, fmt.Sprintf("%s?environment=%d&feature=%d", featureStatesPath, envID, featureID))
+	if err != nil {
+		return nil, fmt.Errorf("list feature %d states: %w", featureID, err)
+	}
+	return states, nil
+}
+
+func defaultFeatureState(states []managementState, featureID int) (managementState, error) {
+	for _, state := range states {
+		if state.Feature == featureID && state.FeatureSegment == 0 && state.Identity == 0 {
+			return state, nil
+		}
+	}
+	return managementState{}, fmt.Errorf("feature %d has no default state in the target environment", featureID)
+}
 
 type featureSegment struct {
 	ID       int `json:"id"`
@@ -239,6 +303,31 @@ func (m *ManagementClient) upsertSegmentOverride(ctx context.Context, envID, fea
 			break
 		}
 	}
+	states, err := m.listFeatureStates(ctx, envID, featureID)
+	if err != nil {
+		return err
+	}
+	defaultState, err := defaultFeatureState(states, featureID)
+	if err != nil {
+		return err
+	}
+	var override managementState
+	for _, state := range states {
+		if link.ID != 0 && state.FeatureSegment == link.ID && state.Feature == featureID {
+			override = state
+			break
+		}
+	}
+	if defaultState.Version != "" {
+		if override.ID != 0 && override.isCurrent(enabled, value) && link.Priority == priority {
+			return nil
+		}
+		entry := versionState{Enabled: enabled, Value: unicodeValue(value), Segment: &versionSegment{ID: segmentID, Priority: priority}}
+		if link.ID == 0 {
+			return m.publishVersion(ctx, envID, featureID, versionChanges{Create: []versionState{entry}})
+		}
+		return m.publishVersion(ctx, envID, featureID, versionChanges{Update: []versionState{entry}})
+	}
 	if link.ID == 0 {
 		body := map[string]int{"feature": featureID, "segment": segmentID, "environment": envID}
 		if err := m.request(ctx, http.MethodPost, m.url+featureSegmentsPath, body, &link); err != nil {
@@ -248,27 +337,16 @@ func (m *ManagementClient) upsertSegmentOverride(ctx context.Context, envID, fea
 			return errors.New("create feature-segment link: missing link ID")
 		}
 	}
-	// The nested environment feature-state endpoint only lists and updates defaults.
-	const statesPath = "/features/featurestates/"
-	states, err := listManagement[managementState](ctx, m, fmt.Sprintf("%s?environment=%d&feature=%d&feature_segment=%d", statesPath, envID, featureID, link.ID))
-	if err != nil {
-		return fmt.Errorf("list segment feature states: %w", err)
+	method, endpoint := http.MethodPost, m.url+featureStatesPath
+	if override.ID != 0 {
+		method, endpoint = http.MethodPatch, fmt.Sprintf("%s%s%d/", m.url, featureStatesPath, override.ID)
 	}
-	method, endpoint := http.MethodPost, m.url+statesPath
-	writeState := true
-	for _, state := range states {
-		if state.FeatureSegment == link.ID && state.Feature == featureID {
-			method, endpoint = http.MethodPatch, fmt.Sprintf("%s%s%d/", m.url, statesPath, state.ID)
-			writeState = !state.isCurrent(enabled, value)
-			break
-		}
-	}
-	if writeState {
+	if override.ID == 0 || !override.isCurrent(enabled, value) {
 		body := map[string]any{
 			"environment": envID, "feature": featureID, "feature_segment": link.ID, "enabled": enabled,
 		}
 		if value != nil || method == http.MethodPatch {
-			body["feature_state_value"] = map[string]any{"type": "unicode", "string_value": value}
+			body["feature_state_value"] = unicodeValue(value)
 		}
 		if err := m.request(ctx, method, endpoint, body, nil); err != nil {
 			return fmt.Errorf("write segment feature state: %w", err)
@@ -284,15 +362,42 @@ func (m *ManagementClient) upsertSegmentOverride(ctx context.Context, envID, fea
 }
 
 func (m *ManagementClient) RemoveSegmentOverride(ctx context.Context, envID, featureID, segmentID int) error {
+	if segmentID <= 0 {
+		return nil
+	}
+	return m.removeSegmentOverrides(ctx, envID, featureID, segmentID)
+}
+
+// A zero segment ID removes every override for the feature.
+func (m *ManagementClient) removeSegmentOverrides(ctx context.Context, envID, featureID, segmentID int) error {
 	items, err := m.listFeatureSegments(ctx, envID, featureID)
 	if err != nil {
 		return err
 	}
+	var ids, links []int
 	for _, item := range items {
-		if item.Segment == segmentID {
-			if err := m.deleteFeatureSegment(ctx, item.ID); err != nil {
-				return err
-			}
+		if segmentID == 0 || item.Segment == segmentID {
+			ids = append(ids, item.Segment)
+			links = append(links, item.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	states, err := m.listFeatureStates(ctx, envID, featureID)
+	if err != nil {
+		return err
+	}
+	state, err := defaultFeatureState(states, featureID)
+	if err != nil {
+		return err
+	}
+	if state.Version != "" {
+		return m.publishVersion(ctx, envID, featureID, versionChanges{Delete: ids})
+	}
+	for _, id := range links {
+		if err := m.deleteFeatureSegment(ctx, id); err != nil {
+			return err
 		}
 	}
 	return nil

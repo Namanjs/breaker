@@ -59,14 +59,8 @@ func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*Environme
 		featureIDs[flag.name] = id
 	}
 
-	killSwitchOverrides, err := m.listFeatureSegments(ctx, envID, featureIDs[refundTool])
-	if err != nil {
+	if err := m.removeSegmentOverrides(ctx, envID, featureIDs[refundTool], 0); err != nil {
 		return nil, err
-	}
-	for _, item := range killSwitchOverrides {
-		if err := m.deleteFeatureSegment(ctx, item.ID); err != nil {
-			return nil, err
-		}
 	}
 	if err := m.RemoveSegmentOverride(ctx, envID, featureIDs[refundPolicy], segmentIDs[standardSegment]); err != nil {
 		return nil, err

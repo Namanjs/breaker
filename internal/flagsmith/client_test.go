@@ -43,6 +43,41 @@ func TestFetchEnvironmentDocument(t *testing.T) {
 	}
 }
 
+func TestRequestJSONReportsSafeErrorDetail(t *testing.T) {
+	const envKey = "private-environment-key"
+	const orgKey = "private-org-keyA"
+	const path = "/environments/" + envKey + "/featurestates/1/"
+	for _, body := range []func(string) string{
+		func(endpoint string) string {
+			return `  {"feature_state_value":["This field may not be null."],"echo":"` + endpoint + " " + orgKey + " " + envKey + `"}  `
+		},
+		func(string) string {
+			message := "feature_state_value: This field may not be null. "
+			return message + strings.Repeat("x", 512-len(message)-9) + orgKey
+		},
+		func(string) string {
+			message := "feature_state_value: This field may not be null. "
+			return message + strings.Repeat("x", 512-len(message)-len(orgKey)) + orgKey
+		},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(body("http://" + r.Host + r.URL.RequestURI())))
+		}))
+		_, err := requestJSON(t.Context(), http.MethodPut, server.URL+path, "Authorization", "Api-Key "+orgKey, nil)
+		server.Close()
+		var status *responseError
+		if !errors.As(err, &status) || status.Status != http.StatusBadRequest || !strings.Contains(err.Error(), "This field may not be null.") {
+			t.Fatalf("expected HTTP validation detail, got %v", err)
+		}
+		for _, private := range []string{server.URL, envKey, orgKey, orgKey[:9]} {
+			if strings.Contains(err.Error(), private) {
+				t.Fatal("error detail contains request credentials or URL")
+			}
+		}
+	}
+}
+
 func TestEvaluateIdentity(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/identities/" ||
@@ -191,7 +226,7 @@ func TestValidateOp(t *testing.T) {
 }
 
 func TestEnsureBaselineSchema(t *testing.T) {
-	fake, client := newManagementFixture(t)
+	fake, client := newManagementFixture(t, true)
 	summary, err := client.EnsureBaselineSchema(t.Context())
 	requireOK(t, err)
 	fake.mu.Lock()
@@ -221,7 +256,12 @@ func TestEnsureBaselineSchema(t *testing.T) {
 }
 
 func TestUpsertAndRemoveSegmentOverride(t *testing.T) {
-	fake, client := newManagementFixture(t)
+	t.Run("versioned", func(t *testing.T) { testUpsertAndRemoveSegmentOverride(t, true) })
+	t.Run("legacy", func(t *testing.T) { testUpsertAndRemoveSegmentOverride(t, false) })
+}
+
+func testUpsertAndRemoveSegmentOverride(t *testing.T, versioned bool) {
+	fake, client := newManagementFixture(t, versioned)
 	_, err := client.EnsureBaselineSchema(t.Context())
 	requireOK(t, err)
 	ctx := t.Context()
@@ -265,7 +305,7 @@ func TestUpsertAndRemoveSegmentOverride(t *testing.T) {
 }
 
 func TestVerifyLive(t *testing.T) {
-	_, client := newManagementFixture(t)
+	_, client := newManagementFixture(t, true)
 	_, err := client.EnsureBaselineSchema(t.Context())
 	requireOK(t, err)
 	report, err := client.VerifyLive(t.Context())
@@ -297,20 +337,21 @@ func readFixture(t *testing.T) []byte {
 type testCondition struct{ Operator, Property, Value string }
 
 type managementFixture struct {
-	t        *testing.T
-	mu       sync.Mutex
-	writes   int
-	features []Feature
-	segments []Segment
-	rules    map[string]testCondition
-	states   []managementState
-	links    map[int][]featureSegment
+	t         *testing.T
+	mu        sync.Mutex
+	writes    int
+	versioned bool
+	features  []Feature
+	segments  []Segment
+	rules     map[string]testCondition
+	states    []managementState
+	links     map[int][]featureSegment
 }
 
-func newManagementFixture(t *testing.T) (*managementFixture, *ManagementClient) {
+func newManagementFixture(t *testing.T, versioned bool) (*managementFixture, *ManagementClient) {
 	t.Helper()
 	fake := &managementFixture{
-		t: t, rules: map[string]testCondition{}, links: map[int][]featureSegment{},
+		t: t, versioned: versioned, rules: map[string]testCondition{}, links: map[int][]featureSegment{},
 	}
 	server := httptest.NewServer(http.HandlerFunc(fake.serveHTTP))
 	t.Cleanup(server.Close)
@@ -370,6 +411,8 @@ func (f *managementFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/environments/fixture-environment-key/featurestates/"),
 		strings.HasPrefix(path, "/features/featurestates/"):
 		f.serveStates(w, r)
+	case strings.HasPrefix(path, "/environments/17/features/") && strings.HasSuffix(path, "/versions/"):
+		f.serveVersions(w, r)
 	case strings.HasPrefix(path, featureSegmentsPath):
 		f.serveLinks(w, r)
 	default:
@@ -410,18 +453,23 @@ func (f *managementFixture) serveFeatures(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var body struct {
-		Name string `json:"name"`
-		Type string `json:"type"`
+		Name           string `json:"name"`
+		Type           string `json:"type"`
+		DefaultEnabled *bool  `json:"default_enabled"`
 	}
 	f.read(r, &body)
-	if body.Name == "" || body.Type != "STANDARD" {
+	if r.Method != http.MethodPost || body.Name == "" || body.Type != "STANDARD" || body.DefaultEnabled == nil || *body.DefaultEnabled {
 		f.t.Errorf("invalid feature create: %+v", body)
 	}
 	id := len(f.features) + 1
 	feature := Feature{ID: id, Name: body.Name}
 	f.features = append(f.features, feature)
 	// Start every state with different values so setup must update the target environment.
-	f.states = append(f.states, managementState{ID: 100 + id, Feature: id, Value: json.RawMessage(`"old value"`)})
+	state := managementState{ID: 100 + id, Feature: id, Environment: 17, Value: json.RawMessage(`"old value"`)}
+	if f.versioned {
+		state.Version = "00000000-0000-4000-8000-000000000001"
+	}
+	f.states = append(f.states, state)
 	f.write(w, feature)
 }
 
@@ -441,7 +489,7 @@ func (f *managementFixture) serveSegments(w http.ResponseWriter, r *http.Request
 		} `json:"rules"`
 	}
 	f.read(r, &body)
-	if len(body.Rules) != 1 || body.Rules[0].Type != "ALL" || len(body.Rules[0].Rules) != 1 ||
+	if r.Method != http.MethodPost || body.Name == "" || len(body.Rules) != 1 || body.Rules[0].Type != "ALL" || len(body.Rules[0].Rules) != 1 ||
 		body.Rules[0].Rules[0].Type != "ANY" || len(body.Rules[0].Rules[0].Conditions) != 1 {
 		f.t.Errorf("invalid segment rules: %+v", body)
 		http.Error(w, "invalid rules", http.StatusBadRequest)
@@ -466,15 +514,22 @@ func (f *managementFixture) serveStates(w http.ResponseWriter, r *http.Request) 
 	nested := strings.HasPrefix(r.URL.Path, "/environments/")
 	query := r.URL.Query()
 	featureID, _ := strconv.Atoi(query.Get("feature"))
-	linkID, _ := strconv.Atoi(query.Get("feature_segment"))
 	if r.Method == http.MethodGet {
+		if featureID <= 0 || (!nested && query.Get("environment") != "17") {
+			f.t.Errorf("incorrect feature state filters: %s", query.Encode())
+		}
 		var results = []managementState{}
 		for _, state := range f.states {
-			if state.Feature == featureID && state.FeatureSegment == linkID {
+			if state.Feature == featureID && (!nested || state.FeatureSegment == 0) {
 				results = append(results, state)
 			}
 		}
 		f.write(w, results)
+		return
+	}
+	if f.versioned {
+		f.t.Error("versioned environment received a direct feature state write")
+		http.Error(w, "use the environment feature version endpoint", http.StatusBadRequest)
 		return
 	}
 	var body managementState
@@ -507,7 +562,97 @@ func (f *managementFixture) serveStates(w http.ResponseWriter, r *http.Request) 
 	http.NotFound(w, r)
 }
 
+func (f *managementFixture) serveVersions(w http.ResponseWriter, r *http.Request) {
+	featureID := routeID(strings.TrimSuffix(r.URL.Path, "/versions/"))
+	if !f.versioned || r.Method != http.MethodPost || featureID < 1 || featureID > len(f.features) {
+		f.t.Errorf("unexpected version request: %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
+		return
+	}
+	type change struct {
+		Enabled *bool `json:"enabled"`
+		Value   struct {
+			Type  string          `json:"type"`
+			Value json.RawMessage `json:"string_value"`
+		} `json:"feature_state_value"`
+		Segment *struct {
+			ID       int  `json:"segment"`
+			Priority *int `json:"priority"`
+		} `json:"feature_segment"`
+	}
+	var body struct {
+		Publish bool     `json:"publish_immediately"`
+		Create  []change `json:"feature_states_to_create"`
+		Update  []change `json:"feature_states_to_update"`
+		Delete  []int    `json:"segment_ids_to_delete_overrides"`
+	}
+	f.read(r, &body)
+	if !body.Publish || len(body.Create)+len(body.Update)+len(body.Delete) == 0 {
+		f.t.Error("version request must publish a change immediately")
+		http.Error(w, "empty or unpublished version", http.StatusBadRequest)
+		return
+	}
+	apply := func(entry change, create bool) {
+		if entry.Enabled == nil || entry.Value.Type != "unicode" || len(entry.Value.Value) == 0 ||
+			(entry.Segment == nil && create) || (entry.Segment != nil && (entry.Segment.ID < 1 || entry.Segment.ID > len(f.segments) || entry.Segment.Priority == nil)) {
+			f.t.Errorf("invalid version state: %+v", entry)
+			return
+		}
+		linkID := 0
+		if entry.Segment != nil {
+			links := f.links[featureID]
+			i := slices.IndexFunc(links, func(link featureSegment) bool { return link.Segment == entry.Segment.ID })
+			if create != (i < 0) {
+				f.t.Error("version create/update array does not match whether the override exists")
+				return
+			}
+			if create {
+				linkID = 300 + f.writes
+				f.links[featureID] = append(links, featureSegment{ID: linkID, Segment: entry.Segment.ID, Priority: *entry.Segment.Priority})
+			} else {
+				linkID = links[i].ID
+				links[i].Priority = *entry.Segment.Priority
+			}
+		}
+		if create {
+			f.states = append(f.states, managementState{ID: 200 + f.writes, Feature: featureID, Environment: 17, FeatureSegment: linkID, Enabled: *entry.Enabled, Value: entry.Value.Value})
+			return
+		}
+		for i, state := range f.states {
+			if state.Feature == featureID && state.FeatureSegment == linkID {
+				f.states[i].Enabled, f.states[i].Value = *entry.Enabled, entry.Value.Value
+				return
+			}
+		}
+		f.t.Error("version update targets an unknown state")
+	}
+	for _, entry := range body.Create {
+		apply(entry, true)
+	}
+	for _, entry := range body.Update {
+		apply(entry, false)
+	}
+	for _, segmentID := range body.Delete {
+		links := f.links[featureID]
+		i := slices.IndexFunc(links, func(link featureSegment) bool { return link.Segment == segmentID })
+		if i < 0 {
+			f.t.Error("version removal must specify the project segment ID")
+			continue
+		}
+		linkID := links[i].ID
+		f.links[featureID] = slices.Delete(links, i, i+1)
+		f.states = slices.DeleteFunc(f.states, func(state managementState) bool { return state.FeatureSegment == linkID })
+	}
+	w.WriteHeader(http.StatusCreated)
+	f.write(w, map[string]bool{"published": true})
+}
+
 func (f *managementFixture) serveLinks(w http.ResponseWriter, r *http.Request) {
+	if f.versioned && r.Method != http.MethodGet {
+		f.t.Error("versioned environment received a direct feature-segment write")
+		http.Error(w, "use the environment feature version endpoint", http.StatusBadRequest)
+		return
+	}
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == featureSegmentsPath:
 		id, _ := strconv.Atoi(r.URL.Query().Get("feature"))
@@ -559,7 +704,9 @@ func routeID(path string) int {
 }
 
 func (f *managementFixture) read(r *http.Request, body any) {
-	if err := json.NewDecoder(r.Body).Decode(body); err != nil {
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(body); err != nil {
 		f.t.Errorf("decode %s body: %v", r.URL.Path, err)
 	}
 }
