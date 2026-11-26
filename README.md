@@ -17,7 +17,7 @@ flowchart LR
     clients["MCP Clients<br/>finance-bot, infra-bot, Cursor, Claude Code"]
     subgraph breaker["Breaker Go Binary"]
         proxy["MCP Proxy<br/>Streamable HTTP (/mcp)"]
-        console["Embedded 3-Mode Console<br/>Inspect & Rules + Live Circuit + Experiments"]
+        console["Embedded 3-Mode Console<br/>Inspect + Live + Experiments"]
         engine["Flagsmith Go SDK v5 Offline Engine<br/>+ Zero-Collateral Guard"]
         experiment["Policy Experiments<br/>Synthetic traffic runner"]
     end
@@ -140,12 +140,30 @@ UPSTREAM_CMD='python3 /path/to/mcp_server.py' ./breaker serve
 ## 3:00 demo walkthrough
 
 1. **0:00-0:30 · Compare, promote, and revert.** Start on **Experiments** with the demo at baseline. The offline replay shows that Strict and Balanced both prevent $675 across six historical runs and 15 calls, with zero VIP regressions. Click **Run Synthetic Experiment Traffic** to run 42 accounts (36 Standard and six VIP). In our verified Flagsmith Cloud run, each variant gets 14 runs: Balanced completes 10 of 14 tasks (71.4%), blocks $1,600, and wins with zero false positives (a new Flagsmith project hashes to its own deterministic split). All six $180 VIP transfers succeed across the three variants. Click **Promote Winner** and wait for **Promoted to Flagsmith · Synced**. This sets the Standard cap to $150 and the action cap to three per run, then turns the experiment off. Click **Revert** to restore the $500 default, six actions per run, and the active 34% / 33% / 33% split.
-2. **0:30-1:05 · Target the unguarded $400 call.** In **Inspect & Rules**, find the $400 `transfer_funds` call on `REC-1001` and click **Target**. Use the quick prompt "Cap standard account transfers at $50, keep VIP accounts at $250" and click **Preview Dry Run**.
-3. **1:05-1:40 · Review the proof and publish.** The Dry Run reports **2 blocked · 2 cancelled follow-ups · 11 preserved**. Use **Changed only** to show the $400 and $275 transfers and the two confirmations marked `CANCELLED_DOWNSTREAM`. Check that all four safety checks pass. With `policy_auto_approve` OFF, click **Approve & Push to Flagsmith** and show the change under **Active Deployments**.
-4. **1:40-2:25 · Trip the circuit mid-batch.** Open **Live Circuit** beside the Flagsmith dashboard and click **Run Live Batch**. Task 1 allows the $180 VIP transfer. Task 2 blocks the $400 Standard transfer under the new cap. Pause after Task 2 and switch `tool_transfer_funds` OFF in Flagsmith. The circuit opens and the agent loses `transfer_funds` via `tools/list_changed`.
+2. **0:30-1:05 · Target the unguarded $400 call.** In **Inspect**, find the $400 `transfer_funds` call on `REC-1001` and click **Target** (or **Write a rule for this**). Use the quick prompt "Cap standard account transfers at $50, keep VIP accounts at $250" and click **Preview Dry Run**.
+3. **1:05-1:40 · Review the proof and publish.** The Dry Run reports **2 blocked · 2 follow-ups cancelled · 11 unchanged**. Use **Changed only** to show the $400 and $275 transfers and the two confirmations marked cancelled. Check that all four safety checks pass. With `policy_auto_approve` OFF, click **Approve & Push to Flagsmith** and show the change under **Active deployments**.
+4. **1:40-2:25 · Trip the circuit mid-batch.** Open **Live** beside the Flagsmith dashboard and click **Run Live Batch**. Task 1 allows the $180 VIP transfer. Task 2 blocks the $400 Standard transfer under the new cap. Pause after Task 2 and switch `tool_transfer_funds` OFF in Flagsmith. The circuit opens and the agent loses `transfer_funds` via `tools/list_changed`.
 5. **2:25-3:00 · Resume and check the remaining decisions.** Task 3 escalates the $90 VIP transfer because the global kill switch is OFF. Task 4 attempts `modify_infra` in production and hits the infrastructure policy.
 
 **Autonomous mode:** Flip `policy_auto_approve` ON in Flagsmith when you want zero-collateral proposals (all 4 guard checks green) to auto-apply immediately without waiting on human click-through, while proposals with VIP regressions or safe-tool blocks are still held for **Override & Approve**.
+
+## Console & landing page
+
+Breaker ships with a redesigned 3-view console (**Inspect**, **Live**, **Experiments**) built into the Go binary (`web/`) and a standalone static landing page in `site/` ready for Vercel or GitHub Pages. See [DESIGN.md](DESIGN.md) for the shared tokens, typography, and "colour means state" system.
+
+![Inspect view showing Dry Run Proof](site/public/shots/inspect-dry-run.png)
+
+![Live view showing the circuit breaker tripped open](site/public/shots/live-circuit.png)
+
+![Experiments view showing Balanced winning across 42 synthetic identities](site/public/shots/experiments-results.png)
+
+To build the static landing page:
+
+```sh
+npm --prefix site install && npm --prefix site run build
+```
+
+Update `site/src/config.ts` with your repository and demo video URL before deploying `site/dist`.
 
 ## Project layout & tests
 
@@ -158,7 +176,9 @@ UPSTREAM_CMD='python3 /path/to/mcp_server.py' ./breaker serve
 | `internal/copilot`, `internal/llm`, `internal/runner` | Natural-language rule drafting, Gemini client, and live multi-agent batch runner |
 | `internal/api`, `internal/db`, `internal/seed` | Console REST/SSE API, Postgres repository and schema, and seeded demo records/runs |
 | `internal/experiments` | Synthetic MCP traffic runner and per-variant outcome metrics |
-| `web` | React + Vite console with Inspect & Rules, Live Circuit, and Experiments, embedded in the Go binary |
+| `web` | React + Vite console with Inspect, Live, and Experiments, embedded in the Go binary |
+| `site` | Standalone static landing page (`site/dist`) with animated circuit hero and real console screenshots |
+| `DESIGN.md` | Shared graphite/state design system, typography scale, and component rules |
 
 With Postgres 16 running on port `5439`, run the full Go test suite with race detection:
 
