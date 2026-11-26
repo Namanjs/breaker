@@ -4,5 +4,7 @@ bin/
 web/node_modules/
 web/dist/*
 !web/dist/.gitkeep
+site/node_modules/
+site/dist/
 .DS_Store
 *.log
