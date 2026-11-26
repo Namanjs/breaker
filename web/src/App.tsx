@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { post, type ApplyResult, type DraftResponse, type ExperimentVariantName } from './api'
 import { ExperimentsMode } from './ExperimentsMode'
 import { Header, type ConsoleMode } from './Header'
@@ -17,6 +17,16 @@ export function App() {
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const inFlight = useRef(false)
   const resetEpoch = useRef(0)
+
+  useEffect(() => {
+    if (!feedback || feedback.tone === 'red') return
+    const timer = setTimeout(() => {
+      setFeedback(current => (current === feedback ? null : current))
+    }, 6000)
+    return () => clearTimeout(timer)
+  }, [feedback])
+
+  const dismissFeedback = useCallback(() => setFeedback(null), [])
 
   const clearDraft = useCallback(() => {
     setDraft(null)
@@ -201,14 +211,14 @@ export function App() {
       />
 
       {environment.error && (
-        <div className="global-banner error" role="alert">
+        <div className="global-banner is-error" role="alert">
           <span>Flagsmith state error: {environment.error}</span>
         </div>
       )}
 
       {mode === 'live' && feedback?.action === 'reset' && (
         <div className="global-banner">
-          <ActionFeedback feedback={feedback} />
+          <ActionFeedback feedback={feedback} onDismiss={dismissFeedback} />
         </div>
       )}
 

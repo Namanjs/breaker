@@ -62,15 +62,30 @@ const CHECK_LABELS: Record<string, string> = {
   addresses_target_risk: 'Addresses target risk',
 }
 
-export function ActionFeedback({ feedback }: { feedback: Feedback | null }) {
+export function ActionFeedback({
+  feedback,
+  onDismiss,
+}: {
+  feedback: Feedback | null
+  onDismiss?: () => void
+}) {
   if (!feedback) return null
+  const tone = feedback.tone === 'green' ? 'allow' : feedback.tone === 'amber' ? 'hold' : 'block'
   return (
-    <p
-      className={`action-feedback ${feedback.tone}`}
+    <div
+      className={`inline-feedback tone-${tone}`}
       role={feedback.tone === 'red' ? 'alert' : 'status'}
     >
-      {feedback.message}
-    </p>
+      <span className="inline-feedback-body">
+        <span className={`status-dot dot-${tone}`} aria-hidden="true" />
+        <span>{feedback.message}</span>
+      </span>
+      {feedback.tone === 'red' && onDismiss && (
+        <button type="button" className="btn btn-ghost btn-xs" onClick={onDismiss}>
+          Dismiss
+        </button>
+      )}
+    </div>
   )
 }
 
