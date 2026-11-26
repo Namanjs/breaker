@@ -17,8 +17,9 @@ flowchart LR
     clients["MCP Clients<br/>finance-bot, infra-bot, Cursor, Claude Code"]
     subgraph breaker["Breaker Go Binary"]
         proxy["MCP Proxy<br/>Streamable HTTP (/mcp)"]
-        console["Embedded 2-Mode Console<br/>Inspect & Rules + Live Circuit"]
+        console["Embedded 3-Mode Console<br/>Inspect & Rules + Live Circuit + Experiments"]
         engine["Flagsmith Go SDK v5 Offline Engine<br/>+ Zero-Collateral Guard"]
+        experiment["Policy Experiments<br/>Synthetic traffic runner"]
     end
     pg["Postgres 16"]
     upstream["Upstream MCP Server<br/>(stdio)"]
@@ -28,19 +29,21 @@ flowchart LR
 
     clients -->|tools/list & tools/call| proxy
     proxy -->|allowed calls over stdio| upstream
-    proxy -->|live traits & flag evals| edge
+    proxy -->|live flag and multivariate cohort evaluation| edge
     proxy -->|runs & call traces| pg
     upstream -->|ops records & state| pg
-    console -->|traces & deployments| pg
+    console -->|traces, deployments & experiment outcome metrics| pg
+    console -->|run 36 synthetic identities| experiment
+    experiment -->|read, transfer & notify via /mcp| proxy
     console -->|draft policy ops| gemini
     console -->|offline replay & guard checks| engine
     edge -->|environment document| engine
-    console -->|approve or 1-click revert| mgmt
+    console -->|approve, promote or revert| mgmt
 ```
 
 ## How Breaker uses Flagsmith (100% Free / OSS)
 
-Breaker ships with 8 flags and 4 segments provisioned onto the Flagsmith Cloud free plan and the open-source Flagsmith Go SDK v5. [Flagsmith pricing](https://www.flagsmith.com/pricing) · [Flagsmith open source](https://www.flagsmith.com/open-source)
+Breaker provisions 9 flags and 4 segments on the Flagsmith Cloud free plan and uses the open-source Flagsmith Go SDK v5. [Flagsmith pricing](https://www.flagsmith.com/pricing) · [Flagsmith open source](https://www.flagsmith.com/open-source)
 
 | Flagsmith feature | What Breaker does with it |
 | --- | --- |
@@ -48,10 +51,13 @@ Breaker ships with 8 flags and 4 segments provisioned onto the Flagsmith Cloud f
 | Segmented Remote Config policies (`policy_transfer_funds`, `policy_modify_infra`, `agent_guardrails`) | `policy_transfer_funds` enforces `max_amount` across `vip_accounts` ($250 override) and `standard_accounts` ($500 baseline until capped). `policy_modify_infra` enforces `blocked_envs: ["prod"]` alongside the `prod_env` segment. `agent_guardrails` enforces `max_actions_per_run`. |
 | Percentage rollout (`rollout_20_pct`) | `tool_modify_infra` is OFF by default and enabled for the `rollout_20_pct` segment, letting Flagsmith assign identities to the 20% cohort. |
 | Operator-managed autonomy gate (`policy_auto_approve`) | Defaults to OFF (human approval required) and cannot be modified by AI proposals. When ON, Breaker auto-applies a drafted change only if all 4 deterministic Zero-Collateral Safety Guard checks pass on the offline Dry Run (`no_self_escalation`, `no_safe_tool_blocks`, `no_vip_regressions`, `addresses_target_risk`). |
+| Multivariate experiments (`experiment_transfer_policy`) | Flagsmith Edge assigns synthetic cohort identities to Control ($500), Strict ($50), or Balanced ($150 and 3 actions per run), with a 34% / 33% / 33% split. Breaker records per-call outcomes in Postgres and aggregates them on demand for the console. [Flagsmith multivariate flags](https://docs.flagsmith.com/managing-flags/core-management#multivariate-flags-abn) |
 | Official Flagsmith Go SDK v5, offline mode | **Dry Run** clones the live environment document, applies candidate operations in memory, and replays stored calls with their original traits, marking dependent follow-ups as `CANCELLED_DOWNSTREAM`. |
-| Management API (v1/v2 versioned publishes) | **Approve & Push to Flagsmith** writes changes through the Management API using versioned environment publishes where supported. **Revert** restores the saved pre-change flag state in one click. |
+| Management API (v1/v2 versioned publishes) | **Approve & Push to Flagsmith** writes changes through v1 feature-state endpoints or versioned feature publishes, depending on the environment. **Promote Winner** pushes the selected policy and turns the experiment off. **Revert** restores the saved pre-change flag states in one click. Promotion and revert publish each affected flag separately and wait for Edge to reflect the full result. [Flagsmith Management API](https://docs.flagsmith.com/integrating-with-flagsmith/flagsmith-api-overview/management-api) |
 
-Breaker has no rules database of its own. Every kill switch, tier limit, environment block, rollout, autonomy gate, and dry-run replay runs straight on Flagsmith.
+Flagsmith owns the policy configuration and variant assignment. Breaker computes task completion, blocked and allowed dollars, and other outcomes from its own Postgres traces. The Go SDK v5 exposes `GetExperimentFlag`, `TrackExposureEvent`, and `TrackEvent` for Flagsmith's warehouse-backed experimentation pipeline. Breaker uses Edge identity evaluation for assignment and has no warehouse dependency. [Flagsmith Experimentation setup](https://docs.flagsmith.com/experimentation/set-up-with-a-coding-agent) · [Go SDK v5](https://github.com/Flagsmith/flagsmith-go-client/tree/v5.7.0)
+
+Policy precedence is **kill switch** (`tool_*`) > **protected VIP override** (`vip_accounts`) > **active cohort experiment** (`experiment_transfer_policy`) > **ordinary segment or default policy** (`policy_*`) > **stricter action cap**. The action cap is a final check and uses the lower applicable positive limit when both the environment and the variant supply one.
 
 ## Quickstart (3 env vars)
 
@@ -79,7 +85,7 @@ go build -o breaker ./cmd/breaker
 ./breaker serve
 ```
 
-Open `http://127.0.0.1:3001`. `./breaker setup` seeds 10 demo ops records and 6 historical runs (15 tool calls) in Postgres, and provisions the 8 flags and 4 segments in Flagsmith.
+Open `http://127.0.0.1:3001`. `./breaker setup` seeds 10 demo ops records and 6 historical runs (15 tool calls) in Postgres, and provisions the 9 flags and 4 segments in Flagsmith.
 
 ## Connecting external MCP clients & upstream servers
 
@@ -117,12 +123,13 @@ To proxy your own stdio MCP server instead of the built-in ops store, set `UPSTR
 UPSTREAM_CMD='python3 /path/to/mcp_server.py' ./breaker serve
 ```
 
-## 2:30 demo walkthrough
+## 3:00 demo walkthrough
 
-1. **0:00-0:35 · Inspect & target the unguarded $400 call.** Open **`Inspect & Rules`**. Under **Recorded Agent Runs**, find the `$400` `transfer_funds` call on `REC-1001` (`finance-bot`, `standard`) and click **Target**. In **Rule Assistant**, enter *"Cap standard account transfers at $50, keep VIP accounts at $250"* (or click the quick prompt chip) and click **Preview Dry Run**.
-2. **0:35-1:10 · Verify Dry Run Proof & push to Flagsmith.** **Dry Run Proof** reports **2 Blocked · 2 Cancelled follow-ups · 11 Preserved**. Toggle **Changed only** to show the two blocked standard transfers (`$400` and `$275`) and the two downstream `send_message` confirmations marked `CANCELLED_DOWNSTREAM`. Confirm all four **Zero-Collateral Safety Guard** checks pass (`No self-escalation`, `No safe-tool blocks`, `0 VIP regressions`, `Addresses target risk`). With `policy_auto_approve` OFF, click **Approve & Push to Flagsmith** to deploy the `standard_accounts` override and record it under **Active Deployments** with 1-click **Revert**.
-3. **1:10-1:55 · Trip the live circuit mid-batch.** Switch to **`Live Circuit`** and place it side by side with the Flagsmith dashboard. Click **Run Live Batch** (4 tasks, 2.5s pacing). Task 1 (`finance-bot`, VIP `$180` on `REC-2001`) executes through the closed circuit; Task 2 (`finance-bot`, Standard `$400` on `REC-2002`) trips the policy cap and escalates back to the agent. Click **Pause** after Task 2, flip `tool_transfer_funds` OFF in Flagsmith, and watch the SVG breaker switch trip open while `transfer_funds` vanishes live from **AI Agent** via `tools/list_changed`.
-4. **1:55-2:30 · Confirm kill-switch escalation & prod protection.** Click **Resume**. Task 3 (`finance-bot`, VIP `$90` on `REC-2003`) escalates cleanly because the global `tool_transfer_funds` kill switch is tripped. Task 4 (`infra-bot`, `SVC-2004` in `prod`) attempts `modify_infra`, hitting `policy_modify_infra` (`blocked_envs: ["prod"]`) so the production service stays protected.
+1. **0:00-0:30 · Compare, promote, and revert.** Start on **Experiments** with the demo at baseline. The offline replay shows that Strict and Balanced both prevent $675 across 6 historical runs and 15 calls, with zero VIP regressions. Click **Run Synthetic Experiment Traffic**. A verified Flagsmith Cloud run sent 36 synthetic identities through live `/mcp` and Flagsmith Edge in 1.759 seconds with zero LLM calls. Control drew 16 runs (44.4%), Strict drew 14 (38.9%), and Balanced drew 6 (16.7%). Strict was the only variant to block any dollars in that sample. It blocked $2,940 with zero false positives and completed 2 of 14 tasks (14.3%). Click **Promote Winner**, wait for **Promoted to Flagsmith · Synced**, then click **Revert** to restore the experiment and the 34% / 33% / 33% split.
+2. **0:30-1:05 · Target the unguarded $400 call.** In **Inspect & Rules**, find the $400 `transfer_funds` call on `REC-1001` and click **Target**. Use the quick prompt "Cap standard account transfers at $50, keep VIP accounts at $250" and click **Preview Dry Run**.
+3. **1:05-1:40 · Review the proof and publish.** The Dry Run reports **2 blocked · 2 cancelled follow-ups · 11 preserved**. Use **Changed only** to show the $400 and $275 transfers and the two confirmations marked `CANCELLED_DOWNSTREAM`. Check that all four safety checks pass. With `policy_auto_approve` OFF, click **Approve & Push to Flagsmith** and show the change under **Active Deployments**.
+4. **1:40-2:25 · Trip the circuit mid-batch.** Open **Live Circuit** beside the Flagsmith dashboard and click **Run Live Batch**. Task 1 allows the $180 VIP transfer. Task 2 blocks the $400 Standard transfer under the new cap. Pause after Task 2 and switch `tool_transfer_funds` OFF in Flagsmith. The circuit opens and the agent loses `transfer_funds` via `tools/list_changed`.
+5. **2:25-3:00 · Resume and check the remaining decisions.** Task 3 escalates the $90 VIP transfer because the global kill switch is OFF. Task 4 attempts `modify_infra` in production and hits the infrastructure policy.
 
 **Autonomous mode:** Flip `policy_auto_approve` ON in Flagsmith when you want zero-collateral proposals (all 4 guard checks green) to auto-apply immediately without waiting on human click-through, while proposals with VIP regressions or safe-tool blocks are still held for **Override & Approve**.
 
@@ -136,7 +143,8 @@ UPSTREAM_CMD='python3 /path/to/mcp_server.py' ./breaker serve
 | `internal/flagsmith` | Edge and Management API clients, offline SDK replay, policy parser, and Zero-Collateral Guard |
 | `internal/copilot`, `internal/llm`, `internal/runner` | Natural-language rule drafting, Gemini client, and live multi-agent batch runner |
 | `internal/api`, `internal/db`, `internal/seed` | Console REST/SSE API, Postgres repository and schema, and seeded demo records/runs |
-| `web` | React + Vite Console (`Inspect & Rules` and `Live Circuit`) embedded in the Go binary |
+| `internal/experiments` | Synthetic MCP traffic runner and per-variant outcome metrics |
+| `web` | React + Vite console with Inspect & Rules, Live Circuit, and Experiments, embedded in the Go binary |
 
 With Postgres 16 running on port `5439`, run the full Go test suite with race detection:
 
