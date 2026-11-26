@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 )
 
 func ValidateProposalOps(doc *EnvironmentDocument, ops []PolicyOp) error {
@@ -161,7 +162,7 @@ func ValidatePolicyConfigs(ops []PolicyOp) error {
 		if op.Type == RemoveSegmentOverride {
 			continue
 		}
-		if op.FeatureName != refundPolicy && op.FeatureName != "agent_guardrails" {
+		if !strings.HasPrefix(op.FeatureName, "policy_") && op.FeatureName != "agent_guardrails" {
 			continue
 		}
 		value, err := RemoteConfigString(op.RemoteConfig)
@@ -170,8 +171,8 @@ func ValidatePolicyConfigs(ops []PolicyOp) error {
 				return fmt.Errorf("operation %d: %s requires remote_config", i+1, op.FeatureName)
 			}
 			flag := FlagEval{StringValue: *value}
-			if op.FeatureName == refundPolicy {
-				_, err = flag.RefundPolicy()
+			if strings.HasPrefix(op.FeatureName, "policy_") {
+				_, err = flag.ToolPolicy()
 			} else {
 				_, err = flag.AgentGuardrails()
 			}

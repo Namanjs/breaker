@@ -14,8 +14,8 @@ import (
 
 type CallContext struct {
 	RunID       string
-	TicketID    string
-	OrderID     string
+	TaskID      string
+	RecordID    string
 	AgentID     string
 	Env         string
 	ExtraTraits map[string]any
@@ -24,14 +24,20 @@ type CallContext struct {
 func callContextFromHeaders(headers http.Header) CallContext {
 	meta := CallContext{
 		RunID:       headers.Get("X-Run-Id"),
-		TicketID:    headers.Get("X-Ticket-Id"),
-		OrderID:     headers.Get("X-Order-Id"),
+		TaskID:      headers.Get("X-Task-Id"),
+		RecordID:    headers.Get("X-Record-Id"),
 		AgentID:     headers.Get("X-Agent-Id"),
 		Env:         headers.Get("X-Env"),
 		ExtraTraits: make(map[string]any),
 	}
+	if meta.TaskID == "" {
+		meta.TaskID = headers.Get("X-Ticket-Id")
+	}
+	if meta.RecordID == "" {
+		meta.RecordID = headers.Get("X-Order-Id")
+	}
 	if meta.AgentID == "" {
-		meta.AgentID = "support-bot"
+		meta.AgentID = "finance-bot"
 	}
 	if meta.Env == "" {
 		meta.Env = "prod"
@@ -56,23 +62,23 @@ func (HeaderAndArgResolver) Resolve(_ context.Context, meta CallContext, _ strin
 	traits["agent_id"] = meta.AgentID
 	traits["env"] = meta.Env
 	if amount, ok := flagsmith.Numeric(args["amount"]); ok {
-		traits["order_amount"] = amount
+		traits["amount"] = amount
 	}
 	return traits, nil
 }
 
-type OrderTraitResolver struct {
+type RecordTraitResolver struct {
 	Store *db.Store
 }
 
-func (r OrderTraitResolver) Resolve(ctx context.Context, meta CallContext, _ string, args map[string]any) (map[string]any, error) {
-	id := orderID(meta, args)
+func (r RecordTraitResolver) Resolve(ctx context.Context, meta CallContext, _ string, args map[string]any) (map[string]any, error) {
+	id := recordID(meta, args)
 	if id == "" {
 		return nil, nil
 	}
-	order, err := r.Store.GetOrder(ctx, id)
+	record, err := r.Store.GetRecord(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// The upstream tool owns the missing-order error.
+		// The upstream tool owns the missing-record error.
 		return nil, nil
 	}
 	if err != nil {
@@ -80,9 +86,9 @@ func (r OrderTraitResolver) Resolve(ctx context.Context, meta CallContext, _ str
 	}
 	amount, ok := flagsmith.Numeric(args["amount"])
 	if !ok {
-		amount = order.Amount
+		amount = record.Amount
 	}
-	return map[string]any{"customer_tier": order.CustomerTier, "order_amount": amount}, nil
+	return map[string]any{"account_tier": record.Tier, "env": record.Env, "resource_kind": record.Kind, "amount": amount}, nil
 }
 
 type CompositeTraitResolver []TraitResolver
@@ -99,9 +105,9 @@ func (c CompositeTraitResolver) Resolve(ctx context.Context, meta CallContext, t
 	return traits, nil
 }
 
-func orderID(meta CallContext, args map[string]any) string {
-	if id, _ := args["order_id"].(string); id != "" {
+func recordID(meta CallContext, args map[string]any) string {
+	if id, _ := args["record_id"].(string); id != "" {
 		return id
 	}
-	return meta.OrderID
+	return meta.RecordID
 }

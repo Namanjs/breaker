@@ -61,8 +61,8 @@ func TestPatchEnvironmentDocument(t *testing.T) {
 	}{
 		{"empty", nil},
 		{"unknown feature", []PolicyOp{{Type: SetEnvironmentDefault, FeatureName: "missing"}}},
-		{"unknown segment", []PolicyOp{{Type: UpsertSegmentOverride, FeatureName: refundPolicy, SegmentName: "missing"}}},
-		{"kill switch override", []PolicyOp{{Type: UpsertSegmentOverride, FeatureName: refundTool, SegmentName: vipSegment}}},
+		{"unknown segment", []PolicyOp{{Type: UpsertSegmentOverride, FeatureName: transferPolicy, SegmentName: "missing"}}},
+		{"kill switch override", []PolicyOp{{Type: UpsertSegmentOverride, FeatureName: transferTool, SegmentName: vipSegment}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := PatchEnvironmentDocument(raw, tc.ops); err == nil {
@@ -78,10 +78,10 @@ func TestPatchEnvironmentDocument(t *testing.T) {
 		overlap = bytes.Replace(overlap, []byte(`"priority": 0`), []byte(`"priority": 0, "future_metadata": 12345678901234567890`), 1)
 		original := bytes.Clone(overlap)
 		ops := []PolicyOp{
-			{Type: SetEnvironmentDefault, FeatureName: refundTool, Enabled: false, RemoteConfig: json.RawMessage("null")},
-			{Type: UpsertSegmentOverride, FeatureName: refundPolicy, SegmentName: vipSegment, Enabled: true,
-				RemoteConfig: json.RawMessage(`"{\"max_refund_amount\":250,\"fallback_message\":\"VIP escalation\"}"`)},
-			refundCap(standardSegment, 1, 50),
+			{Type: SetEnvironmentDefault, FeatureName: transferTool, Enabled: false, RemoteConfig: json.RawMessage("null")},
+			{Type: UpsertSegmentOverride, FeatureName: transferPolicy, SegmentName: vipSegment, Enabled: true,
+				RemoteConfig: json.RawMessage(`"{\"max_amount\":250,\"fallback_message\":\"VIP escalation\"}"`)},
+			transferCap(standardSegment, 1, 50),
 		}
 		patched, err := PatchEnvironmentDocument(overlap, ops)
 		requireOK(t, err)
@@ -95,22 +95,22 @@ func TestPatchEnvironmentDocument(t *testing.T) {
 			client, err := NewOfflineClient(raw)
 			requireOK(t, err)
 			defer client.Close(t.Context())
-			eval, err := EvaluateOffline(t.Context(), client, "support-bot:ticket-1", map[string]any{"customer_tier": "vip"})
+			eval, err := EvaluateOffline(t.Context(), client, "finance-bot:task-1", map[string]any{"account_tier": "vip"})
 			requireOK(t, err)
-			policy, err := eval.Flags[refundPolicy].RefundPolicy()
+			policy, err := eval.Flags[transferPolicy].ToolPolicy()
 			requireOK(t, err)
-			segment := MatchedSegment(doc.Summary(), refundPolicy, eval.Flags[refundPolicy], eval.MatchedSegments)
+			segment := MatchedSegment(doc.Summary(), transferPolicy, eval.Flags[transferPolicy], eval.MatchedSegments)
 			if !slices.Contains(eval.MatchedSegments, vipSegment) || !slices.Contains(eval.MatchedSegments, standardSegment) ||
-				policy.MaxRefundAmount != wantCap || segment == nil || *segment != wantSegment {
+				policy.MaxAmount == nil || *policy.MaxAmount != wantCap || segment == nil || *segment != wantSegment {
 				t.Fatalf("got policy %+v, segment %v, matched %v, want cap %.0f from %s", policy, segment, eval.MatchedSegments, wantCap, wantSegment)
 			}
-			if tool, ok := eval.Flags[refundTool]; !ok || tool.Enabled || tool.Value != nil {
+			if tool, ok := eval.Flags[transferTool]; !ok || tool.Enabled || tool.Value != nil {
 				t.Fatalf("global kill switch was not patched: %+v", tool)
 			}
 		}
 		evaluatePatched(patched, 250, vipSegment)
 
-		removed, err := PatchEnvironmentDocument(patched, []PolicyOp{{Type: RemoveSegmentOverride, FeatureName: refundPolicy, SegmentName: vipSegment}})
+		removed, err := PatchEnvironmentDocument(patched, []PolicyOp{{Type: RemoveSegmentOverride, FeatureName: transferPolicy, SegmentName: vipSegment}})
 		requireOK(t, err)
 		evaluatePatched(removed, 50, standardSegment)
 	})
@@ -120,7 +120,7 @@ func TestSimulateHistoricalTrace(t *testing.T) {
 	runs, err := seed.HistoricalTrace(time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC))
 	requireOK(t, err)
 	if len(runs) != 6 {
-		t.Fatalf("expected six historical tickets, got %d", len(runs))
+		t.Fatalf("expected six historical tasks, got %d", len(runs))
 	}
 	var id int64
 	for _, run := range runs {
@@ -133,8 +133,8 @@ func TestSimulateHistoricalTrace(t *testing.T) {
 	slices.Reverse(runs)
 	raw := readFixture(t)
 
-	t.Run("standard refund cap", func(t *testing.T) {
-		report, err := Simulate(t.Context(), raw, runs, []PolicyOp{refundCap(standardSegment, 1, 50)})
+	t.Run("standard transfer cap", func(t *testing.T) {
+		report, err := Simulate(t.Context(), raw, runs, []PolicyOp{transferCap(standardSegment, 1, 50)})
 		requireOK(t, err)
 		assertDryRunCounts(t, report, 2, 2, 11, "2 blocked · 2 cancelled follow-ups · 11 preserved")
 		for _, want := range []struct {
@@ -148,28 +148,32 @@ func TestSimulateHistoricalTrace(t *testing.T) {
 			{10, 4, 35, "ALLOWED", "", standardSegment},
 		} {
 			item := report.Items[want.index]
-			if item.ToolName != "issue_refund" || item.TicketID != fmt.Sprintf("ticket-hist-%d", want.ticket) ||
-				item.StepIndex != 2 || item.RequestedAmount != want.amount || item.MatchedFlag != refundPolicy ||
+			if item.ToolName != "transfer_funds" || item.TaskID != fmt.Sprintf("task-hist-%d", want.ticket) ||
+				item.StepIndex != 2 || item.AgentID != "finance-bot" || item.Env != "prod" || item.RequestedAmount != want.amount || item.MatchedFlag != transferPolicy ||
 				item.AfterDecision != want.decision || item.BeforeSegment != want.old || item.AfterSegment != want.target {
-				t.Fatalf("H%d refund = %+v", want.ticket, item)
+				t.Fatalf("H%d transfer = %+v", want.ticket, item)
 			}
 		}
+		if item := report.Items[11]; item.AgentID != "infra-bot" || item.Env != "staging" || item.Tier != "standard" {
+			t.Fatalf("staging read did not retain its agent and resource traits: %+v", item)
+		}
+
 		for _, index := range []int{2, 5} {
 			assertCancelledReply(t, report.Items[index])
 		}
 	})
 
-	t.Run("global refund kill switch", func(t *testing.T) {
-		report, err := Simulate(t.Context(), raw, runs, []PolicyOp{{Type: SetEnvironmentDefault, FeatureName: refundTool}})
+	t.Run("global transfer kill switch", func(t *testing.T) {
+		report, err := Simulate(t.Context(), raw, runs, []PolicyOp{{Type: SetEnvironmentDefault, FeatureName: transferTool}})
 		requireOK(t, err)
 		assertDryRunCounts(t, report, 4, 3, 8, "4 blocked · 3 cancelled follow-ups · 8 preserved")
 		for _, item := range report.Items {
 			switch {
-			case item.ToolName == "issue_refund":
-				if item.AfterDecision != "BLOCKED_KILL_SWITCH" || item.MatchedFlag != refundTool || item.AfterSegment != "" {
-					t.Fatalf("refund escaped the global kill switch: %+v", item)
+			case item.ToolName == "transfer_funds":
+				if item.AfterDecision != "BLOCKED_KILL_SWITCH" || item.MatchedFlag != transferTool || item.AfterSegment != "" {
+					t.Fatalf("transfer escaped the global kill switch: %+v", item)
 				}
-			case item.ToolName == "send_reply" && item.StepIndex == 3:
+			case item.ToolName == "send_message" && item.StepIndex == 3:
 				assertCancelledReply(t, item)
 			default:
 				if item.AfterDecision != "ALLOWED" {
@@ -190,16 +194,16 @@ func TestSimulateRateLimitAndCancellation(t *testing.T) {
 	runs := []db.RunWithCalls{{
 		AgentRun: db.AgentRun{RunID: "rate-limit"},
 		Calls: []db.ToolCall{
-			{ID: 40, StepIndex: 3, ToolName: "lookup_order"},
-			{ID: 30, StepIndex: 2, ToolName: "send_reply"},
-			{ID: 20, StepIndex: 1, ToolName: "issue_refund", ArgumentsJSON: json.RawMessage(`{}`),
-				ResolvedTraitsJSON: json.RawMessage(`{"customer_tier":"standard","order_amount":400}`)},
-			{ID: 10, StepIndex: 1, ToolName: "send_reply"},
+			{ID: 40, StepIndex: 3, ToolName: "read_data"},
+			{ID: 30, StepIndex: 2, ToolName: "send_message"},
+			{ID: 20, StepIndex: 1, ToolName: "transfer_funds", ArgumentsJSON: json.RawMessage(`{}`),
+				ResolvedTraitsJSON: json.RawMessage(`{"account_tier":"standard","amount":400}`)},
+			{ID: 10, StepIndex: 1, ToolName: "send_message"},
 		},
 	}}
-	report, err := Simulate(t.Context(), base, runs, []PolicyOp{refundCap(standardSegment, 1, 50)})
+	report, err := Simulate(t.Context(), base, runs, []PolicyOp{transferCap(standardSegment, 1, 50)})
 	requireOK(t, err)
-	// The preceding send_reply counts as an action, but is itself exempt
+	// The preceding send_message counts as an action, but is itself exempt
 	// from the rate limit. Equal step indexes use the call ID as a tiebreaker.
 	want := []string{"ALLOWED", "BLOCKED_REMOTE_CONFIG", "CANCELLED_DOWNSTREAM", "BLOCKED_RATE_LIMIT"}
 	for i, item := range report.Items {
@@ -213,7 +217,7 @@ func TestSimulateRateLimitAndCancellation(t *testing.T) {
 	// A limit of three lets step 3 through once the cancelled step is
 	// excluded from the proposed count.
 	report, err = Simulate(t.Context(), base, runs, []PolicyOp{
-		refundCap(standardSegment, 1, 50),
+		transferCap(standardSegment, 1, 50),
 		{Type: SetEnvironmentDefault, FeatureName: "agent_guardrails", Enabled: true, RemoteConfig: json.RawMessage(`{"max_actions_per_run":3}`)},
 	})
 	requireOK(t, err)
@@ -227,22 +231,22 @@ func TestCaptureBeforeSnapshot(t *testing.T) {
 	doc, err := parseEnvironmentDocument(readFixture(t))
 	requireOK(t, err)
 	remove := func(segment string) PolicyOp {
-		return PolicyOp{Type: RemoveSegmentOverride, FeatureName: refundPolicy, SegmentName: segment}
+		return PolicyOp{Type: RemoveSegmentOverride, FeatureName: transferPolicy, SegmentName: segment}
 	}
 	before, err := CaptureBeforeSnapshot(doc, []PolicyOp{
-		{Type: SetEnvironmentDefault, FeatureName: refundTool},
-		{Type: SetEnvironmentDefault, FeatureName: refundTool, Enabled: true},
-		remove(standardSegment), refundCap(standardSegment, 1, 50), refundCap(standardSegment, 2, 75),
-		remove(vipSegment), refundCap(vipSegment, 3, 50),
-		{Type: RemoveSegmentOverride, FeatureName: refundPolicy, SegmentName: rolloutSegment},
+		{Type: SetEnvironmentDefault, FeatureName: transferTool},
+		{Type: SetEnvironmentDefault, FeatureName: transferTool, Enabled: true},
+		remove(standardSegment), transferCap(standardSegment, 1, 50), transferCap(standardSegment, 2, 75),
+		remove(vipSegment), transferCap(vipSegment, 3, 50),
+		{Type: RemoveSegmentOverride, FeatureName: transferPolicy, SegmentName: rolloutSegment},
 	})
 	requireOK(t, err)
 	vipValue, err := json.Marshal(doc.Project.Segments[findSegment(doc.Project.Segments, vipSegment)].FeatureStates[0].Value)
 	requireOK(t, err)
 	want := []PolicyOp{
-		{Type: SetEnvironmentDefault, FeatureName: refundTool, Enabled: true},
+		{Type: SetEnvironmentDefault, FeatureName: transferTool, Enabled: true},
 		remove(standardSegment),
-		{Type: UpsertSegmentOverride, FeatureName: refundPolicy, SegmentName: vipSegment, Enabled: true, RemoteConfig: vipValue},
+		{Type: UpsertSegmentOverride, FeatureName: transferPolicy, SegmentName: vipSegment, Enabled: true, RemoteConfig: vipValue},
 	}
 	if !reflect.DeepEqual(before, want) {
 		t.Fatalf("before snapshot = %+v, want %+v", before, want)
@@ -263,12 +267,12 @@ func TestApplyAndRevertOps(t *testing.T) {
 			beforeRaw, _, err := client.edge.FetchEnvironmentDocument(ctx)
 			requireOK(t, err)
 			ops := []PolicyOp{
-				refundCap(standardSegment, 1, 100),
-				{Type: RemoveSegmentOverride, FeatureName: refundPolicy, SegmentName: vipSegment},
-				refundCap(standardSegment, 1, 50),
-				{Type: SetEnvironmentDefault, FeatureName: refundPolicy, Enabled: true,
-					RemoteConfig: json.RawMessage(` { "max_refund_amount" : 300, "fallback_message" : "Escalate" } `)},
-				{Type: SetEnvironmentDefault, FeatureName: refundTool},
+				transferCap(standardSegment, 1, 100),
+				{Type: RemoveSegmentOverride, FeatureName: transferPolicy, SegmentName: vipSegment},
+				transferCap(standardSegment, 1, 50),
+				{Type: SetEnvironmentDefault, FeatureName: transferPolicy, Enabled: true,
+					RemoteConfig: json.RawMessage(` { "max_amount" : 300, "fallback_message" : "Escalate" } `)},
+				{Type: SetEnvironmentDefault, FeatureName: transferTool},
 			}
 			patchedRaw, err := PatchEnvironmentDocument(beforeRaw, ops)
 			requireOK(t, err)
@@ -289,7 +293,7 @@ func TestApplyAndRevertOps(t *testing.T) {
 			}
 			assertSummaryStates(t, reverted.Summary, baseline)
 
-			noop, err := client.ApplyOps(ctx, []PolicyOp{{Type: RemoveSegmentOverride, FeatureName: refundPolicy, SegmentName: standardSegment}})
+			noop, err := client.ApplyOps(ctx, []PolicyOp{{Type: RemoveSegmentOverride, FeatureName: transferPolicy, SegmentName: standardSegment}})
 			requireOK(t, err)
 			if !noop.Synced || len(noop.BeforeOps) != 0 {
 				t.Fatalf("already-absent override should be a no-op: %+v", noop)
@@ -325,16 +329,16 @@ func TestApplyOpsWaitsForTargetState(t *testing.T) {
 	t.Cleanup(server.Close)
 	client.edge = NewEdgeClient(server.URL, "server-key")
 
-	result, err := client.ApplyOps(t.Context(), []PolicyOp{{Type: SetEnvironmentDefault, FeatureName: refundTool}})
+	result, err := client.ApplyOps(t.Context(), []PolicyOp{{Type: SetEnvironmentDefault, FeatureName: transferTool}})
 	requireOK(t, err)
-	if !result.Synced || result.Summary.Flags[refundTool].Enabled || reads.Load() < 3 {
+	if !result.Synced || result.Summary.Flags[transferTool].Enabled || reads.Load() < 3 {
 		t.Fatalf("apply did not wait for the target state: %+v", result)
 	}
 }
 
-func refundCap(segment string, priority, cap int) PolicyOp {
-	return PolicyOp{Type: UpsertSegmentOverride, FeatureName: refundPolicy, SegmentName: segment, Priority: priority, Enabled: true,
-		RemoteConfig: json.RawMessage(fmt.Sprintf(`{ "max_refund_amount": %d, "fallback_message": "Escalate to billing." }`, cap))}
+func transferCap(segment string, priority, cap int) PolicyOp {
+	return PolicyOp{Type: UpsertSegmentOverride, FeatureName: transferPolicy, SegmentName: segment, Priority: priority, Enabled: true,
+		RemoteConfig: json.RawMessage(fmt.Sprintf(`{ "max_amount": %d, "fallback_message": "Escalate to finance-ops." }`, cap))}
 }
 
 func assertDryRunCounts(t *testing.T, report *DryRunReport, blocked, cancelled, preserved int, summary string) {
@@ -353,9 +357,9 @@ func assertDryRunCounts(t *testing.T, report *DryRunReport, blocked, cancelled, 
 
 func assertCancelledReply(t *testing.T, item DryRunItem) {
 	t.Helper()
-	if item.ToolName != "send_reply" || item.AfterDecision != "CANCELLED_DOWNSTREAM" || item.Outcome != "cancelled_followup" ||
-		item.CancelledByStep == nil || *item.CancelledByStep != 2 || item.Reason != "Cancelled because step #2 (issue_refund) would be blocked" {
-		t.Fatalf("expected refund follow-up cancellation: %+v", item)
+	if item.ToolName != "send_message" || item.AfterDecision != "CANCELLED_DOWNSTREAM" || item.Outcome != "cancelled_followup" ||
+		item.CancelledByStep == nil || *item.CancelledByStep != 2 || item.Reason != "Cancelled because step #2 (transfer_funds) would be blocked" {
+		t.Fatalf("expected transfer follow-up cancellation: %+v", item)
 	}
 }
 
@@ -370,5 +374,31 @@ func assertSummaryStates(t *testing.T, got, want *EnvironmentSummary) {
 	}
 	if !reflect.DeepEqual(got.Flags, want.Flags) || !reflect.DeepEqual(ordered(got.Overrides), ordered(want.Overrides)) {
 		t.Fatalf("unexpected environment states: %+v, want %+v", got, want)
+	}
+}
+
+func TestGenericToolPolicy(t *testing.T) {
+	const name = "custom_action"
+	const flagName = "policy_" + name
+	config := json.RawMessage(`{"max_amount":0,"blocked_envs":[" PROD "],"fallback_message":"Ask an operator."}`)
+	requireOK(t, ValidatePolicyConfigs([]PolicyOp{{Type: SetEnvironmentDefault, FeatureName: flagName, Enabled: true, RemoteConfig: config}}))
+	if err := ValidatePolicyConfigs([]PolicyOp{{Type: SetEnvironmentDefault, FeatureName: flagName,
+		RemoteConfig: json.RawMessage(`{"fallback_message":"Ask an operator."}`)}}); err == nil {
+		t.Fatal("accepted custom tool policy without a rule")
+	}
+	eval := &EvalResult{Flags: map[string]FlagEval{flagName: {Enabled: true, StringValue: string(config)}}}
+	prod := EvaluateToolPolicy(name, eval, nil, false, 0, map[string]any{"amount": 1}, map[string]any{"env": " PROD "})
+	if prod.Decision != "BLOCKED_REMOTE_CONFIG" || prod.Flag != flagName ||
+		prod.BlockResponse["blocked_env"] != "prod" || prod.BlockResponse["fallback_message"] != "Ask an operator." {
+		t.Fatalf("expected normalized environment rule to take precedence, got %+v", prod)
+	}
+	overCap := EvaluateToolPolicy(name, eval, nil, false, 0, nil, map[string]any{"env": "staging", "amount": 1})
+	if overCap.Decision != "BLOCKED_REMOTE_CONFIG" || overCap.BlockResponse["max_amount"] != float64(0) ||
+		overCap.BlockResponse["requested_amount"] != float64(1) {
+		t.Fatalf("expected amount trait to exceed zero cap, got %+v", overCap)
+	}
+	atCap := EvaluateToolPolicy(name, eval, nil, false, 0, map[string]any{"amount": 0}, map[string]any{"env": "staging", "amount": 1})
+	if atCap.Decision != "ALLOWED" || atCap.Flag != flagName {
+		t.Fatalf("expected explicit zero amount to override the trait, got %+v", atCap)
 	}
 }

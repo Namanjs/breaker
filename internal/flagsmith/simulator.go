@@ -25,11 +25,13 @@ type DryRunReport struct {
 type DryRunItem struct {
 	CallID          int64   `json:"call_id"`
 	RunID           string  `json:"run_id"`
-	TicketID        string  `json:"ticket_id"`
-	OrderID         string  `json:"order_id"`
+	TaskID          string  `json:"task_id"`
+	RecordID        string  `json:"record_id"`
 	StepIndex       int     `json:"step_index"`
 	ToolName        string  `json:"tool_name"`
-	CustomerTier    string  `json:"customer_tier"`
+	Tier            string  `json:"tier"`
+	AgentID         string  `json:"agent_id"`
+	Env             string  `json:"env"`
 	RequestedAmount float64 `json:"requested_amount"`
 	BeforeDecision  string  `json:"before_decision"`
 	AfterDecision   string  `json:"after_decision"`
@@ -95,24 +97,30 @@ func Simulate(ctx context.Context, rawDoc []byte, runs []db.RunWithCalls, ops []
 			}
 
 			agentID, _ := traits["agent_id"].(string)
-			identity := ScopedIdentity(agentID, run.TicketID, run.RunID)
-			amount := RefundAmount(args, traits)
+			if agentID == "" {
+				agentID = run.AgentID
+			}
+			identity := ScopedIdentity(agentID, run.TaskID, run.RunID)
+			amount := ActionAmount(args, traits)
 			beforeEval, err := EvaluateOffline(ctx, baselineClient, identity, traits)
-			before := EvaluateToolPolicy(call.ToolName, beforeEval, err, beforeSummary.ToolHidden(call.ToolName), baselineCount, amount)
+			before := EvaluateToolPolicy(call.ToolName, beforeEval, err, beforeSummary.ToolHidden(call.ToolName), baselineCount, args, traits)
 			afterEval, err := EvaluateOffline(ctx, proposedClient, identity, traits)
-			after := EvaluateToolPolicy(call.ToolName, afterEval, err, afterSummary.ToolHidden(call.ToolName), proposedCount, amount)
+			after := EvaluateToolPolicy(call.ToolName, afterEval, err, afterSummary.ToolHidden(call.ToolName), proposedCount, args, traits)
 
 			item := DryRunItem{
-				CallID: call.ID, RunID: run.RunID, TicketID: run.TicketID, OrderID: run.OrderID,
-				StepIndex: call.StepIndex, ToolName: call.ToolName, CustomerTier: run.CustomerTier,
+				CallID: call.ID, RunID: run.RunID, TaskID: run.TaskID, RecordID: run.RecordID,
+				StepIndex: call.StepIndex, ToolName: call.ToolName, Tier: run.Tier, AgentID: agentID, Env: run.Env,
 				BeforeDecision: before.Decision, AfterDecision: after.Decision, MatchedFlag: after.Flag,
 				BeforeSegment: replaySegment(beforeSummary, beforeEval, before.Flag),
 				AfterSegment:  replaySegment(afterSummary, afterEval, after.Flag), Reason: after.Reason,
 			}
-			if tier, ok := traits["customer_tier"].(string); ok && tier != "" {
-				item.CustomerTier = tier
+			if tier, ok := traits["account_tier"].(string); ok && tier != "" {
+				item.Tier = tier
 			}
-			if call.ToolName == "issue_refund" {
+			if env, ok := traits["env"].(string); ok && env != "" {
+				item.Env = env
+			}
+			if _, hasAmount := args["amount"]; hasAmount || (amount > 0 && call.ToolName != "read_data" && call.ToolName != "send_message") {
 				item.RequestedAmount = amount
 			}
 			if before.Decision == "ALLOWED" && firstBlocked != nil && call.StepIndex > firstBlocked.StepIndex {

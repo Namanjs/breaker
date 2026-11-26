@@ -6,11 +6,11 @@ import (
 )
 
 const (
-	refundTool      = "tool_issue_refund"
-	refundPolicy    = "policy_issue_refund"
-	cancelTool      = "tool_cancel_order"
-	vipSegment      = "vip_customers"
-	standardSegment = "standard_customers"
+	transferTool    = "tool_transfer_funds"
+	transferPolicy  = "policy_transfer_funds"
+	infraTool       = "tool_modify_infra"
+	vipSegment      = "vip_accounts"
+	standardSegment = "standard_accounts"
 	rolloutSegment  = "rollout_20_pct"
 )
 
@@ -23,8 +23,8 @@ func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*Environme
 
 	segmentIDs := make(map[string]int)
 	for _, segment := range []struct{ name, operator, property, value string }{
-		{vipSegment, "EQUAL", "customer_tier", "vip"},
-		{standardSegment, "EQUAL", "customer_tier", "standard"},
+		{vipSegment, "EQUAL", "account_tier", "vip"},
+		{standardSegment, "EQUAL", "account_tier", "standard"},
 		{rolloutSegment, "PERCENTAGE_SPLIT", "", "20"},
 		{"prod_env", "EQUAL", "env", "prod"},
 	} {
@@ -35,19 +35,21 @@ func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*Environme
 		segmentIDs[segment.name] = id
 	}
 
-	defaultRefund := `{"max_refund_amount":500,"fallback_message":"Refund exceeds automated cap. Escalate to billing-support."}`
-	vipRefund := `{"max_refund_amount":250,"fallback_message":"VIP refunds over $250 require expedited human billing approval."}`
+	defaultTransfer := `{"max_amount":500,"fallback_message":"Transfer exceeds automated cap. Escalate to finance-ops."}`
+	vipTransfer := `{"max_amount":250,"fallback_message":"VIP transfers over $250 require expedited human finance approval."}`
+	infraPolicy := `{"blocked_envs":["prod"],"fallback_message":"Production infrastructure changes require human SRE approval. Escalate to on-call."}`
 	guardrails := `{"max_actions_per_run":6}`
 	defaults := []struct {
 		name    string
 		enabled bool
 		value   *string
 	}{
-		{"tool_lookup_order", true, nil},
-		{"tool_send_reply", true, nil},
-		{refundTool, true, nil},
-		{cancelTool, false, nil},
-		{refundPolicy, true, &defaultRefund},
+		{"tool_read_data", true, nil},
+		{"tool_send_message", true, nil},
+		{transferTool, true, nil},
+		{infraTool, false, nil},
+		{transferPolicy, true, &defaultTransfer},
+		{"policy_modify_infra", true, &infraPolicy},
 		{"agent_guardrails", true, &guardrails},
 	}
 	featureIDs := make(map[string]int)
@@ -59,10 +61,10 @@ func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*Environme
 		featureIDs[flag.name] = id
 	}
 
-	if err := m.removeSegmentOverrides(ctx, envID, featureIDs[refundTool], 0); err != nil {
+	if err := m.removeSegmentOverrides(ctx, envID, featureIDs[transferTool], 0); err != nil {
 		return nil, err
 	}
-	if err := m.RemoveSegmentOverride(ctx, envID, featureIDs[refundPolicy], segmentIDs[standardSegment]); err != nil {
+	if err := m.RemoveSegmentOverride(ctx, envID, featureIDs[transferPolicy], segmentIDs[standardSegment]); err != nil {
 		return nil, err
 	}
 	overrides := []struct {
@@ -70,8 +72,8 @@ func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*Environme
 		segment string
 		value   *string
 	}{
-		{cancelTool, rolloutSegment, nil},
-		{refundPolicy, vipSegment, &vipRefund},
+		{infraTool, rolloutSegment, nil},
+		{transferPolicy, vipSegment, &vipTransfer},
 	}
 	for _, override := range overrides {
 		err := m.upsertSegmentOverride(ctx, envID, featureIDs[override.feature], segmentIDs[override.segment], 0, true, override.value)
@@ -101,7 +103,7 @@ func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*Environme
 		}
 		matchedOverrides := 0
 		for _, actual := range summary.Overrides {
-			if actual.FeatureName == refundTool || (actual.FeatureName == refundPolicy && actual.SegmentName == standardSegment) {
+			if actual.FeatureName == transferTool || (actual.FeatureName == transferPolicy && actual.SegmentName == standardSegment) {
 				return false
 			}
 			for _, expected := range overrides {
@@ -149,7 +151,7 @@ func (m *ManagementClient) VerifyLive(ctx context.Context) (*VerifyReport, error
 		return nil, fmt.Errorf("discover Flagsmith environment: %w", err)
 	}
 	const identifier = "breaker-verify:smoke-1"
-	traits := map[string]any{"agent_id": "support-bot", "env": "prod", "customer_tier": "vip"}
+	traits := map[string]any{"agent_id": "finance-bot", "env": "prod", "account_tier": "vip"}
 	remote, err := m.edge.EvaluateIdentity(ctx, identifier, traits)
 	if err != nil {
 		return nil, fmt.Errorf("Edge identity evaluation: %w", err)

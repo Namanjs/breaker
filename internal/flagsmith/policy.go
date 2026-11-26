@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 )
 
 type ToolDecision struct {
@@ -14,7 +15,7 @@ type ToolDecision struct {
 	BlockResponse map[string]any
 }
 
-func EvaluateToolPolicy(tool string, eval *EvalResult, evalErr error, hidden bool, count int, amount float64) ToolDecision {
+func EvaluateToolPolicy(tool string, eval *EvalResult, evalErr error, hidden bool, count int, args, traits map[string]any) ToolDecision {
 	var result ToolDecision
 	killFlag := "tool_" + tool
 	var flags map[string]FlagEval
@@ -37,14 +38,14 @@ func EvaluateToolPolicy(tool string, eval *EvalResult, evalErr error, hidden boo
 		result.setPolicy(killFlag, kill)
 	}
 	const capFlag = "agent_guardrails"
-	if flag := flags[capFlag]; flag.Enabled && tool != "send_reply" {
+	if flag := flags[capFlag]; flag.Enabled && tool != "send_message" {
 		config, err := flag.AgentGuardrails()
 		if err != nil {
 			return result.invalid(capFlag, flag)
 		}
 		if config.MaxActionsPerRun > 0 && count >= config.MaxActionsPerRun {
 			result.setPolicy(capFlag, config)
-			message := "The run reached its action limit. Send a final reply or escalate."
+			message := "The run reached its action limit. Send a final message or escalate."
 			return result.block("BLOCKED_RATE_LIMIT", message, map[string]any{
 				"message": message, "flag": capFlag, "max_actions_per_run": config.MaxActionsPerRun,
 			})
@@ -54,15 +55,24 @@ func EvaluateToolPolicy(tool string, eval *EvalResult, evalErr error, hidden boo
 		}
 	}
 
-	if flag := flags[refundPolicy]; tool == "issue_refund" && flag.Enabled {
-		policy, err := flag.RefundPolicy()
+	policyFlag := "policy_" + tool
+	if flag, exists := flags[policyFlag]; exists && flag.Enabled {
+		policy, err := flag.ToolPolicy()
 		if err != nil {
-			return result.invalid(refundPolicy, flag)
+			return result.invalid(policyFlag, flag)
 		}
-		result.setPolicy(refundPolicy, policy)
-		if amount > policy.MaxRefundAmount {
+		result.setPolicy(policyFlag, policy)
+		env, _ := traits["env"].(string)
+		env = strings.ToLower(strings.TrimSpace(env))
+		if slices.Contains(policy.BlockedEnvs, env) {
 			return result.block("BLOCKED_REMOTE_CONFIG", policy.FallbackMessage, map[string]any{
-				"flag": refundPolicy, "requested_amount": amount, "max_refund_amount": policy.MaxRefundAmount,
+				"flag": policyFlag, "blocked_env": env, "fallback_message": policy.FallbackMessage,
+			})
+		}
+		amount := ActionAmount(args, traits)
+		if policy.MaxAmount != nil && amount > *policy.MaxAmount {
+			return result.block("BLOCKED_REMOTE_CONFIG", policy.FallbackMessage, map[string]any{
+				"flag": policyFlag, "requested_amount": amount, "max_amount": *policy.MaxAmount,
 				"fallback_message": policy.FallbackMessage,
 			})
 		}
@@ -87,21 +97,21 @@ func (d ToolDecision) block(decision, reason string, body map[string]any) ToolDe
 	return d
 }
 
-func ScopedIdentity(agentID, ticketID, runID string) string {
+func ScopedIdentity(agentID, taskID, runID string) string {
 	if agentID == "" {
-		agentID = "support-bot"
+		agentID = "finance-bot"
 	}
-	if ticketID == "" {
-		ticketID = runID
+	if taskID == "" {
+		taskID = runID
 	}
-	return fmt.Sprintf("%s:ticket-%s", agentID, ticketID)
+	return fmt.Sprintf("%s:task-%s", agentID, taskID)
 }
 
-func RefundAmount(args, traits map[string]any) float64 {
+func ActionAmount(args, traits map[string]any) float64 {
 	if amount, ok := Numeric(args["amount"]); ok {
 		return amount
 	}
-	amount, _ := Numeric(traits["order_amount"])
+	amount, _ := Numeric(traits["amount"])
 	return amount
 }
 

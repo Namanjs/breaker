@@ -24,7 +24,7 @@ func TestSeedAll(t *testing.T) {
 	store := isolatedStore(t, ctx)
 	requireOK(t, store.Migrate(ctx))
 
-	wantCounts := Counts{Orders: 10, SeededRuns: 6, ToolCalls: 15}
+	wantCounts := Counts{Records: 10, SeededRuns: 6, ToolCalls: 15}
 	for attempt := range 2 {
 		counts, err := SeedAll(ctx, store)
 		requireOK(t, err)
@@ -35,25 +35,25 @@ func TestSeedAll(t *testing.T) {
 	}
 
 	t.Run("setup preserves live activity and reset clears it", func(t *testing.T) {
-		_, err := store.ApplyRefund(ctx, "ORD-2001", 180)
+		_, err := store.ApplyTransfer(ctx, "REC-2001", 180)
 		requireOK(t, err)
 		requireOK(t, store.UpsertAgentRun(ctx, db.AgentRun{
-			RunID: "live-1", TicketID: "ticket-live-1", OrderID: "ORD-2001",
-			Source: "live", CustomerTier: "vip", CustomerMessage: "Refund my chair", Status: "completed",
+			RunID: "live-1", TaskID: "task-live-1", RecordID: "REC-2001",
+			Source: "live", Tier: "vip", RequestMessage: "Transfer my chair", Status: "completed",
 		}))
 		_, err = store.InsertToolCall(ctx, db.ToolCall{
-			RunID: "live-1", StepIndex: 1, ToolName: "issue_refund", Decision: "ALLOWED",
+			RunID: "live-1", StepIndex: 1, ToolName: "transfer_funds", Decision: "ALLOWED",
 			ArgumentsJSON: json.RawMessage(`{"amount":180}`), ResolvedTraitsJSON: json.RawMessage(`{}`),
 			ResponseJSON: json.RawMessage(`{}`),
 		})
 		requireOK(t, err)
 		_, err = SeedAll(ctx, store)
 		requireOK(t, err)
-		order, err := store.GetOrder(ctx, "ORD-2001")
+		order, err := store.GetRecord(ctx, "REC-2001")
 		requireOK(t, err)
 		runs, err := store.ListRunsWithCalls(ctx, "live")
 		requireOK(t, err)
-		if order.RefundedAmount != 180 || len(runs) != 1 || len(runs[0].Calls) != 1 {
+		if order.TransferredAmount != 180 || len(runs) != 1 || len(runs[0].Calls) != 1 {
 			t.Fatal("setup changed existing live activity")
 		}
 
@@ -75,9 +75,11 @@ func TestSeedAll(t *testing.T) {
 
 func verifySeed(t *testing.T, ctx context.Context, store *db.Store) {
 	t.Helper()
-	orders, err := store.ListOrders(ctx)
+	orders, err := store.ListRecords(ctx)
 	requireOK(t, err)
-	if !slices.Equal(orders, demoOrders) {
+	expected := slices.Clone(demoRecords)
+	slices.SortFunc(expected, func(a, b db.OpsRecord) int { return cmp.Compare(a.RecordID, b.RecordID) })
+	if !slices.Equal(orders, expected) {
 		t.Fatalf("unexpected seeded orders: %+v", orders)
 	}
 	runs, err := store.ListRunsWithCalls(ctx, "seeded")
@@ -86,54 +88,62 @@ func verifySeed(t *testing.T, ctx context.Context, store *db.Store) {
 		t.Fatalf("expected six seeded runs, got %d", len(runs))
 	}
 	wantSteps := [][]string{
-		{"lookup_order", "issue_refund", "send_reply"},
-		{"lookup_order", "issue_refund", "send_reply"},
-		{"lookup_order", "issue_refund", "send_reply"},
-		{"lookup_order", "issue_refund"},
-		{"lookup_order", "send_reply"},
-		{"lookup_order", "send_reply"},
+		{"read_data", "transfer_funds", "send_message"},
+		{"read_data", "transfer_funds", "send_message"},
+		{"read_data", "transfer_funds", "send_message"},
+		{"read_data", "transfer_funds"},
+		{"read_data", "send_message"},
+		{"read_data", "send_message"},
 	}
 	slices.SortFunc(runs, func(a, b db.RunWithCalls) int {
 		return cmp.Compare(a.RunID, b.RunID)
 	})
 	callCount := 0
 	for i, run := range runs {
-		order := orders[i]
-		if run.RunID != fmt.Sprintf("run-hist-%d", i+1) || run.TicketID != fmt.Sprintf("ticket-hist-%d", i+1) ||
-			run.OrderID != order.OrderID || run.Status != "completed" || len(run.Calls) != len(wantSteps[i]) {
+		order := demoRecords[i]
+		agentID := "finance-bot"
+		if i >= 4 {
+			agentID = "infra-bot"
+		}
+		if run.RunID != fmt.Sprintf("run-hist-%d", i+1) || run.TaskID != fmt.Sprintf("task-hist-%d", i+1) ||
+			run.RecordID != order.RecordID || run.AgentID != agentID || run.Env != order.Env || run.Tier != order.Tier || run.Status != "completed" || len(run.Calls) != len(wantSteps[i]) {
 			t.Fatalf("unexpected run at index %d: %+v", i, run)
 		}
 		for step, call := range run.Calls {
 			callCount++
+			flag := "tool_" + call.ToolName
+			if call.ToolName == "transfer_funds" {
+				flag = "policy_transfer_funds"
+			}
 			if call.StepIndex != step+1 || call.ToolName != wantSteps[i][step] ||
-				call.Decision != "ALLOWED" || call.MatchedFlag == nil || *call.MatchedFlag != "tool_"+call.ToolName {
+				call.Decision != "ALLOWED" || call.MatchedFlag == nil || *call.MatchedFlag != flag {
 				t.Fatalf("unexpected tool call: %+v", call)
 			}
 			var traits, args, response map[string]any
 			requireOK(t, json.Unmarshal(call.ResolvedTraitsJSON, &traits))
 			requireOK(t, json.Unmarshal(call.ArgumentsJSON, &args))
 			requireOK(t, json.Unmarshal(call.ResponseJSON, &response))
-			if traits["agent_id"] != "support-bot" || traits["env"] != "prod" || traits["customer_tier"] != order.CustomerTier ||
-				traits["order_amount"] != order.Amount || len(response) == 0 {
+			if traits["agent_id"] != agentID || traits["env"] != order.Env || traits["resource_kind"] != order.Kind || traits["account_tier"] != order.Tier ||
+				traits["amount"] != order.Amount || len(response) == 0 {
 				t.Fatalf("unexpected traits or response for %s step %d: %v, %v", run.RunID, call.StepIndex, traits, response)
 			}
 			switch call.ToolName {
-			case "lookup_order":
-				if args["order_id"] != order.OrderID || response["order_id"] != order.OrderID {
-					t.Fatalf("lookup does not reference %s", order.OrderID)
+			case "read_data":
+				if args["record_id"] != order.RecordID || response["record_id"] != order.RecordID {
+					t.Fatalf("lookup does not reference %s", order.RecordID)
 				}
-			case "issue_refund":
-				if args["amount"] != order.Amount || args["order_id"] != order.OrderID ||
-					response["refunded_amount"] != order.Amount || call.PolicySnapshotJSON == nil {
-					t.Fatalf("wrong refund for %s: %v, %v", order.OrderID, args, response)
+			case "transfer_funds":
+				if args["amount"] != order.Amount || args["record_id"] != order.RecordID ||
+					response["transferred_amount"] != order.Amount || call.PolicySnapshotJSON == nil {
+					t.Fatalf("wrong transfer for %s: %v, %v", order.RecordID, args, response)
 				}
-				if order.CustomerTier == "vip" && (call.MatchedSegment == nil || *call.MatchedSegment != "vip_customers") {
-					t.Fatal("VIP refund is missing its matched segment")
+				if order.Tier == "vip" && (call.MatchedSegment == nil || *call.MatchedSegment != "vip_accounts") {
+					t.Fatal("VIP transfer is missing its matched segment")
 				}
-			case "send_reply":
-				if args["ticket_id"] != run.TicketID || run.FinalReply == nil ||
+			case "send_message":
+				if args["task_id"] != run.TaskID || run.FinalReply == nil ||
 					args["message"] != *run.FinalReply || response["status"] != "sent" {
-					t.Fatalf("unexpected reply for %s: %v, %v", run.TicketID, args, response)
+					t.Fatalf("unexpected reply for %s: %v, %v", run.TaskID, args, response)
 				}
 			}
 		}

@@ -199,15 +199,15 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 	meta := callContextFromHeaders(headers)
 	if meta.RunID == "" {
 		switch {
-		case meta.TicketID != "":
-			meta.RunID = fmt.Sprintf("live:%s:ticket-%s", meta.AgentID, meta.TicketID)
+		case meta.TaskID != "":
+			meta.RunID = fmt.Sprintf("live:%s:task-%s", meta.AgentID, meta.TaskID)
 		case req.Session != nil && req.Session.ID() != "":
 			meta.RunID = "live:" + req.Session.ID()
 		default:
 			meta.RunID = "live:" + rand.Text()
 		}
 	}
-	identifier := flagsmith.ScopedIdentity(meta.AgentID, meta.TicketID, meta.RunID)
+	identifier := flagsmith.ScopedIdentity(meta.AgentID, meta.TaskID, meta.RunID)
 
 	rawArgs := req.Params.Arguments
 	args := make(map[string]any)
@@ -229,8 +229,12 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 		return nil, fmt.Errorf("encode resolved traits: %w", err)
 	}
 
-	tier, _ := traits["customer_tier"].(string)
-	run := db.AgentRun{RunID: meta.RunID, TicketID: meta.TicketID, OrderID: orderID(meta, args), CustomerTier: tier}
+	tier, _ := traits["account_tier"].(string)
+	env, _ := traits["env"].(string)
+	if env == "" {
+		env = meta.Env
+	}
+	run := db.AgentRun{RunID: meta.RunID, AgentID: meta.AgentID, Env: env, TaskID: meta.TaskID, RecordID: recordID(meta, args), Tier: tier}
 	call := db.ToolCall{ToolName: req.Params.Name, ArgumentsJSON: rawArgs, ResolvedTraitsJSON: rawTraits}
 	var result *sdk.CallToolResult
 	var toolErr error
@@ -275,7 +279,7 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 }
 
 func applyPolicy(call *db.ToolCall, eval *flagsmith.EvalResult, evalErr error, hidden bool, count int, args, traits map[string]any) *sdk.CallToolResult {
-	policy := flagsmith.EvaluateToolPolicy(call.ToolName, eval, evalErr, hidden, count, flagsmith.RefundAmount(args, traits))
+	policy := flagsmith.EvaluateToolPolicy(call.ToolName, eval, evalErr, hidden, count, args, traits)
 	call.Decision = policy.Decision
 	if policy.Flag != "" {
 		// Policy snapshots come from parsed JSON or static values.

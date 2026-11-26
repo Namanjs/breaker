@@ -1,24 +1,51 @@
-CREATE TABLE IF NOT EXISTS orders (
-    order_id TEXT PRIMARY KEY,
-    customer_name TEXT NOT NULL,
-    customer_tier TEXT NOT NULL CHECK (customer_tier IN ('vip','standard')),
-    item_name TEXT NOT NULL,
-    amount DOUBLE PRECISION NOT NULL,
-    status TEXT NOT NULL,
-    refunded_amount DOUBLE PRECISION NOT NULL DEFAULT 0
+CREATE TABLE IF NOT EXISTS ops_records (
+    record_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('account','service')),
+    owner_name TEXT NOT NULL,
+    tier TEXT NOT NULL CHECK (tier IN ('vip','standard')),
+    env TEXT NOT NULL CHECK (env IN ('prod','staging')),
+    title TEXT NOT NULL,
+    amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+    transferred_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+    status TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS agent_runs (
     run_id TEXT PRIMARY KEY,
     source TEXT NOT NULL CHECK (source IN ('seeded','live')),
-    ticket_id TEXT NOT NULL,
-    order_id TEXT NOT NULL,
-    customer_tier TEXT NOT NULL,
-    customer_message TEXT NOT NULL,
+    agent_id TEXT NOT NULL DEFAULT 'finance-bot',
+    env TEXT NOT NULL DEFAULT 'prod',
+    record_id TEXT NOT NULL DEFAULT '',
+    tier TEXT NOT NULL DEFAULT 'standard',
+    task_id TEXT NOT NULL DEFAULT '',
+    request_message TEXT NOT NULL DEFAULT '',
     final_reply TEXT,
     status TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Preserve existing run history and its linked tool calls when upgrading v1.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'agent_runs'::regclass AND attname = 'ticket_id' AND NOT attisdropped
+    ) THEN
+        ALTER TABLE agent_runs RENAME COLUMN ticket_id TO task_id;
+        ALTER TABLE agent_runs RENAME COLUMN order_id TO record_id;
+        ALTER TABLE agent_runs RENAME COLUMN customer_tier TO tier;
+        ALTER TABLE agent_runs RENAME COLUMN customer_message TO request_message;
+        ALTER TABLE agent_runs
+            ALTER COLUMN task_id SET DEFAULT '',
+            ALTER COLUMN record_id SET DEFAULT '',
+            ALTER COLUMN tier SET DEFAULT 'standard',
+            ALTER COLUMN request_message SET DEFAULT '';
+    END IF;
+END $$;
+
+ALTER TABLE agent_runs
+    ADD COLUMN IF NOT EXISTS agent_id TEXT NOT NULL DEFAULT 'finance-bot',
+    ADD COLUMN IF NOT EXISTS env TEXT NOT NULL DEFAULT 'prod';
 
 CREATE TABLE IF NOT EXISTS tool_calls (
     id BIGSERIAL PRIMARY KEY,

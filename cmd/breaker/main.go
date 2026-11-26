@@ -165,7 +165,7 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 	edge := flagsmith.NewEdgeClient(cfg.FlagsmithEdgeURL, cfg.FlagsmithServerKey)
 	var resolver mcp.TraitResolver = mcp.HeaderAndArgResolver{}
 	if strings.TrimSpace(cfg.UpstreamCmd) == "" {
-		resolver = mcp.CompositeTraitResolver{resolver, mcp.OrderTraitResolver{Store: store}}
+		resolver = mcp.CompositeTraitResolver{resolver, mcp.RecordTraitResolver{Store: store}}
 	}
 	broker := api.NewSSEBroker()
 	defer broker.Close()

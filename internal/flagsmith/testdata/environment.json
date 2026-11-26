@@ -12,25 +12,25 @@
     "segments": [
       {
         "id": 31,
-        "name": "vip_customers",
+        "name": "vip_accounts",
         "rules": [{"type": "ALL", "rules": [{"type": "ANY", "conditions": [
-          {"operator": "EQUAL", "property_": "customer_tier", "value": "vip"}
+          {"operator": "EQUAL", "property_": "account_tier", "value": "vip"}
         ]}]}],
         "feature_states": [
           {
             "django_id": 205,
             "enabled": true,
-            "feature": {"id": 105, "name": "policy_issue_refund", "type": "STANDARD"},
+            "feature": {"id": 105, "name": "policy_transfer_funds", "type": "STANDARD"},
             "feature_segment": {"priority": 0},
-            "feature_state_value": "{\"max_refund_amount\":250,\"fallback_message\":\"VIP refunds over $250 require expedited human billing approval.\"}"
+            "feature_state_value": "{\"max_amount\":250,\"fallback_message\":\"VIP transfers over $250 require expedited human finance approval.\"}"
           }
         ]
       },
       {
         "id": 32,
-        "name": "standard_customers",
+        "name": "standard_accounts",
         "rules": [{"type": "ALL", "rules": [{"type": "ANY", "conditions": [
-          {"operator": "EQUAL", "property_": "customer_tier", "value": "standard"}
+          {"operator": "EQUAL", "property_": "account_tier", "value": "standard"}
         ]}]}],
         "feature_states": []
       },
@@ -38,12 +38,12 @@
         "id": 33,
         "name": "rollout_20_pct",
         "rules": [{"type": "ALL", "rules": [{"type": "ANY", "conditions": [
-          {"operator": "PERCENTAGE_SPLIT", "property_": null, "value": "20"}
+          {"operator": "PERCENTAGE_SPLIT", "property_": "", "value": "20"}
         ]}]}],
         "feature_states": [{
           "django_id": 204,
           "enabled": true,
-          "feature": {"id": 104, "name": "tool_cancel_order", "type": "STANDARD"},
+          "feature": {"id": 104, "name": "tool_modify_infra", "type": "STANDARD"},
           "feature_segment": {"priority": 0},
           "feature_state_value": null
         }]
@@ -65,19 +65,19 @@
     {
       "django_id": 101,
       "enabled": true,
-      "feature": {"id": 101, "name": "tool_lookup_order", "type": "STANDARD"},
+      "feature": {"id": 101, "name": "tool_read_data", "type": "STANDARD"},
       "feature_state_value": null
     },
     {
       "django_id": 102,
       "enabled": true,
-      "feature": {"id": 102, "name": "tool_send_reply", "type": "STANDARD"},
+      "feature": {"id": 102, "name": "tool_send_message", "type": "STANDARD"},
       "feature_state_value": null
     },
     {
       "django_id": 103,
       "enabled": true,
-      "feature": {"id": 103, "name": "tool_issue_refund", "type": "STANDARD"},
+      "feature": {"id": 103, "name": "tool_transfer_funds", "type": "STANDARD"},
       "feature_state_value": null
     },
     {
@@ -86,12 +86,18 @@
       "feature": {"id": 106, "name": "agent_guardrails", "type": "STANDARD"},
       "feature_state_value": "{\"max_actions_per_run\":6}"
     },
-    {"django_id": 104, "enabled": false, "feature": {"id": 104, "name": "tool_cancel_order", "type": "STANDARD"}, "feature_state_value": null},
+    {"django_id": 104, "enabled": false, "feature": {"id": 104, "name": "tool_modify_infra", "type": "STANDARD"}, "feature_state_value": null},
     {
       "django_id": 105,
       "enabled": true,
-      "feature": {"id": 105, "name": "policy_issue_refund", "type": "STANDARD"},
-      "feature_state_value": "{\"max_refund_amount\":500,\"fallback_message\":\"Refund exceeds automated cap. Escalate to billing-support.\"}"
+      "feature": {"id": 105, "name": "policy_transfer_funds", "type": "STANDARD"},
+      "feature_state_value": "{\"max_amount\":500,\"fallback_message\":\"Transfer exceeds automated cap. Escalate to finance-ops.\"}"
+    },
+    {
+      "django_id": 107,
+      "enabled": true,
+      "feature": {"id": 107, "name": "policy_modify_infra", "type": "STANDARD"},
+      "feature_state_value": "{\"blocked_envs\":[\"prod\"],\"fallback_message\":\"Production infrastructure changes require human SRE approval. Escalate to on-call.\"}"
     }
   ],
   "identity_overrides": []

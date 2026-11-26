@@ -45,7 +45,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/events", s.Broker)
 	mux.HandleFunc("GET /api/flagsmith/state", s.state)
 	mux.HandleFunc("GET /api/traces", s.traces)
-	mux.HandleFunc("GET /api/orders", s.orders)
+	mux.HandleFunc("GET /api/records", s.records)
+	mux.HandleFunc("GET /api/orders", s.records)
 	mux.HandleFunc("GET /api/deployments", s.deployments)
 	mux.HandleFunc("POST /api/assistant/draft", s.draft)
 	mux.HandleFunc("POST /api/dry-run", s.dryRun)
@@ -103,13 +104,13 @@ func (s *Server) traces(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, runs)
 }
 
-func (s *Server) orders(w http.ResponseWriter, r *http.Request) {
-	orders, err := s.Store.ListOrders(r.Context())
+func (s *Server) records(w http.ResponseWriter, r *http.Request) {
+	records, err := s.Store.ListRecords(r.Context())
 	if err != nil {
-		fail(w, http.StatusInternalServerError, "orders unavailable")
+		fail(w, http.StatusInternalServerError, "records unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, orders)
+	writeJSON(w, http.StatusOK, records)
 }
 
 func (s *Server) deployments(w http.ResponseWriter, r *http.Request) {

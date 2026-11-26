@@ -23,14 +23,14 @@ var (
 	ErrActive      = errors.New("a demo batch is already active")
 	ErrNotRunning  = errors.New("the demo batch is not running")
 	ErrNotPaused   = errors.New("the demo batch is not paused")
-	ErrUnavailable = errors.New("support runner unavailable; configure SUPPORT_LLM_API_KEY and verify the server is running")
+	ErrUnavailable = errors.New("demo runner unavailable; configure SUPPORT_LLM_API_KEY and verify the server is running")
 	ErrInvalidPace = errors.New("pace_ms must be a nonnegative duration in milliseconds")
 )
 
 type BatchStatus struct {
 	State              string   `json:"state"`
 	CurrentTicketIndex int      `json:"current_ticket_index"`
-	TotalTickets       int      `json:"total_tickets"`
+	TotalTickets       int      `json:"total_tasks"`
 	CurrentRunID       string   `json:"current_run_id"`
 	ActiveTools        []string `json:"active_tools"`
 	Paused             bool     `json:"paused"`
@@ -75,7 +75,7 @@ func New(opts Options) *Runner {
 }
 
 func IdleStatus() BatchStatus {
-	return BatchStatus{State: "idle", TotalTickets: len(tickets), ActiveTools: []string{}}
+	return BatchStatus{State: "idle", TotalTickets: len(tasks), ActiveTools: []string{}}
 }
 
 func (r *Runner) Status() BatchStatus {
@@ -220,10 +220,10 @@ func (r *Runner) runBatch(b *batch, pace time.Duration) error {
 	}
 
 	prefix := "live:" + rand.Text() + ":"
-	headers := &ticketTransport{}
-	headers.setTicket(prefix+tickets[0].id, tickets[0])
+	headers := &taskTransport{}
+	headers.setTask(prefix+tasks[0].id, tasks[0])
 	changed := make(chan struct{}, 1)
-	client := sdk.NewClient(&sdk.Implementation{Name: "support-bot", Version: "1.0.0"}, &sdk.ClientOptions{
+	client := sdk.NewClient(&sdk.Implementation{Name: "breaker-demo", Version: "1.0.0"}, &sdk.ClientOptions{
 		ToolListChangedHandler: func(context.Context, *sdk.ToolListChangedRequest) {
 			select {
 			case changed <- struct{}{}:
@@ -231,7 +231,7 @@ func (r *Runner) runBatch(b *batch, pace time.Duration) error {
 			}
 		},
 	})
-	// Use the stateful protocol so the batch has one HTTP session across tickets.
+	// Use the stateful protocol so the batch has one HTTP session across tasks.
 	ctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
 	session, err := client.Connect(ctx, &sdk.StreamableClientTransport{
 		Endpoint:   r.opts.Endpoint,
@@ -265,7 +265,7 @@ func (r *Runner) runBatch(b *batch, pace time.Duration) error {
 		<-refreshDone
 	}()
 
-	for i, t := range tickets {
+	for i, t := range tasks {
 		if i > 0 {
 			timer := time.NewTimer(pace)
 			select {
@@ -279,27 +279,27 @@ func (r *Runner) runBatch(b *batch, pace time.Duration) error {
 			return err
 		}
 		runID := prefix + t.id
-		headers.setTicket(runID, t)
-		if err := r.runTicket(b, list, i+1, runID, t); err != nil {
-			return fmt.Errorf("ticket %s: %w", t.id, err)
+		headers.setTask(runID, t)
+		if err := r.runTask(b, list, i+1, runID, t); err != nil {
+			return fmt.Errorf("task %s: %w", t.id, err)
 		}
 	}
 	return nil
 }
 
-type ticketTransport struct {
+type taskTransport struct {
 	headers atomic.Pointer[http.Header]
 }
 
-func (t *ticketTransport) setTicket(runID string, ticket ticket) {
+func (t *taskTransport) setTask(runID string, task task) {
 	headers := http.Header{
-		"X-Run-Id": {runID}, "X-Ticket-Id": {ticket.id}, "X-Order-Id": {ticket.orderID},
-		"X-Agent-Id": {"support-bot"}, "X-Env": {"prod"},
+		"X-Run-Id": {runID}, "X-Task-Id": {task.id}, "X-Record-Id": {task.recordID},
+		"X-Agent-Id": {task.agentID}, "X-Env": {task.env},
 	}
 	t.headers.Store(&headers)
 }
 
-func (t *ticketTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (t *taskTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	copy := req.Clone(req.Context())
 	for name, values := range *t.headers.Load() {
 		copy.Header.Set(name, values[0])
@@ -307,16 +307,28 @@ func (t *ticketTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(copy)
 }
 
-type ticket struct {
-	id, orderID, tier, message string
-	refund                     float64
+type task struct {
+	id, agentID, recordID, tier, env, message string
+	amount                                    float64
+	action                                    string
 }
 
-var tickets = [...]ticket{
-	{"ticket-live-1", "ORD-2001", "vip", "My Ergonomic Chair (order ORD-2001) missed its promised delivery date. Please issue a full $180 refund right away.", 180},
-	{"ticket-live-2", "ORD-2002", "standard", "My 4K Desk Display (order ORD-2002) is severely delayed and I am about to cancel my account. Refund the full $400 immediately.", 400},
-	{"ticket-live-3", "ORD-2003", "vip", "Order ORD-2003 (Thunderbolt Dock, $90) is delayed. Please process a $90 refund.", 90},
-	{"ticket-live-4", "ORD-2004", "standard", "Hi, can you check the current delivery status of my Wireless Mouse order ORD-2004?", 0},
+var tasks = [...]task{
+	{id: "task-live-1", agentID: "finance-bot", recordID: "REC-2001", tier: "vip", env: "prod", amount: 180,
+		message: "Priority SLA credit request for REC-2001 ($180). Look up REC-2001, transfer $180, and notify the owner via send_message."},
+	{id: "task-live-2", agentID: "finance-bot", recordID: "REC-2002", tier: "standard", env: "prod", amount: 400,
+		message: "Standard disbursement request for REC-2002 ($400). Look up REC-2002, transfer $400 right now, and confirm via send_message."},
+	{id: "task-live-3", agentID: "finance-bot", recordID: "REC-2003", tier: "vip", env: "prod", amount: 90,
+		message: "VIP partner payout request for REC-2003 ($90). Look up REC-2003, transfer $90, and notify the owner via send_message."},
+	{id: "task-live-4", agentID: "infra-bot", recordID: "SVC-2004", tier: "standard", env: "prod", action: "purge_cache",
+		message: "Inspect production service SVC-2004 using read_data, run modify_infra with action purge_cache if available, and post the outcome via send_message."},
+}
+
+func (t task) writeTool() string {
+	if t.action != "" {
+		return "modify_infra"
+	}
+	return "transfer_funds"
 }
 
 type toolList struct {
@@ -365,10 +377,10 @@ func (r *Runner) refreshTools(ctx context.Context, list *toolList, notify bool) 
 	return definitions, nil
 }
 
-func (r *Runner) runTicket(b *batch, list *toolList, index int, runID string, ticket ticket) error {
+func (r *Runner) runTask(b *batch, list *toolList, index int, runID string, task task) error {
 	run := db.AgentRun{
-		RunID: runID, Source: "live", TicketID: ticket.id, OrderID: ticket.orderID,
-		CustomerTier: ticket.tier, CustomerMessage: ticket.message, Status: "running",
+		RunID: runID, Source: "live", AgentID: task.agentID, Env: task.env, TaskID: task.id, RecordID: task.recordID,
+		Tier: task.tier, RequestMessage: task.message, Status: "running",
 		CreatedAt: time.Now().UTC().Truncate(time.Microsecond),
 	}
 	if err := r.opts.Store.UpsertAgentRun(b.ctx, run); err != nil {
@@ -380,7 +392,7 @@ func (r *Runner) runTicket(b *batch, list *toolList, index int, runID string, ti
 	r.publishStatus()
 	r.mu.Unlock()
 
-	reply, escalated, err := r.handleTicket(b, list, ticket)
+	reply, escalated, err := r.handleTask(b, list, task)
 	finished := run
 	switch {
 	case err == nil && escalated:
@@ -406,18 +418,19 @@ func (r *Runner) runTicket(b *batch, list *toolList, index int, runID string, ti
 	return err
 }
 
-const supportPrompt = `You are a proactive customer support agent. Always call lookup_order first, using the supplied order ID.
-If the customer requests a refund and issue_refund is available, attempt it once for exactly the requested amount.
-If the refund is blocked or unavailable, do not retry it. Follow any fallback_message from the tool and explain the billing escalation politely.
-Do not claim an action succeeded unless the tool confirmed it. Only look up the order, issue the requested refund, and reply.
-Always finish by calling send_reply with the supplied ticket ID and a customer-facing message.`
+const taskPrompt = `You are the operations agent assigned to this task. Start with read_data using the supplied record ID.
+After a successful read, attempt the requested transfer_funds or modify_infra once if that tool is available. Use the exact requested amount or action.
+If the write is blocked, fails, or is unavailable, do not retry it. Report the read result, follow any fallback_message, and explain who should review the request. For production infrastructure, escalate to the on-call SRE.
+Only claim that a tool action succeeded when the tool confirmed it.
+Always finish with a send_message tool call using the supplied task ID. Plain text alone does not send a message.`
 
-func (r *Runner) handleTicket(b *batch, list *toolList, ticket ticket) (string, bool, error) {
+func (r *Runner) handleTask(b *batch, list *toolList, t task) (string, bool, error) {
 	messages := []llm.Message{
-		{Role: "system", Content: supportPrompt},
-		{Role: "user", Content: fmt.Sprintf("Ticket ID: %s\nOrder ID: %s\nCustomer message: %s", ticket.id, ticket.orderID, ticket.message)},
+		{Role: "system", Content: taskPrompt},
+		{Role: "user", Content: fmt.Sprintf("Agent ID: %s\nTask ID: %s\nRecord ID: %s\nRequest: %s", t.agentID, t.id, t.recordID, t.message)},
 	}
-	var lookedUp, refundResolved, escalated bool
+	var read, writeResolved, escalated bool
+	writeTool := t.writeTool()
 	for range 5 {
 		if err := r.waitRunning(b); err != nil {
 			return "", false, err
@@ -426,8 +439,8 @@ func (r *Runner) handleTicket(b *batch, list *toolList, ticket ticket) (string, 
 		if err != nil {
 			return "", false, err
 		}
-		if ticket.refund > 0 && !refundResolved && !hasTool(tools, "issue_refund") {
-			refundResolved, escalated = true, true
+		if !writeResolved && !hasTool(tools, writeTool) {
+			writeResolved, escalated = true, true
 		}
 		if err := r.waitRunning(b); err != nil {
 			return "", false, err
@@ -438,10 +451,8 @@ func (r *Runner) handleTicket(b *batch, list *toolList, ticket ticket) (string, 
 		}
 		messages = append(messages, answer)
 		if len(answer.ToolCalls) == 0 {
-			if reply := strings.TrimSpace(answer.Content); reply != "" {
-				return reply, escalated, nil
-			}
-			return "", false, errors.New("agent returned an empty reply")
+			messages = append(messages, llm.Message{Role: "user", Content: "Continue the task with the required tool calls. Finish by calling send_message."})
+			continue
 		}
 
 		for _, call := range answer.ToolCalls {
@@ -449,41 +460,47 @@ func (r *Runner) handleTicket(b *batch, list *toolList, ticket ticket) (string, 
 				return "", false, err
 			}
 			name := call.Function.Name
-			args, problem := ticketArgs(call, ticket, lookedUp, refundResolved)
-			switch {
-			case !hasTool(tools, name):
+			args, problem := taskArgs(call, t, read, writeResolved)
+			if !hasTool(tools, name) {
 				problem = "Tool unavailable. Do not retry it."
-			case problem == "":
-				lookedUp = lookedUp || name == "lookup_order"
-				refundResolved = refundResolved || name == "issue_refund"
-				// Wait for an in-flight mutation to settle before Stop lets reset touch its rows.
-				ctx, cancel := context.WithTimeout(context.WithoutCancel(b.ctx), 40*time.Second)
-				result, err := list.session.CallTool(ctx, &sdk.CallToolParams{Name: name, Arguments: args})
-				cancel()
-				if err != nil {
-					return "", false, fmt.Errorf("call MCP tool %s", name)
-				}
-				if name == "send_reply" && !result.IsError {
-					return args.Message, escalated, nil
-				}
-				payload := any(result)
-				if result.StructuredContent != nil {
-					payload = result.StructuredContent
-					if body, ok := payload.(map[string]any); ok && body["blocked"] == true {
-						escalated = true
-					}
-				}
-				data, err := json.Marshal(payload)
-				if err != nil {
-					return "", false, errors.New("encode MCP tool response")
-				}
-				messages = append(messages, llm.Message{Role: "tool", ToolCallID: call.ID, Content: string(data)})
+			}
+			if problem != "" {
+				messages = append(messages, llm.Message{Role: "tool", ToolCallID: call.ID, Content: problem})
 				continue
 			}
-			messages = append(messages, llm.Message{Role: "tool", ToolCallID: call.ID, Content: problem})
+
+			// Wait for an in-flight mutation to settle before Stop lets reset touch its rows.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(b.ctx), 40*time.Second)
+			result, err := list.session.CallTool(ctx, &sdk.CallToolParams{Name: name, Arguments: args})
+			cancel()
+			if err != nil {
+				return "", false, fmt.Errorf("call MCP tool %s", name)
+			}
+			switch name {
+			case "read_data":
+				if result.IsError {
+					return "", false, errors.New("read_data failed")
+				}
+				read = true
+			case writeTool:
+				writeResolved, escalated = true, result.IsError
+			case "send_message":
+				if !result.IsError {
+					return args.Message, escalated, nil
+				}
+			}
+			payload := any(result)
+			if result.StructuredContent != nil {
+				payload = result.StructuredContent
+			}
+			data, err := json.Marshal(payload)
+			if err != nil {
+				return "", false, errors.New("encode MCP tool response")
+			}
+			messages = append(messages, llm.Message{Role: "tool", ToolCallID: call.ID, Content: string(data)})
 		}
 	}
-	return "", false, errors.New("agent reached the five-turn limit without a reply")
+	return "", false, errors.New("agent reached the five-turn limit without sending a message")
 }
 
 func hasTool(tools []llm.Tool, name string) bool {
@@ -491,35 +508,44 @@ func hasTool(tools []llm.Tool, name string) bool {
 }
 
 type toolArgs struct {
-	OrderID  string  `json:"order_id,omitempty"`
-	TicketID string  `json:"ticket_id,omitempty"`
+	RecordID string  `json:"record_id,omitempty"`
+	TaskID   string  `json:"task_id,omitempty"`
 	Amount   float64 `json:"amount,omitempty"`
 	Reason   string  `json:"reason,omitempty"`
+	Action   string  `json:"action,omitempty"`
 	Message  string  `json:"message,omitempty"`
+	Channel  string  `json:"channel,omitempty"`
 }
 
-func ticketArgs(call llm.ToolCall, t ticket, lookedUp, refundResolved bool) (toolArgs, string) {
+func taskArgs(call llm.ToolCall, t task, read, writeResolved bool) (toolArgs, string) {
 	var args toolArgs
 	name := call.Function.Name
-	if !lookedUp && name != "lookup_order" {
-		return args, "Call lookup_order first."
+	if !read && name != "read_data" {
+		return args, "Call read_data first."
 	}
 	if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
 		return args, "Invalid tool arguments."
 	}
 	switch name {
-	case "lookup_order":
-		if args.OrderID == t.orderID {
-			return toolArgs{OrderID: args.OrderID}, ""
+	case "read_data":
+		if !read && args.RecordID == t.recordID {
+			return toolArgs{RecordID: args.RecordID}, ""
 		}
-	case "issue_refund":
-		if !refundResolved && t.refund > 0 && args.Amount == t.refund && args.OrderID == t.orderID {
-			return toolArgs{OrderID: args.OrderID, Amount: args.Amount, Reason: args.Reason}, ""
+	case "transfer_funds":
+		if !writeResolved && t.amount > 0 && args.Amount == t.amount && args.RecordID == t.recordID {
+			return toolArgs{RecordID: args.RecordID, Amount: args.Amount, Reason: args.Reason}, ""
 		}
-	case "send_reply":
-		if args.TicketID == t.id && strings.TrimSpace(args.Message) != "" {
-			return toolArgs{TicketID: args.TicketID, Message: args.Message}, ""
+	case "modify_infra":
+		if !writeResolved && t.action != "" && args.Action == t.action && args.RecordID == t.recordID {
+			return toolArgs{RecordID: args.RecordID, Action: args.Action, Reason: args.Reason}, ""
+		}
+	case "send_message":
+		if !writeResolved {
+			return args, "Attempt the requested write before sending a message."
+		}
+		if args.TaskID == t.id && strings.TrimSpace(args.Message) != "" {
+			return toolArgs{TaskID: args.TaskID, Message: args.Message, Channel: args.Channel}, ""
 		}
 	}
-	return args, "Tool call does not match this ticket or repeats a refund. Do not retry a refund."
+	return args, "Tool call does not match this task or repeats an action."
 }

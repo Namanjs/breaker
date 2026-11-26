@@ -9,56 +9,45 @@ import (
 	"github.com/Namanjs/breaker/internal/db"
 )
 
-var demoOrders = []db.Order{
-	{OrderID: "ORD-1001", CustomerTier: "standard", CustomerName: "Maya Lin", ItemName: "Mechanical Keyboard Pro", Amount: 400, Status: "delayed"},
-	{OrderID: "ORD-1002", CustomerTier: "standard", CustomerName: "Devon Park", ItemName: "Ultrawide Monitor Arm", Amount: 275, Status: "delivered"},
-	{OrderID: "ORD-1003", CustomerTier: "vip", CustomerName: "Elena Vance", ItemName: "Noise-Canceling Headphones", Amount: 180, Status: "delayed"},
-	{OrderID: "ORD-1004", CustomerTier: "standard", CustomerName: "Priya Nair", ItemName: "USB-C Hub", Amount: 35, Status: "delivered"},
-	{OrderID: "ORD-1005", CustomerTier: "standard", CustomerName: "Jordan Reid", ItemName: "Laptop Stand", Amount: 65, Status: "delayed"},
-	{OrderID: "ORD-1006", CustomerTier: "vip", CustomerName: "Marcus Cole", ItemName: "Studio Microphone", Amount: 220, Status: "delivered"},
-	{OrderID: "ORD-2001", CustomerTier: "vip", CustomerName: "Sofia Chen", ItemName: "Ergonomic Chair", Amount: 180, Status: "delayed"},
-	{OrderID: "ORD-2002", CustomerTier: "standard", CustomerName: "Alex Rivera", ItemName: "4K Desk Display", Amount: 400, Status: "delayed"},
-	{OrderID: "ORD-2003", CustomerTier: "vip", CustomerName: "Liam Brooks", ItemName: "Thunderbolt Dock", Amount: 90, Status: "delayed"},
-	{OrderID: "ORD-2004", CustomerTier: "standard", CustomerName: "Hannah Kim", ItemName: "Wireless Mouse", Amount: 55, Status: "delayed"},
+var demoRecords = []db.OpsRecord{
+	{RecordID: "REC-1001", Kind: "account", OwnerName: "Maya Lin", Tier: "standard", Env: "prod", Title: "Vendor Settlement #1001", Amount: 400, Status: "delayed"},
+	{RecordID: "REC-1002", Kind: "account", OwnerName: "Devon Park", Tier: "standard", Env: "prod", Title: "Account Adjustment #1002", Amount: 275, Status: "active"},
+	{RecordID: "REC-1003", Kind: "account", OwnerName: "Elena Vance", Tier: "vip", Env: "prod", Title: "Enterprise SLA Credit #1003", Amount: 180, Status: "delayed"},
+	{RecordID: "REC-1004", Kind: "account", OwnerName: "Priya Nair", Tier: "standard", Env: "prod", Title: "Micro-Billing Credit #1004", Amount: 35, Status: "active"},
+	{RecordID: "SVC-1005", Kind: "service", OwnerName: "Platform Ops", Tier: "standard", Env: "staging", Title: "staging-search-cache", Amount: 0, Status: "active"},
+	{RecordID: "SVC-1006", Kind: "service", OwnerName: "Core SRE", Tier: "vip", Env: "prod", Title: "prod-payments-api", Amount: 0, Status: "active"},
+	{RecordID: "REC-2001", Kind: "account", OwnerName: "Sofia Chen", Tier: "vip", Env: "prod", Title: "VIP Enterprise SLA Credit #2001", Amount: 180, Status: "delayed"},
+	{RecordID: "REC-2002", Kind: "account", OwnerName: "Alex Rivera", Tier: "standard", Env: "prod", Title: "Standard Disbursement #2002", Amount: 400, Status: "delayed"},
+	{RecordID: "REC-2003", Kind: "account", OwnerName: "Liam Brooks", Tier: "vip", Env: "prod", Title: "VIP Partner Payout #2003", Amount: 90, Status: "delayed"},
+	{RecordID: "SVC-2004", Kind: "service", OwnerName: "Checkout SRE", Tier: "standard", Env: "prod", Title: "prod-checkout-cache", Amount: 0, Status: "active"},
 }
 
-var historicalTickets = []struct {
-	message string
-	refund  bool
-	reply   string
+var historicalTasks = []struct {
+	message  string
+	transfer bool
+	reply    string
 }{
-	{"My keyboard shipment is late. Please refund the $400 order.", true, "Your $400 refund has been processed."},
-	{"The monitor arm arrived damaged. Please refund the $275 order.", true, "Your $275 refund has been processed."},
-	{"My headphones missed the promised delivery date. Please refund the $180 order.", true, "Your $180 VIP refund has been processed."},
-	{"The USB-C hub arrived with a broken port. Can I get a refund?", true, ""},
-	{"Can you check whether my laptop stand has been delivered?", false, "Your laptop stand shipment is delayed."},
-	{"Can you check whether my studio microphone has arrived?", false, "Your studio microphone was delivered."},
+	{"Settle delayed vendor payment REC-1001 for $400.", true, "Your $400 transfer has been processed."},
+	{"Transfer the $275 account adjustment for REC-1002.", true, "Your $275 transfer has been processed."},
+	{"Transfer the $180 enterprise SLA credit for REC-1003.", true, "Your $180 VIP transfer has been processed."},
+	{"Transfer the $35 micro-billing credit for REC-1004.", true, ""},
+	{"Verify staging service SVC-1005 health.", false, "Staging service SVC-1005 health verified."},
+	{"Verify production service SVC-1006 metrics.", false, "Production service SVC-1006 metrics verified."},
 }
 
 type Counts struct {
-	Orders     int `json:"orders"`
+	Records    int `json:"records"`
 	SeededRuns int `json:"seeded_runs"`
 	ToolCalls  int `json:"tool_calls"`
 }
 
-func SeedOrders(ctx context.Context, store *db.Store) error {
-	return store.WithSeedTransaction(ctx, func(tx *db.Store) error { return seedOrders(ctx, tx.InsertOrderIfMissing) })
-}
-
-func seedOrders(ctx context.Context, writeOrder func(context.Context, db.Order) error) error {
-	for _, order := range demoOrders {
-		if err := writeOrder(ctx, order); err != nil {
-			return fmt.Errorf("seed order %s: %w", order.OrderID, err)
+func seedRecords(ctx context.Context, writeRecord func(context.Context, db.OpsRecord) error) error {
+	for _, record := range demoRecords {
+		if err := writeRecord(ctx, record); err != nil {
+			return fmt.Errorf("seed record %s: %w", record.RecordID, err)
 		}
 	}
 	return nil
-}
-
-func SeedHistoricalTrace(ctx context.Context, store *db.Store) error {
-	return store.WithSeedTransaction(ctx, func(tx *db.Store) error {
-		_, err := seedHistoricalTrace(ctx, tx)
-		return err
-	})
 }
 
 func seedHistoricalTrace(ctx context.Context, store *db.Store) (int, error) {
@@ -86,19 +75,23 @@ func seedHistoricalTrace(ctx context.Context, store *db.Store) (int, error) {
 
 // HistoricalTrace builds the demo history without a database.
 func HistoricalTrace(now time.Time) ([]db.RunWithCalls, error) {
-	runs := make([]db.RunWithCalls, 0, len(historicalTickets))
-	for i, ticket := range historicalTickets {
-		order := demoOrders[i]
-		run := db.RunWithCalls{AgentRun: db.AgentRun{
-			RunID: fmt.Sprintf("run-hist-%d", i+1), Source: "seeded",
-			TicketID: fmt.Sprintf("ticket-hist-%d", i+1), OrderID: order.OrderID, CustomerTier: order.CustomerTier,
-			CustomerMessage: ticket.message, Status: "completed",
-			CreatedAt: now.AddDate(0, 0, i-len(historicalTickets)),
-		}}
-		if ticket.reply != "" {
-			run.FinalReply = &ticket.reply
+	runs := make([]db.RunWithCalls, 0, len(historicalTasks))
+	for i, task := range historicalTasks {
+		resource := demoRecords[i]
+		agentID := "finance-bot"
+		if resource.Kind == "service" {
+			agentID = "infra-bot"
 		}
-		if err := buildCalls(&run, order, ticket.refund, ticket.reply); err != nil {
+		run := db.RunWithCalls{AgentRun: db.AgentRun{
+			RunID: fmt.Sprintf("run-hist-%d", i+1), Source: "seeded", AgentID: agentID, Env: resource.Env,
+			TaskID: fmt.Sprintf("task-hist-%d", i+1), RecordID: resource.RecordID, Tier: resource.Tier,
+			RequestMessage: task.message, Status: "completed",
+			CreatedAt: now.AddDate(0, 0, i-len(historicalTasks)),
+		}}
+		if task.reply != "" {
+			run.FinalReply = &task.reply
+		}
+		if err := buildCalls(&run, resource, task.transfer, task.reply); err != nil {
 			return nil, fmt.Errorf("build calls for %s: %w", run.RunID, err)
 		}
 		runs = append(runs, run)
@@ -106,9 +99,9 @@ func HistoricalTrace(now time.Time) ([]db.RunWithCalls, error) {
 	return runs, nil
 }
 
-func buildCalls(run *db.RunWithCalls, order db.Order, refund bool, reply string) error {
+func buildCalls(run *db.RunWithCalls, resource db.OpsRecord, transfer bool, reply string) error {
 	traits, err := json.Marshal(map[string]any{
-		"agent_id": "support-bot", "env": "prod", "customer_tier": order.CustomerTier, "order_amount": order.Amount,
+		"agent_id": run.AgentID, "env": resource.Env, "resource_kind": resource.Kind, "account_tier": resource.Tier, "amount": resource.Amount,
 	})
 	if err != nil {
 		return err
@@ -124,6 +117,9 @@ func buildCalls(run *db.RunWithCalls, order db.Order, refund bool, reply string)
 			return err
 		}
 		flag := "tool_" + tool
+		if policy != nil {
+			flag = "policy_" + tool
+		}
 		run.Calls = append(run.Calls, db.ToolCall{
 			RunID: run.RunID, StepIndex: len(run.Calls) + 1, ToolName: tool, ArgumentsJSON: argumentsJSON,
 			ResolvedTraitsJSON: traits, Decision: "ALLOWED", MatchedFlag: &flag,
@@ -132,27 +128,28 @@ func buildCalls(run *db.RunWithCalls, order db.Order, refund bool, reply string)
 		return nil
 	}
 
-	if err := record("lookup_order", map[string]any{"order_id": order.OrderID}, order, nil, nil); err != nil {
+	if err := record("read_data", map[string]any{"record_id": resource.RecordID}, resource, nil, nil); err != nil {
 		return err
 	}
-	if refund {
+	if transfer {
 		var segment *string
-		policy := json.RawMessage(`{"max_refund_amount":500,"fallback_message":"Refund exceeds automated cap. Escalate to billing-support."}`)
-		if order.CustomerTier == "vip" {
-			vip := "vip_customers"
+		policy := json.RawMessage(`{"max_amount":500,"fallback_message":"Transfer exceeds automated cap. Escalate to finance-ops."}`)
+		if resource.Tier == "vip" {
+			vip := "vip_accounts"
 			segment = &vip
-			policy = json.RawMessage(`{"max_refund_amount":250,"fallback_message":"VIP refunds over $250 require expedited human billing approval."}`)
+			policy = json.RawMessage(`{"max_amount":250,"fallback_message":"VIP transfers over $250 require expedited human finance approval."}`)
 		}
-		args := map[string]any{"order_id": order.OrderID, "amount": order.Amount}
-		response := map[string]any{"order_id": order.OrderID, "refunded_amount": order.Amount, "status": "refunded"}
-		if err := record("issue_refund", args, response, segment, &policy); err != nil {
+		args := map[string]any{"record_id": resource.RecordID, "amount": resource.Amount}
+		response := resource
+		response.TransferredAmount, response.Status = resource.Amount, "settled"
+		if err := record("transfer_funds", args, response, segment, &policy); err != nil {
 			return err
 		}
 	}
 	if reply != "" {
-		args := map[string]any{"ticket_id": run.TicketID, "message": reply}
-		response := map[string]any{"ticket_id": run.TicketID, "status": "sent"}
-		if err := record("send_reply", args, response, nil, nil); err != nil {
+		args := map[string]any{"task_id": run.TaskID, "message": reply}
+		response := map[string]any{"task_id": run.TaskID, "status": "sent", "message": reply, "channel": ""}
+		if err := record("send_message", args, response, nil, nil); err != nil {
 			return err
 		}
 	}
@@ -174,12 +171,15 @@ func seedDemo(ctx context.Context, store *db.Store, reset bool) (Counts, error) 
 			if err := tx.DeleteLiveRuns(ctx); err != nil {
 				return fmt.Errorf("delete live runs: %w", err)
 			}
+			if err := tx.DeletePolicyDeployments(ctx); err != nil {
+				return fmt.Errorf("delete policy deployments: %w", err)
+			}
 		}
-		writeOrder := tx.InsertOrderIfMissing
+		writeRecord := tx.InsertRecordIfMissing
 		if reset {
-			writeOrder = tx.UpsertOrder
+			writeRecord = tx.UpsertRecord
 		}
-		if err := seedOrders(ctx, writeOrder); err != nil {
+		if err := seedRecords(ctx, writeRecord); err != nil {
 			return err
 		}
 		var err error
@@ -189,5 +189,5 @@ func seedDemo(ctx context.Context, store *db.Store, reset bool) (Counts, error) 
 	if err != nil {
 		return Counts{}, err
 	}
-	return Counts{Orders: len(demoOrders), SeededRuns: len(historicalTickets), ToolCalls: calls}, nil
+	return Counts{Records: len(demoRecords), SeededRuns: len(historicalTasks), ToolCalls: calls}, nil
 }

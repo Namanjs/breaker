@@ -70,27 +70,32 @@ type EvalResult struct {
 	MatchedSegments []string            `json:"matched_segments,omitempty"`
 }
 
-type RefundPolicyConfig struct {
-	MaxRefundAmount float64 `json:"max_refund_amount"`
-	FallbackMessage string  `json:"fallback_message"`
+type ToolPolicyConfig struct {
+	MaxAmount       *float64 `json:"max_amount,omitempty"`
+	BlockedEnvs     []string `json:"blocked_envs,omitempty"`
+	FallbackMessage string   `json:"fallback_message"`
 }
 
 type AgentGuardrailsConfig struct {
 	MaxActionsPerRun int `json:"max_actions_per_run"`
 }
 
-func (f FlagEval) RefundPolicy() (RefundPolicyConfig, error) {
-	var value struct {
-		MaxRefundAmount *float64 `json:"max_refund_amount"`
-		FallbackMessage string   `json:"fallback_message"`
-	}
+func (f FlagEval) ToolPolicy() (ToolPolicyConfig, error) {
+	var value ToolPolicyConfig
 	if err := f.decodeConfig(&value); err != nil {
-		return RefundPolicyConfig{}, fmt.Errorf("refund policy: %w", err)
+		return ToolPolicyConfig{}, fmt.Errorf("tool policy: %w", err)
 	}
-	if value.MaxRefundAmount == nil || *value.MaxRefundAmount < 0 || strings.TrimSpace(value.FallbackMessage) == "" {
-		return RefundPolicyConfig{}, errors.New("refund policy requires a non-negative cap and fallback message")
+	for i := range value.BlockedEnvs {
+		value.BlockedEnvs[i] = strings.ToLower(strings.TrimSpace(value.BlockedEnvs[i]))
+		if value.BlockedEnvs[i] == "" {
+			return ToolPolicyConfig{}, errors.New("tool policy blocked_envs entries must be non-empty")
+		}
 	}
-	return RefundPolicyConfig{MaxRefundAmount: *value.MaxRefundAmount, FallbackMessage: value.FallbackMessage}, nil
+	if (value.MaxAmount == nil && len(value.BlockedEnvs) == 0) ||
+		(value.MaxAmount != nil && *value.MaxAmount < 0) || strings.TrimSpace(value.FallbackMessage) == "" {
+		return ToolPolicyConfig{}, errors.New("tool policy requires a non-negative max_amount or blocked_envs, and a fallback_message")
+	}
+	return value, nil
 }
 
 func (f FlagEval) AgentGuardrails() (AgentGuardrailsConfig, error) {
@@ -148,8 +153,8 @@ func ValidateOp(op PolicyOp) error {
 			return errors.New("environment defaults cannot specify a segment")
 		}
 	case UpsertSegmentOverride, RemoveSegmentOverride:
-		if op.Type == UpsertSegmentOverride && strings.TrimSpace(op.FeatureName) == refundTool {
-			return errors.New("tool_issue_refund is a global kill switch and cannot have segment overrides")
+		if op.Type == UpsertSegmentOverride && strings.TrimSpace(op.FeatureName) == transferTool {
+			return errors.New("tool_transfer_funds is a global kill switch and cannot have segment overrides")
 		}
 		if strings.TrimSpace(op.SegmentName) == "" {
 			return errors.New("segment_name is required")

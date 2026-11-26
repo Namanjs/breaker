@@ -69,11 +69,13 @@ func TestGateway(t *testing.T) {
 	store := isolatedStore(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	for _, order := range []db.Order{
-		{OrderID: "standard-1", CustomerName: "Standard", CustomerTier: "standard", ItemName: "Desk", Status: "paid", Amount: 900},
-		{OrderID: "vip-1", CustomerName: "VIP", CustomerTier: "vip", ItemName: "Chair", Status: "paid", Amount: 600},
+	for _, order := range []db.OpsRecord{
+		{RecordID: "standard-1", Kind: "account", Env: "staging", OwnerName: "Standard", Tier: "standard", Title: "Desk", Status: "paid", Amount: 900},
+		{RecordID: "vip-1", Kind: "account", Env: "prod", OwnerName: "VIP", Tier: "vip", Title: "Chair", Status: "paid", Amount: 600},
+		{RecordID: "prod-service", Kind: "service", Env: "prod", Tier: "vip", Status: "active"},
+		{RecordID: "staging-service", Kind: "service", Env: "staging", Tier: "standard", Status: "active"},
 	} {
-		requireOK(t, store.UpsertOrder(ctx, order))
+		requireOK(t, store.UpsertRecord(ctx, order))
 	}
 
 	mock := newEdgeMock(t)
@@ -82,7 +84,7 @@ func TestGateway(t *testing.T) {
 	var eventMu sync.Mutex
 	var events []Event
 	gateway, err := NewGateway(ctx, config.Config{}, store, edge,
-		CompositeTraitResolver{HeaderAndArgResolver{}, OrderTraitResolver{Store: store}},
+		CompositeTraitResolver{HeaderAndArgResolver{}, RecordTraitResolver{Store: store}},
 		func(event Event) {
 			eventMu.Lock()
 			defer eventMu.Unlock()
@@ -105,75 +107,101 @@ func TestGateway(t *testing.T) {
 	legacyPeer := make(chan struct{}, 8)
 	connectClient(t, ctx, server.URL, nil, legacyPeer, "2025-11-25")
 
-	t.Run("baseline refund over stdio and trace", func(t *testing.T) {
+	t.Run("baseline transfer over stdio and trace", func(t *testing.T) {
 		tools, err := client.ListTools(ctx, nil)
 		requireOK(t, err)
-		for _, name := range []string{"lookup_order", "issue_refund", "cancel_order", "send_reply"} {
+		for _, name := range []string{"read_data", "transfer_funds", "modify_infra", "send_message"} {
 			if !hasTool(tools, name) {
 				t.Fatalf("missing advertised tool %q", name)
 			}
 		}
-		lookup := callTool(t, ctx, client, "lookup_order", map[string]any{"order_id": "standard-1"})
+		lookup := callTool(t, ctx, client, "read_data", map[string]any{"record_id": "standard-1"})
 		if lookup.IsError || resultObject(t, lookup)["amount"] != float64(900) {
 			t.Fatalf("lookup result = %+v", lookup)
 		}
-		result := callTool(t, ctx, client, "issue_refund", map[string]any{"order_id": "standard-1", "amount": 400})
-		if result.IsError || resultObject(t, result)["refunded_amount"] != float64(400) {
-			t.Fatalf("refund result = %+v", result)
+		result := callTool(t, ctx, client, "transfer_funds", map[string]any{"record_id": "standard-1", "amount": 400})
+		if result.IsError || resultObject(t, result)["transferred_amount"] != float64(400) {
+			t.Fatalf("transfer result = %+v", result)
 		}
 		run := traceRun(t, ctx, store, "run-baseline")
-		if run.CustomerTier != "standard" || len(run.Calls) != 2 {
+		if run.Tier != "standard" || len(run.Calls) != 2 {
 			t.Fatalf("baseline trace = %+v", run)
 		}
 		for i, amount := range []float64{900, 400} {
 			call := run.Calls[i]
 			traits := decodeObject(t, call.ResolvedTraitsJSON)
-			if call.StepIndex != i+1 || call.Decision != "ALLOWED" || traits["order_amount"] != amount ||
-				traits["customer_tier"] != "standard" || traits["agent_id"] != "agent-test" || traits["env"] != "staging" {
+			if call.StepIndex != i+1 || call.Decision != "ALLOWED" || traits["amount"] != amount ||
+				traits["account_tier"] != "standard" || traits["agent_id"] != "agent-test" || traits["env"] != "staging" {
 				t.Fatalf("call %d = %+v, traits = %v", i, call, traits)
 			}
 		}
 		if decodeObject(t, run.Calls[1].ArgumentsJSON)["amount"] != float64(400) ||
-			decodeObject(t, run.Calls[1].ResponseJSON)["refunded_amount"] != float64(400) {
-			t.Fatalf("refund trace does not include the tool input and output: %+v", run.Calls[1])
+			decodeObject(t, run.Calls[1].ResponseJSON)["transferred_amount"] != float64(400) {
+			t.Fatalf("transfer trace does not include the tool input and output: %+v", run.Calls[1])
 		}
 		identity := mock.lastIdentity.Load()
-		if identity == nil || *identity != "agent-test:ticket-ticket-standard" {
+		if identity == nil || *identity != "agent-test:task-ticket-standard" {
 			t.Fatalf("unexpected identity %v", identity)
 		}
 	})
 
-	t.Run("segmented refund cap and fallback", func(t *testing.T) {
+	t.Run("infra policies use the record environment", func(t *testing.T) {
+		headers := http.Header{"X-Task-Id": {"infra-task"}, "X-Agent-Id": {"infra-bot"}, "X-Env": {"staging"}, "X-Trait-Test-Rollout": {"true"}}
+		session := connectClient(t, ctx, server.URL, headers, nil)
+		result := callTool(t, ctx, session, "modify_infra", map[string]any{"record_id": "prod-service", "action": "purge_cache"})
+		response := expectBlock(t, result, "BLOCKED_REMOTE_CONFIG")
+		if response["blocked_env"] != "prod" || response["flag"] != "policy_modify_infra" {
+			t.Fatalf("infra block response = %v", response)
+		}
+		prod, err := store.GetRecord(ctx, "prod-service")
+		requireOK(t, err)
+		if prod.Status != "active" {
+			t.Fatalf("blocked operation changed production record: %+v", prod)
+		}
+
+		result = callTool(t, ctx, session, "modify_infra", map[string]any{"record_id": "staging-service", "action": "purge_cache"})
+		if result.IsError || resultObject(t, result)["status"] != "updated" || resultObject(t, result)["action"] != "purge_cache" {
+			t.Fatalf("staging infra result = %+v", result)
+		}
+		reply := callTool(t, ctx, session, "send_message", map[string]any{
+			"task_id": "infra-task", "message": "Staging cache purged.", "channel": "sre",
+		})
+		if reply.IsError || resultObject(t, reply)["channel"] != "sre" || resultObject(t, reply)["status"] != "sent" {
+			t.Fatalf("message result = %+v", reply)
+		}
+	})
+
+	t.Run("segmented transfer cap and fallback", func(t *testing.T) {
 		mock.update(t, "tightened", 50, true, 8)
 		requireOK(t, poller.SyncNow(ctx))
-		result := callTool(t, ctx, client, "issue_refund", map[string]any{"order_id": "standard-1", "amount": 400})
+		result := callTool(t, ctx, client, "transfer_funds", map[string]any{"record_id": "standard-1", "amount": 400})
 		response := expectBlock(t, result, "BLOCKED_REMOTE_CONFIG")
-		if response["max_refund_amount"] != float64(50) || response["requested_amount"] != float64(400) ||
-			response["fallback_message"] != "Send standard refunds to billing." {
+		if response["max_amount"] != float64(50) || response["requested_amount"] != float64(400) ||
+			response["fallback_message"] != "Send standard transfers to finance-ops." {
 			t.Fatalf("block response = %v", response)
 		}
-		standard, err := store.GetOrder(ctx, "standard-1")
+		standard, err := store.GetRecord(ctx, "standard-1")
 		requireOK(t, err)
-		if standard.RefundedAmount != 400 {
-			t.Fatalf("blocked refund changed order to %+v", standard)
+		if standard.TransferredAmount != 400 {
+			t.Fatalf("blocked transfer changed order to %+v", standard)
 		}
 		vip := connectClient(t, ctx, server.URL, http.Header{"X-Run-Id": {"run-vip"}, "X-Order-Id": {"vip-1"}}, nil)
-		result = callTool(t, ctx, vip, "issue_refund", map[string]any{"order_id": "vip-1", "amount": 180})
-		if result.IsError || resultObject(t, result)["refunded_amount"] != float64(180) {
-			t.Fatalf("VIP refund result = %+v", result)
+		result = callTool(t, ctx, vip, "transfer_funds", map[string]any{"record_id": "vip-1", "amount": 180})
+		if result.IsError || resultObject(t, result)["transferred_amount"] != float64(180) {
+			t.Fatalf("VIP transfer result = %+v", result)
 		}
 		for _, want := range []struct {
 			runID, segment, decision string
 			cap                      float64
 		}{
-			{"run-baseline", "standard_customers", "BLOCKED_REMOTE_CONFIG", 50},
-			{"run-vip", "vip_customers", "ALLOWED", 250},
+			{"run-baseline", "standard_accounts", "BLOCKED_REMOTE_CONFIG", 50},
+			{"run-vip", "vip_accounts", "ALLOWED", 250},
 		} {
 			run := traceRun(t, ctx, store, want.runID)
 			call := run.Calls[len(run.Calls)-1]
 			if call.Decision != want.decision || call.MatchedSegment == nil || *call.MatchedSegment != want.segment ||
-				call.MatchedFlag == nil || *call.MatchedFlag != "policy_issue_refund" || call.PolicySnapshotJSON == nil ||
-				decodeObject(t, *call.PolicySnapshotJSON)["max_refund_amount"] != want.cap {
+				call.MatchedFlag == nil || *call.MatchedFlag != "policy_transfer_funds" || call.PolicySnapshotJSON == nil ||
+				decodeObject(t, *call.PolicySnapshotJSON)["max_amount"] != want.cap {
 				t.Fatalf("policy trace = %+v", call)
 			}
 		}
@@ -191,12 +219,12 @@ func TestGateway(t *testing.T) {
 		}
 		tools, err := client.ListTools(ctx, nil)
 		requireOK(t, err)
-		if hasTool(tools, "issue_refund") || !hasTool(tools, "lookup_order") {
+		if hasTool(tools, "transfer_funds") || !hasTool(tools, "read_data") {
 			t.Fatalf("unexpected tool visibility: %+v", tools)
 		}
-		result := callTool(t, ctx, client, "issue_refund", map[string]any{"order_id": "standard-1", "amount": 1})
+		result := callTool(t, ctx, client, "transfer_funds", map[string]any{"record_id": "standard-1", "amount": 1})
 		body := expectBlock(t, result, "BLOCKED_KILL_SWITCH")
-		if body["flag"] != "tool_issue_refund" {
+		if body["flag"] != "tool_transfer_funds" {
 			t.Fatalf("kill switch block = %v", body)
 		}
 		run := traceRun(t, ctx, store, "run-baseline")
@@ -209,7 +237,7 @@ func TestGateway(t *testing.T) {
 		defer eventMu.Unlock()
 		if !slices.ContainsFunc(events, func(event Event) bool {
 			return event.Type == "tools_list_changed" && slices.Contains(event.VisibilityChanges,
-				ToolVisibilityChange{ToolName: "issue_refund", Enabled: false, FlagName: "tool_issue_refund"})
+				ToolVisibilityChange{ToolName: "transfer_funds", Enabled: false, FlagName: "tool_transfer_funds"})
 		}) || !slices.ContainsFunc(events, func(event Event) bool {
 			return event.Type == "tool_call" && event.ToolCall.ID == last.ID
 		}) || !slices.ContainsFunc(events, func(event Event) bool {
@@ -219,7 +247,7 @@ func TestGateway(t *testing.T) {
 		}
 	})
 
-	t.Run("parallel calls share the run cap and send reply stays available", func(t *testing.T) {
+	t.Run("parallel calls share the run cap and send_message stays available", func(t *testing.T) {
 		mock.update(t, "rate-limit", 50, true, 1)
 		requireOK(t, poller.SyncNow(ctx))
 		rateHeaders := http.Header{"X-Run-Id": {"run-rate"}}
@@ -234,7 +262,7 @@ func TestGateway(t *testing.T) {
 		for _, session := range []*sdk.ClientSession{first, second} {
 			group.Go(func() {
 				result, err := session.CallTool(ctx, &sdk.CallToolParams{
-					Name: "lookup_order", Arguments: map[string]any{"order_id": "standard-1"},
+					Name: "read_data", Arguments: map[string]any{"record_id": "standard-1"},
 				})
 				outcomes <- outcome{result: result, err: err}
 			})
@@ -252,7 +280,7 @@ func TestGateway(t *testing.T) {
 		if blocked != 1 {
 			t.Fatalf("blocked concurrent calls = %d, want 1", blocked)
 		}
-		reply := callTool(t, ctx, first, "send_reply", map[string]any{"ticket_id": "rate-ticket", "message": "Escalated"})
+		reply := callTool(t, ctx, first, "send_message", map[string]any{"task_id": "rate-ticket", "message": "Escalated"})
 		if reply.IsError || resultObject(t, reply)["status"] != "sent" {
 			t.Fatalf("reply at action cap = %+v", reply)
 		}
@@ -303,7 +331,7 @@ func TestGenericHeaderTraits(t *testing.T) {
 	server := httptest.NewServer(gateway.HTTPHandler())
 	t.Cleanup(server.Close)
 	session := connectClient(t, ctx, server.URL, http.Header{
-		"X-Trait-Region": {"eu-west"}, "X-Trait-Support-Queue": {"billing"}, "X-Order-Id": {"nonexistent"},
+		"X-Trait-Region": {"eu-west"}, "X-Trait-Dispatch-Queue": {"finance-ops"}, "X-Order-Id": {"nonexistent"},
 	}, nil, "2025-11-25")
 	tools, err := session.ListTools(ctx, nil)
 	requireOK(t, err)
@@ -314,7 +342,7 @@ func TestGenericHeaderTraits(t *testing.T) {
 	for range 2 {
 		result := callTool(t, ctx, session, "echo_message", args)
 		if result.IsError || resultObject(t, result)["message"] != "External client" {
-			t.Fatalf("send_reply result = %+v", result)
+			t.Fatalf("send_message result = %+v", result)
 		}
 	}
 	runs, err := store.ListRunsWithCalls(ctx, "live")
@@ -324,8 +352,8 @@ func TestGenericHeaderTraits(t *testing.T) {
 	}
 	traits := decodeObject(t, runs[0].Calls[0].ResolvedTraitsJSON)
 	received := mock.lastTraits.Load()
-	if traits["region"] != "eu-west" || traits["support_queue"] != "billing" || traits["env"] != "prod" ||
-		traits["agent_id"] != "support-bot" || traits["customer_tier"] != nil || received == nil ||
+	if traits["region"] != "eu-west" || traits["dispatch_queue"] != "finance-ops" || traits["env"] != "prod" ||
+		traits["agent_id"] != "finance-bot" || traits["account_tier"] != nil || received == nil ||
 		(*received)["region"] != "eu-west" {
 		t.Fatalf("generic traits = %v, sent to Edge = %v", traits, received)
 	}
@@ -439,34 +467,39 @@ func newEdgeMock(t *testing.T) *edgeMock {
 	return mock
 }
 
-func (m *edgeMock) update(t *testing.T, version string, standardCap int, refundEnabled bool, actionCap int) {
+func (m *edgeMock) update(t *testing.T, version string, standardCap int, transferEnabled bool, actionCap int) {
 	t.Helper()
 	policy := func(cap int, fallback string) string {
-		raw, err := json.Marshal(map[string]any{"max_refund_amount": cap, "fallback_message": fallback})
+		raw, err := json.Marshal(map[string]any{"max_amount": cap, "fallback_message": fallback})
 		requireOK(t, err)
 		return strconv.Quote(string(raw))
 	}
 	raw := []byte(fmt.Sprintf(`{
 		"id":17,"api_key":"fixture-environment-key","updated_at":%q,
 		"project":{"id":23,"organisation":{"id":1},"segments":[
-			{"id":31,"name":"vip_customers","rules":[{"type":"ALL","conditions":[{"operator":"EQUAL","property_":"customer_tier","value":"vip"}]}],
-			 "feature_states":[{"django_id":205,"enabled":true,"feature":{"id":105,"name":"policy_issue_refund","type":"STANDARD"},
+			{"id":31,"name":"vip_accounts","rules":[{"type":"ALL","conditions":[{"operator":"EQUAL","property_":"account_tier","value":"vip"}]}],
+			 "feature_states":[{"django_id":205,"enabled":true,"feature":{"id":105,"name":"policy_transfer_funds","type":"STANDARD"},
 			 "feature_segment":{"priority":0},"feature_state_value":%s}]},
-			{"id":32,"name":"standard_customers","rules":[{"type":"ALL","conditions":[{"operator":"EQUAL","property_":"customer_tier","value":"standard"}]}],
-			 "feature_states":[{"django_id":206,"enabled":true,"feature":{"id":105,"name":"policy_issue_refund","type":"STANDARD"},
+			{"id":32,"name":"standard_accounts","rules":[{"type":"ALL","conditions":[{"operator":"EQUAL","property_":"account_tier","value":"standard"}]}],
+			 "feature_states":[{"django_id":206,"enabled":true,"feature":{"id":105,"name":"policy_transfer_funds","type":"STANDARD"},
 			 "feature_segment":{"priority":0},"feature_state_value":%s}]},
 			{"id":33,"name":"prod_env","rules":[{"type":"ALL","conditions":[{"operator":"EQUAL","property_":"env","value":"prod"}]}],
-			 "feature_states":[{"django_id":207,"enabled":true,"feature":{"id":107,"name":"tool_cancel_order","type":"STANDARD"},
-			 "feature_segment":{"priority":0},"feature_state_value":null}]}
+			 "feature_states":[{"django_id":207,"enabled":true,"feature":{"id":107,"name":"tool_modify_infra","type":"STANDARD"},
+			 "feature_segment":{"priority":0},"feature_state_value":null}]},
+   {"id":34,"name":"test_rollout","rules":[{"type":"ALL","conditions":[{"operator":"EQUAL","property_":"test_rollout","value":"true"}]}],
+    "feature_states":[{"django_id":208,"enabled":true,"feature":{"id":107,"name":"tool_modify_infra","type":"STANDARD"},
+    "feature_segment":{"priority":1},"feature_state_value":null}]}
 		]},
 		"feature_states":[
-			{"django_id":104,"enabled":%t,"feature":{"id":104,"name":"tool_issue_refund","type":"STANDARD"},"feature_state_value":null},
-			{"django_id":105,"enabled":true,"feature":{"id":105,"name":"policy_issue_refund","type":"STANDARD"},"feature_state_value":%s},
+			{"django_id":104,"enabled":%t,"feature":{"id":104,"name":"tool_transfer_funds","type":"STANDARD"},"feature_state_value":null},
+			{"django_id":105,"enabled":true,"feature":{"id":105,"name":"policy_transfer_funds","type":"STANDARD"},"feature_state_value":%s},
 			{"django_id":106,"enabled":true,"feature":{"id":106,"name":"agent_guardrails","type":"STANDARD"},"feature_state_value":"{\"max_actions_per_run\":%d}"},
-			{"django_id":107,"enabled":false,"feature":{"id":107,"name":"tool_cancel_order","type":"STANDARD"},"feature_state_value":null}
+			{"django_id":107,"enabled":false,"feature":{"id":107,"name":"tool_modify_infra","type":"STANDARD"},"feature_state_value":null},
+   {"django_id":109,"enabled":true,"feature":{"id":109,"name":"policy_modify_infra","type":"STANDARD"},
+    "feature_state_value":"{\"blocked_envs\":[\"  PROD \"],\"fallback_message\":\"Escalate to SRE.\"}"}
 		]
-	}`, version, policy(250, "Send VIP refunds to billing."), policy(standardCap, "Send standard refunds to billing."),
-		refundEnabled, policy(500, "Send refunds to billing."), actionCap))
+	}`, version, policy(250, "Send VIP transfers to finance-ops."), policy(standardCap, "Send standard transfers to finance-ops."),
+		transferEnabled, policy(500, "Send transfers to finance-ops."), actionCap))
 	m.document.Store(&raw)
 }
 

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,8 +31,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-const capOps = `[{"type":"upsert_segment_override","feature_name":"policy_issue_refund","segment_name":"standard_customers","priority":1,"enabled":true,"remote_config":{"max_refund_amount":50,"fallback_message":"Escalate to billing for human approval."}}]`
-const killOps = `[{"type":"set_environment_default","feature_name":"tool_issue_refund","enabled":false}]`
+const capOps = `[{"type":"upsert_segment_override","feature_name":"policy_transfer_funds","segment_name":"standard_accounts","priority":1,"enabled":true,"remote_config":{"max_amount":50,"fallback_message":"Escalate to finance-ops for human approval."}}]`
+const killOps = `[{"type":"set_environment_default","feature_name":"tool_transfer_funds","enabled":false}]`
 
 func TestEmbeddedConsole(t *testing.T) {
 	broker := NewSSEBroker()
@@ -107,7 +108,7 @@ func TestConsoleAPI(t *testing.T) {
 	edgeURL := mockFlagsmith(t)
 	edge := flagsmith.NewEdgeClient(edgeURL, "fixture-server")
 	llmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		proposal := `{"summary":"Cap standard refunds","rationale":"Escalate larger refunds","ops":` + capOps + `}`
+		proposal := `{"summary":"Cap standard transfers","rationale":"Escalate larger transfers","ops":` + capOps + `}`
 		writeJSON(w, http.StatusOK, map[string]any{"choices": []map[string]any{{"message": llm.Message{Role: "assistant", Content: proposal}}}})
 	}))
 	defer llmServer.Close()
@@ -128,10 +129,11 @@ func TestConsoleAPI(t *testing.T) {
 		if health["status"] != "ok" {
 			t.Fatal(health)
 		}
-		var orders []db.Order
-		request(t, handler, "GET", "/api/orders", "", 200, &orders)
-		if len(orders) != 10 {
-			t.Fatalf("got %d orders", len(orders))
+		var records, alias []db.OpsRecord
+		request(t, handler, "GET", "/api/records", "", 200, &records)
+		request(t, handler, "GET", "/api/orders", "", 200, &alias)
+		if len(records) != 10 || !slices.Equal(records, alias) {
+			t.Fatalf("records endpoint returned %d records, alias returned %d", len(records), len(alias))
 		}
 		var runs []db.RunWithCalls
 		request(t, handler, "GET", "/api/traces?source=seeded", "", 200, &runs)
@@ -140,7 +142,7 @@ func TestConsoleAPI(t *testing.T) {
 		}
 		var environment flagsmith.EnvironmentSummary
 		request(t, handler, "GET", "/api/flagsmith/state", "", 200, &environment)
-		if !environment.Flags["tool_issue_refund"].Enabled {
+		if !environment.Flags["tool_transfer_funds"].Enabled {
 			t.Fatal("expected live Flagsmith flag")
 		}
 		for _, origin := range []string{"http://localhost:5173", "http://127.0.0.1:5173", "https://foreign.example"} {
@@ -170,9 +172,9 @@ func TestConsoleAPI(t *testing.T) {
 		request(t, handler, "POST", "/api/dry-run", `{"ops":[]}`, 400, nil)
 
 		var draft copilot.DraftResult
-		request(t, handler, "POST", "/api/assistant/draft", `{"prompt":"Cap standard refunds at $50"}`, 200, &draft)
+		request(t, handler, "POST", "/api/assistant/draft", `{"prompt":"Cap standard transfers at $50"}`, 200, &draft)
 		assertCap(draft.DryRun)
-		if draft.EnvironmentSummary == nil || draft.Proposal.Ops[0].FeatureName != "policy_issue_refund" {
+		if draft.EnvironmentSummary == nil || draft.Proposal.Ops[0].FeatureName != "policy_transfer_funds" {
 			t.Fatal("missing draft environment or proposal")
 		}
 		for _, bad := range []string{`{}`, `{"incident_call_id":-1}`, `{"incident_call_id":9999999}`, `{"prompt":"cap"}{}`} {
@@ -187,7 +189,7 @@ func TestConsoleAPI(t *testing.T) {
 			Result     flagsmith.ApplyResult  `json:"apply_result"`
 			DryRun     flagsmith.DryRunReport `json:"dry_run"`
 		}
-		const body = `{"prompt":"Stop refunds","summary":"Disable refunds","rationale":"Emergency pause","ops":` + killOps + `}`
+		const body = `{"prompt":"Stop transfers","summary":"Disable transfers","rationale":"Emergency pause","ops":` + killOps + `}`
 		request(t, handler, "POST", "/api/policies/apply", body, 200, &applied)
 		id := applied.Deployment.ID
 		stored, err := store.GetPolicyDeployment(t.Context(), id)
@@ -196,10 +198,10 @@ func TestConsoleAPI(t *testing.T) {
 		requireOK(t, json.Unmarshal(stored.BeforeSnapshotJSON, &before))
 		var report flagsmith.DryRunReport
 		requireOK(t, json.Unmarshal(stored.WhatIfSummaryJSON, &report))
-		if stored.Status != "applied" || stored.Prompt != "Stop refunds" || len(before) != 1 || !before[0].Enabled ||
+		if stored.Status != "applied" || stored.Prompt != "Stop transfers" || len(before) != 1 || !before[0].Enabled ||
 			report.BlockedCount != 4 || applied.DryRun.BlockedCount != report.BlockedCount || !applied.Result.Synced ||
-			applied.Result.Summary.Flags["tool_issue_refund"].Enabled {
-			t.Fatal("expected persisted snapshot and simulation, with refund disabled")
+			applied.Result.Summary.Flags["tool_transfer_funds"].Enabled {
+			t.Fatal("expected persisted snapshot and simulation, with transfer disabled")
 		}
 		assertEvent(t, events, "policy_applied", id)
 		var deployments []db.PolicyDeployment
@@ -217,8 +219,8 @@ func TestConsoleAPI(t *testing.T) {
 		stored, err = store.GetPolicyDeployment(t.Context(), id)
 		requireOK(t, err)
 		if stored.Status != "rolled_back" || stored.RolledBackAt == nil || reverted.Deployment.Status != stored.Status ||
-			!reverted.Result.Synced || !reverted.Result.Summary.Flags["tool_issue_refund"].Enabled {
-			t.Fatal("expected rollback persisted and refund restored")
+			!reverted.Result.Synced || !reverted.Result.Summary.Flags["tool_transfer_funds"].Enabled {
+			t.Fatal("expected rollback persisted and transfer restored")
 		}
 		assertEvent(t, events, "policy_reverted", id)
 		request(t, handler, "POST", path, "", 409, nil)
@@ -230,7 +232,7 @@ func TestConsoleAPI(t *testing.T) {
 	t.Run("demo_reset", func(t *testing.T) {
 		events, unsubscribe := broker.Subscribe()
 		defer unsubscribe()
-		_, err := store.ApplyRefund(t.Context(), "ORD-1001", 15)
+		_, err := store.ApplyTransfer(t.Context(), "REC-1001", 15)
 		requireOK(t, err)
 		requireOK(t, store.UpsertAgentRun(t.Context(), db.AgentRun{RunID: "reset-me", Source: "live", Status: "completed"}))
 		poller := &blockingBatchPoller{}
@@ -242,23 +244,28 @@ func TestConsoleAPI(t *testing.T) {
 			Flagsmith *flagsmith.EnvironmentSummary `json:"flagsmith"`
 		}
 		request(t, handler, "POST", "/api/demo/reset", "", 200, &reset)
-		order, err := store.GetOrder(t.Context(), "ORD-1001")
+		order, err := store.GetRecord(t.Context(), "REC-1001")
 		requireOK(t, err)
 		runs, err := store.ListRunsWithCalls(t.Context(), "live")
 		requireOK(t, err)
-		if reset.Database.ToolCalls != 15 || order.RefundedAmount != 0 || len(runs) != 0 || reset.Flagsmith != nil {
+		if reset.Database.ToolCalls != 15 || order.TransferredAmount != 0 || len(runs) != 0 || reset.Flagsmith != nil {
 			t.Fatal("database reset did not restore demo data")
+		}
+		var deployments []db.PolicyDeployment
+		request(t, handler, "GET", "/api/deployments", "", 200, &deployments)
+		if deployments == nil || len(deployments) != 0 {
+			t.Fatalf("expected empty deployments array, got %+v", deployments)
 		}
 		assertEvent(t, events, "demo_reset", 0)
 		if server.Runner.Status().State != "stopped" || poller.active.Load() != 0 {
 			t.Fatal("reset returned with a demo batch still running")
 		}
 		_, err = server.Management.ApplyOps(t.Context(), []flagsmith.PolicyOp{
-			{Type: flagsmith.SetEnvironmentDefault, FeatureName: "tool_issue_refund"},
+			{Type: flagsmith.SetEnvironmentDefault, FeatureName: "tool_transfer_funds"},
 		})
 		requireOK(t, err)
 		request(t, handler, "POST", "/api/demo/reset", `{"reset_flagsmith":true}`, 200, &reset)
-		if reset.Flagsmith == nil || !reset.Flagsmith.Flags["tool_issue_refund"].Enabled || syncs.Load() != 3 {
+		if reset.Flagsmith == nil || !reset.Flagsmith.Flags["tool_transfer_funds"].Enabled || syncs.Load() != 3 {
 			t.Fatal("Flagsmith reset did not return or sync the environment")
 		}
 		assertEvent(t, events, "demo_reset", 0)
@@ -270,7 +277,7 @@ func TestConsoleMissingKeys(t *testing.T) {
 	defer broker.Close()
 	handler := (&Server{Gateway: http.NotFoundHandler(), Broker: broker}).Handler()
 	for _, tc := range []struct{ path, body, setting string }{
-		{"/api/assistant/draft", `{"prompt":"Cap refunds"}`, "COPILOT_LLM_API_KEY"},
+		{"/api/assistant/draft", `{"prompt":"Cap transfers"}`, "COPILOT_LLM_API_KEY"},
 		{"/api/policies/apply", `{"ops":` + killOps + `}`, "FLAGSMITH_ORG_API_KEY"},
 		{"/api/policies/1/revert", "", "FLAGSMITH_ORG_API_KEY"},
 		{"/api/demo/reset", `{"reset_flagsmith":true}`, "FLAGSMITH_ORG_API_KEY"},
@@ -375,10 +382,10 @@ func TestConsoleSSE(t *testing.T) {
 	for _, event := range []mcp.Event{
 		{Type: "tool_call", ToolCall: &db.ToolCall{ID: 12}},
 		{Type: "flagsmith_sync", UpdatedAt: "fixture"},
-		{Type: "tools_list_changed", VisibilityChanges: []mcp.ToolVisibilityChange{{ToolName: "issue_refund"}}},
+		{Type: "tools_list_changed", VisibilityChanges: []mcp.ToolVisibilityChange{{ToolName: "transfer_funds"}}},
 		{Type: "batch_status", BatchStatus: runner.IdleStatus()},
 		{Type: "run_update", Run: &db.AgentRun{RunID: "fixture-run", Status: "running"}},
-		{Type: "runner_tools_updated", ActiveTools: []string{"lookup_order", "send_reply"}},
+		{Type: "runner_tools_updated", ActiveTools: []string{"read_data", "send_message"}},
 	} {
 		broker.Publish(event)
 		if !scanner.Scan() || scanner.Text() != "event: "+event.Type || !scanner.Scan() {
@@ -501,7 +508,7 @@ func mockFlagsmith(t *testing.T) string {
 			w.WriteHeader(500)
 			return
 		}
-		var enabled = doc.Summary().Flags["tool_issue_refund"].Enabled
+		var enabled = doc.Summary().Flags["tool_transfer_funds"].Enabled
 		switch r.Method + " " + r.URL.Path {
 		case "GET /environment-document/":
 			_, _ = w.Write(raw)
@@ -549,13 +556,13 @@ func mockFlagsmith(t *testing.T) string {
 		case "PUT /environments/fixture-environment-key/featurestates/103/":
 			var update struct{ Enabled bool }
 			if err := json.NewDecoder(r.Body).Decode(&update); err != nil || update.Enabled == enabled {
-				t.Error("unexpected refund switch write")
+				t.Error("unexpected transfer switch write")
 				w.WriteHeader(400)
 				return
 			}
 			var err error
 			raw, err = flagsmith.PatchEnvironmentDocument(raw, []flagsmith.PolicyOp{
-				{Type: flagsmith.SetEnvironmentDefault, FeatureName: "tool_issue_refund", Enabled: update.Enabled},
+				{Type: flagsmith.SetEnvironmentDefault, FeatureName: "tool_transfer_funds", Enabled: update.Enabled},
 			})
 			if err != nil {
 				t.Error("could not update mock environment")

@@ -48,10 +48,10 @@ const instructions = `You are Breaker's Rule Assistant. Propose the smallest Fla
 Output only valid JSON: {"summary":"...","rationale":"...","ops":[{"type":"...","feature_name":"...","segment_name":"...","priority":0,"enabled":true,"remote_config":{}}]}.
 Operation types: set_environment_default (omit segment_name), upsert_segment_override, remove_segment_override.
 Use exact feature and segment names from the live environment.
-tool_issue_refund is a global kill switch. Never upsert a segment override on it. Always use policy_issue_refund for per-segment caps.
-When the request changes a refund cap for one named customer tier, emit one upsert_segment_override on policy_issue_refund for that tier. Leave the environment default and other tiers alone.
-If the operator asks to keep a cap that already matches the live environment, preserve it without emitting an operation for it.
-A policy_issue_refund write requires remote_config with a non-negative numeric max_refund_amount and fallback_message giving clear human escalation guidance.
+tool_transfer_funds is a pure global kill switch. Use policy_transfer_funds for per-segment caps and never upsert an override on tool_transfer_funds.
+When a cap changes for one named account tier, emit one upsert_segment_override on policy_transfer_funds for that tier. Leave the environment default and other tiers alone.
+If the operator asks to keep an existing cap, preserve it without emitting an operation for it.
+A policy_<tool> write requires a remote_config object with fallback_message giving clear human escalation guidance and at least one rule: a non-negative numeric max_amount or a non-empty blocked_envs array of environment strings. Preserve any existing rule the operator did not ask to change.
 An agent_guardrails write requires remote_config with a non-negative integer max_actions_per_run.
 Use the current override priority when editing an existing override. Preserve legitimate calls wherever possible.`
 
@@ -59,9 +59,11 @@ type traceCall struct {
 	ID       int64   `json:"id"`
 	RunID    string  `json:"run_id"`
 	Tool     string  `json:"tool"`
-	Tier     string  `json:"customer_tier"`
+	Tier     string  `json:"tier"`
+	AgentID  string  `json:"agent_id"`
+	Env      string  `json:"env"`
 	Decision string  `json:"decision"`
-	Amount   float64 `json:"requested_refund,omitempty"`
+	Amount   float64 `json:"requested_amount,omitempty"`
 	Flag     *string `json:"matched_flag,omitempty"`
 	Segment  *string `json:"matched_segment,omitempty"`
 }
@@ -84,14 +86,14 @@ func traceContext(runs []db.RunWithCalls, incidentID *int64) ([]traceCall, *trac
 				continue
 			}
 			item := traceCall{
-				ID: call.ID, RunID: run.RunID, Tool: call.ToolName, Tier: run.CustomerTier,
+				ID: call.ID, RunID: run.RunID, Tool: call.ToolName, Tier: run.Tier, AgentID: run.AgentID, Env: run.Env,
 				Decision: call.Decision, Flag: call.MatchedFlag, Segment: call.MatchedSegment,
 			}
-			if call.ToolName == "issue_refund" {
+			if call.ToolName != "read_data" && call.ToolName != "send_message" {
 				var args, traits map[string]any
 				_ = json.Unmarshal(call.ArgumentsJSON, &args)
 				_ = json.Unmarshal(call.ResolvedTraitsJSON, &traits)
-				item.Amount = flagsmith.RefundAmount(args, traits)
+				item.Amount = flagsmith.ActionAmount(args, traits)
 			}
 			if isIncident {
 				incident = &item

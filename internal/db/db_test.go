@@ -61,51 +61,59 @@ func TestStore(t *testing.T) {
 		requireOK(t, store.Migrate(ctx))
 	})
 
-	t.Run("orders", func(t *testing.T) {
-		order := Order{OrderID: "order-1", CustomerName: "Test Customer", CustomerTier: "vip",
-			ItemName: "Test Item", Amount: 0.30, Status: "paid"}
-		requireOK(t, store.UpsertOrder(ctx, order))
-		order.CustomerTier = "standard"
-		requireOK(t, store.UpsertOrder(ctx, order))
-		got, err := store.GetOrder(ctx, order.OrderID)
+	t.Run("ops records", func(t *testing.T) {
+		order := OpsRecord{RecordID: "order-1", Kind: "account", Env: "prod", OwnerName: "Test Customer", Tier: "vip",
+			Title: "Test Item", Amount: 0.30, Status: "paid"}
+		requireOK(t, store.UpsertRecord(ctx, order))
+		order.Tier = "standard"
+		requireOK(t, store.UpsertRecord(ctx, order))
+		got, err := store.GetRecord(ctx, order.RecordID)
 		requireOK(t, err)
 		if got != order {
-			t.Fatalf("GetOrder() = %+v, want %+v", got, order)
+			t.Fatalf("GetRecord() = %+v, want %+v", got, order)
 		}
-		orders, err := store.ListOrders(ctx)
+		orders, err := store.ListRecords(ctx)
 		requireOK(t, err)
 		if len(orders) != 1 || orders[0] != order {
-			t.Fatalf("ListOrders() = %+v", orders)
+			t.Fatalf("ListRecords() = %+v", orders)
 		}
 
-		_, err = store.ApplyRefund(ctx, order.OrderID, 0.10)
+		_, err = store.ApplyTransfer(ctx, order.RecordID, 0.10)
 		requireOK(t, err)
-		refunded, err := store.ApplyRefund(ctx, order.OrderID, 0.20)
+		transferred, err := store.ApplyTransfer(ctx, order.RecordID, 0.20)
 		requireOK(t, err)
-		if refunded.RefundedAmount != 0.30 {
-			t.Fatalf("refunded amount = %v, want 0.30", refunded.RefundedAmount)
+		if transferred.TransferredAmount != 0.30 || transferred.Status != "settled" {
+			t.Fatalf("transferred amount = %v, want 0.30", transferred.TransferredAmount)
 		}
-		if _, err := store.ApplyRefund(ctx, order.OrderID, 0.01); !errors.Is(err, pgx.ErrNoRows) {
-			t.Fatalf("refund beyond order total returned %v, want pgx.ErrNoRows", err)
+		if _, err := store.ApplyTransfer(ctx, order.RecordID, 0.01); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("transfer beyond order total returned %v, want pgx.ErrNoRows", err)
 		}
-		cancelled, err := store.CancelOrder(ctx, order.OrderID)
+		if _, err := store.MarkInfraModified(ctx, order.RecordID); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("infra action accepted an account: %v", err)
+		}
+		service := OpsRecord{RecordID: "service-1", Kind: "service", Tier: "standard", Env: "staging", Status: "active"}
+		requireOK(t, store.InsertRecordIfMissing(ctx, service))
+		updated, err := store.MarkInfraModified(ctx, service.RecordID)
 		requireOK(t, err)
-		if cancelled.Status != "cancelled" || cancelled.RefundedAmount != 0.30 {
-			t.Fatalf("CancelOrder() = %+v", cancelled)
+		if updated.Status != "updated" {
+			t.Fatalf("MarkInfraModified() = %+v", updated)
+		}
+		if _, err := store.ApplyTransfer(ctx, service.RecordID, 1); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("transfer accepted a service: %v", err)
 		}
 	})
 
 	t.Run("runs and tool calls", func(t *testing.T) {
-		run := AgentRun{RunID: "run-1", Source: "live", TicketID: "ticket-1", OrderID: "order-1",
-			CustomerTier: "vip", CustomerMessage: "Please cancel", Status: "running"}
+		run := AgentRun{RunID: "run-1", Source: "live", TaskID: "ticket-1", RecordID: "order-1",
+			Tier: "vip", RequestMessage: "Inspect the record", Status: "running"}
 		requireOK(t, store.UpsertAgentRun(ctx, run))
 		seeded := run
 		seeded.RunID = "run-2"
 		seeded.Source = "seeded"
 		requireOK(t, store.UpsertAgentRun(ctx, seeded))
 
-		call := ToolCall{RunID: run.RunID, StepIndex: 2, ToolName: "get_order", Decision: "allowed",
-			ArgumentsJSON: json.RawMessage(`{"order_id":"order-1"}`), ResolvedTraitsJSON: json.RawMessage("{}"),
+		call := ToolCall{RunID: run.RunID, StepIndex: 2, ToolName: "read_data", Decision: "allowed",
+			ArgumentsJSON: json.RawMessage(`{"record_id":"order-1"}`), ResolvedTraitsJSON: json.RawMessage("{}"),
 			ResponseJSON: json.RawMessage("{}")}
 		secondID, err := store.InsertToolCall(ctx, call)
 		requireOK(t, err)
@@ -116,11 +124,11 @@ func TestStore(t *testing.T) {
 		requireOK(t, err)
 		var arguments map[string]string
 		requireOK(t, json.Unmarshal(gotCall.ArgumentsJSON, &arguments))
-		if gotCall.StepIndex != 2 || arguments["order_id"] != run.OrderID || gotCall.PolicySnapshotJSON != nil {
+		if gotCall.StepIndex != 2 || arguments["record_id"] != run.RecordID || gotCall.PolicySnapshotJSON != nil {
 			t.Fatalf("GetToolCall() = %+v, arguments = %v", gotCall, arguments)
 		}
 
-		reply := "Order cancelled."
+		reply := "Record inspected."
 		requireOK(t, store.UpdateAgentRun(ctx, run.RunID, &reply, "completed"))
 		runs, err := store.ListRunsWithCalls(ctx, "live")
 		requireOK(t, err)
@@ -144,7 +152,7 @@ func TestStore(t *testing.T) {
 	})
 
 	t.Run("policy deployments", func(t *testing.T) {
-		deployment := PolicyDeployment{Prompt: "Limit refunds", Summary: "Refund guard", Rationale: "Test policy",
+		deployment := PolicyDeployment{Prompt: "Limit transfers", Summary: "Transfer guard", Rationale: "Test policy",
 			OpsJSON: json.RawMessage("[]"), BeforeSnapshotJSON: json.RawMessage("{}"),
 			WhatIfSummaryJSON: json.RawMessage("{}"), Status: "applied"}
 		id, err := store.InsertPolicyDeployment(ctx, deployment)

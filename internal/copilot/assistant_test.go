@@ -16,17 +16,17 @@ import (
 	"github.com/Namanjs/breaker/internal/seed"
 )
 
-const standardCap = `{"summary":"Cap standard refunds at $50","rationale":"Escalate larger standard refunds to billing.","ops":[{"type":"upsert_segment_override","feature_name":"policy_issue_refund","segment_name":"standard_customers","priority":1,"enabled":true,"remote_config":{"max_refund_amount":50,"fallback_message":"Escalate to billing for human approval."}}]}`
+const standardCap = `{"summary":"Cap standard transfers at $50","rationale":"Escalate larger standard transfers to finance-ops.","ops":[{"type":"upsert_segment_override","feature_name":"policy_transfer_funds","segment_name":"standard_accounts","priority":1,"enabled":true,"remote_config":{"max_amount":50,"fallback_message":"Escalate to finance-ops for human approval."}}]}`
 
 func TestDraft(t *testing.T) {
 	for _, tc := range []struct {
 		name, first, validation string
 	}{
 		{name: "standard_cap"},
-		{name: "repairs_kill_switch_override", first: strings.Replace(standardCap, "policy_issue_refund", "tool_issue_refund", 1),
-			validation: "operation 1: tool_issue_refund is a global kill switch and cannot have segment overrides"},
-		{name: "repairs_invalid_refund_config", first: strings.Replace(standardCap, `"max_refund_amount":50`, `"max_refund_amount":-1`, 1),
-			validation: "operation 1: refund policy requires a non-negative cap and fallback message"},
+		{name: "repairs_kill_switch_override", first: strings.Replace(standardCap, "policy_transfer_funds", "tool_transfer_funds", 1),
+			validation: "operation 1: tool_transfer_funds is a global kill switch and cannot have segment overrides"},
+		{name: "repairs_invalid_transfer_config", first: strings.Replace(standardCap, `"max_amount":50`, `"max_amount":-1`, 1),
+			validation: "operation 1: tool policy requires a non-negative max_amount or blocked_envs, and a fallback_message"},
 		{name: "repairs_missing_enabled", first: strings.Replace(standardCap, `"enabled":true,`, "", 1),
 			validation: "operation 1: enabled must be explicitly true or false"},
 		{name: "repairs_invalid_guardrails_config",
@@ -58,12 +58,12 @@ func TestDraft(t *testing.T) {
 					return
 				}
 				context := input.Messages[1].Content
-				for _, want := range []string{`"highlighted_incident":{"id":42`, `"requested_refund":400`, "Prevent a repeat", "standard_customers", "vip_customers", "priority", "recent_calls"} {
+				for _, want := range []string{`"highlighted_incident":{"id":42`, `"requested_amount":400`, "Prevent a repeat", "standard_accounts", "vip_accounts", "priority", "recent_calls"} {
 					if !strings.Contains(context, want) {
 						t.Errorf("prompt missing %q", want)
 					}
 				}
-				if strings.Contains(context, "fixture-environment-key") || strings.Contains(context, runs[0].CustomerMessage) {
+				if strings.Contains(context, "fixture-environment-key") || strings.Contains(context, runs[0].RequestMessage) {
 					t.Error("prompt included raw environment credentials or customer text")
 				}
 				answer := "<think>Check the policy</think>\n```json\n" + standardCap + "\n```"
@@ -87,7 +87,7 @@ func TestDraft(t *testing.T) {
 				wantRequests = 2
 			}
 			report := result.DryRun
-			if requests.Load() != wantRequests || result.Proposal.Ops[0].FeatureName != "policy_issue_refund" ||
+			if requests.Load() != wantRequests || result.Proposal.Ops[0].FeatureName != "policy_transfer_funds" ||
 				result.EnvironmentSummary.EnvironmentID != doc.ID || report.TotalCalls != 15 || report.BlockedCount != 2 ||
 				report.CancelledFollowupsCount != 2 || report.PreservedCount != 11 {
 				t.Fatalf("unexpected draft result: %+v, %d requests", report, requests.Load())

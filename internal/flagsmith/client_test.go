@@ -35,10 +35,10 @@ func TestFetchEnvironmentDocument(t *testing.T) {
 		t.Fatal("raw environment document was not preserved")
 	}
 	if doc.ID != 17 || doc.Project.ID != 23 || doc.APIKey != "fixture-environment-key" ||
-		doc.UpdatedAt != "2026-11-25T10:00:00Z" || len(doc.Project.Segments) != 4 || len(doc.FeatureStates) != 6 {
+		doc.UpdatedAt != "2026-11-25T10:00:00Z" || len(doc.Project.Segments) != 4 || len(doc.FeatureStates) != 7 {
 		t.Fatalf("incorrect environment document: %+v", doc.Summary())
 	}
-	if summary := doc.Summary(); len(summary.Overrides) != 2 || summary.Flags[cancelTool].Enabled {
+	if summary := doc.Summary(); len(summary.Overrides) != 2 || summary.Flags[infraTool].Enabled {
 		t.Fatalf("incorrect environment summary: %+v", summary)
 	}
 }
@@ -106,28 +106,28 @@ func TestEvaluateIdentity(t *testing.T) {
 			}
 			traits[trait.Key] = trait.Value
 		}
-		if traits["customer_tier"] != "vip" || traits["order_amount"] != float64(400) {
+		if traits["account_tier"] != "vip" || traits["amount"] != float64(400) {
 			t.Errorf("incorrect traits: %v", traits)
 		}
 		_, _ = w.Write([]byte(`{"flags":[
-			{"enabled":true,"feature":{"name":"policy_issue_refund"},"feature_state_value":"{\"max_refund_amount\":250,\"fallback_message\":\"Escalate\"}"},
+			{"enabled":true,"feature":{"name":"policy_transfer_funds"},"feature_state_value":"{\"max_amount\":250,\"fallback_message\":\"Escalate\"}"},
 			{"enabled":true,"feature":{"name":"agent_guardrails"},"feature_state_value":{"max_actions_per_run":6}}
 		]}`))
 	}))
 	defer server.Close()
 
 	result, err := NewEdgeClient(server.URL, "server-key").EvaluateIdentity(t.Context(), "ticket-1", map[string]any{
-		"customer_tier": "vip", "order_amount": 400,
+		"account_tier": "vip", "amount": 400,
 	})
 	requireOK(t, err)
-	refund, err := result.Flags[refundPolicy].RefundPolicy()
+	transfer, err := result.Flags[transferPolicy].ToolPolicy()
 	requireOK(t, err)
 	guardrails, err := result.Flags["agent_guardrails"].AgentGuardrails()
 	requireOK(t, err)
-	if refund.MaxRefundAmount != 250 || refund.FallbackMessage != "Escalate" || guardrails.MaxActionsPerRun != 6 {
-		t.Fatalf("incorrect config: %+v, %+v", refund, guardrails)
+	if transfer.MaxAmount == nil || *transfer.MaxAmount != 250 || transfer.FallbackMessage != "Escalate" || guardrails.MaxActionsPerRun != 6 {
+		t.Fatalf("incorrect config: %+v, %+v", transfer, guardrails)
 	}
-	if _, err := (FlagEval{Value: "null"}).RefundPolicy(); err == nil {
+	if _, err := (FlagEval{Value: "null"}).ToolPolicy(); err == nil {
 		t.Fatal("missing config should return an error")
 	}
 }
@@ -166,13 +166,13 @@ func TestNewOfflineClient(t *testing.T) {
 	requireOK(t, err)
 	defer client.Close(t.Context())
 
-	t.Run("VIP and standard refund policies", func(t *testing.T) {
+	t.Run("VIP and standard transfer policies", func(t *testing.T) {
 		for tier, cap := range map[string]float64{"vip": 250, "standard": 500} {
-			result, err := EvaluateOffline(t.Context(), client, "ticket-1", map[string]any{"customer_tier": tier})
+			result, err := EvaluateOffline(t.Context(), client, "ticket-1", map[string]any{"account_tier": tier})
 			requireOK(t, err)
-			policy, err := result.Flags[refundPolicy].RefundPolicy()
+			policy, err := result.Flags[transferPolicy].ToolPolicy()
 			requireOK(t, err)
-			if policy.MaxRefundAmount != cap || !slices.Contains(result.MatchedSegments, tier+"_customers") {
+			if policy.MaxAmount == nil || *policy.MaxAmount != cap || !slices.Contains(result.MatchedSegments, tier+"_accounts") {
 				t.Fatalf("unexpected %s result: %+v, %+v", tier, policy, result)
 			}
 		}
@@ -184,12 +184,12 @@ func TestNewOfflineClient(t *testing.T) {
 			result, err := EvaluateOffline(t.Context(), client, id, nil)
 			requireOK(t, err)
 			inRollout := slices.Contains(result.MatchedSegments, rolloutSegment)
-			if result.Flags[cancelTool].Enabled != inRollout {
+			if result.Flags[infraTool].Enabled != inRollout {
 				t.Fatalf("cancel flag disagrees with rollout membership for %q", id)
 			}
 			again, err := EvaluateOffline(t.Context(), client, id, nil)
 			requireOK(t, err)
-			if again.Flags[cancelTool].Enabled != inRollout {
+			if again.Flags[infraTool].Enabled != inRollout {
 				t.Fatalf("rollout membership changed for %q", id)
 			}
 			if inRollout {
@@ -211,11 +211,11 @@ func TestValidateOp(t *testing.T) {
 		op    PolicyOp
 		valid bool
 	}{
-		{"reject kill switch override", PolicyOp{Type: UpsertSegmentOverride, FeatureName: refundTool, SegmentName: vipSegment, Enabled: true}, false},
-		{"allow kill switch cleanup", PolicyOp{Type: RemoveSegmentOverride, FeatureName: refundTool, SegmentName: vipSegment}, true},
-		{"allow global switch", PolicyOp{Type: SetEnvironmentDefault, FeatureName: refundTool}, true},
-		{"allow policy override", PolicyOp{Type: UpsertSegmentOverride, FeatureName: refundPolicy, SegmentName: standardSegment}, true},
-		{"reject unsupported op", PolicyOp{Type: "delete_feature", FeatureName: refundTool}, false},
+		{"reject kill switch override", PolicyOp{Type: UpsertSegmentOverride, FeatureName: transferTool, SegmentName: vipSegment, Enabled: true}, false},
+		{"allow kill switch cleanup", PolicyOp{Type: RemoveSegmentOverride, FeatureName: transferTool, SegmentName: vipSegment}, true},
+		{"allow global switch", PolicyOp{Type: SetEnvironmentDefault, FeatureName: transferTool}, true},
+		{"allow policy override", PolicyOp{Type: UpsertSegmentOverride, FeatureName: transferPolicy, SegmentName: standardSegment}, true},
+		{"reject unsupported op", PolicyOp{Type: "delete_feature", FeatureName: transferTool}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := ValidateOp(tc.op); (err == nil) != tc.valid {
@@ -233,12 +233,12 @@ func TestEnsureBaselineSchema(t *testing.T) {
 	writes := fake.writes
 	rules := fake.rules
 	fake.mu.Unlock()
-	if len(summary.Flags) != 6 || len(summary.Segments) != 4 || len(summary.Overrides) != 2 || writes == 0 {
+	if len(summary.Flags) != 7 || len(summary.Segments) != 4 || len(summary.Overrides) != 2 || writes == 0 {
 		t.Fatalf("incorrect baseline: %+v", summary)
 	}
 	for name, want := range map[string]testCondition{
-		vipSegment:      {"EQUAL", "customer_tier", "vip"},
-		standardSegment: {"EQUAL", "customer_tier", "standard"},
+		vipSegment:      {"EQUAL", "account_tier", "vip"},
+		standardSegment: {"EQUAL", "account_tier", "standard"},
 		rolloutSegment:  {"PERCENTAGE_SPLIT", "", "20"},
 		"prod_env":      {"EQUAL", "env", "prod"},
 	} {
@@ -265,18 +265,18 @@ func testUpsertAndRemoveSegmentOverride(t *testing.T, versioned bool) {
 	_, err := client.EnsureBaselineSchema(t.Context())
 	requireOK(t, err)
 	ctx := t.Context()
-	featureID := fake.featureID(refundPolicy)
+	featureID := fake.featureID(transferPolicy)
 	segmentID := fake.segmentID(standardSegment)
-	value := `{"max_refund_amount":200,"fallback_message":"Escalate"}`
+	value := `{"max_amount":200,"fallback_message":"Escalate"}`
 	requireOK(t, client.UpsertSegmentOverride(ctx, 23, 17, "fixture-environment-key", featureID, segmentID, 1, true, &value))
-	value = `{"max_refund_amount":210,"fallback_message":"Escalate"}`
+	value = `{"max_amount":210,"fallback_message":"Escalate"}`
 	requireOK(t, client.UpsertSegmentOverride(ctx, 23, 17, "fixture-environment-key", featureID, segmentID, 2, false, &value))
 	assertOverride := func() {
 		t.Helper()
 		_, doc, err := client.edge.FetchEnvironmentDocument(ctx)
 		requireOK(t, err)
 		for _, item := range doc.Summary().Overrides {
-			if item.SegmentName == standardSegment && item.FeatureName == refundPolicy {
+			if item.SegmentName == standardSegment && item.FeatureName == transferPolicy {
 				if item.Priority != 2 || item.Enabled || item.Value != value {
 					t.Fatalf("unexpected override: %+v", item)
 				}
@@ -287,7 +287,7 @@ func testUpsertAndRemoveSegmentOverride(t *testing.T, versioned bool) {
 	}
 	assertOverride()
 
-	killSwitchID := fake.featureID(refundTool)
+	killSwitchID := fake.featureID(transferTool)
 	if err := client.UpsertSegmentOverride(ctx, 23, 17, "fixture-environment-key", killSwitchID, segmentID, 0, true, nil); err == nil {
 		t.Fatal("public Management API client let a segment mask the kill switch")
 	}
@@ -310,12 +310,12 @@ func TestVerifyLive(t *testing.T) {
 	requireOK(t, err)
 	report, err := client.VerifyLive(t.Context())
 	requireOK(t, err)
-	policy, err := report.OfflineEvaluation.Flags[refundPolicy].RefundPolicy()
+	policy, err := report.OfflineEvaluation.Flags[transferPolicy].ToolPolicy()
 	requireOK(t, err)
 	if report.ProjectID != 23 || report.EnvironmentID != 17 || report.EnvironmentAPIKey != "fixture-environment-key" ||
-		report.FlagCount != 6 || report.SegmentCount != 4 || report.ManagementFeatureCount != 6 ||
-		report.ManagementSegmentCount != 4 || policy.MaxRefundAmount != 250 ||
-		!slices.Contains(report.OfflineEvaluation.MatchedSegments, vipSegment) || !report.EdgeEvaluation.Flags[refundTool].Enabled {
+		report.FlagCount != 7 || report.SegmentCount != 4 || report.ManagementFeatureCount != 7 ||
+		report.ManagementSegmentCount != 4 || policy.MaxAmount == nil || *policy.MaxAmount != 250 ||
+		!slices.Contains(report.OfflineEvaluation.MatchedSegments, vipSegment) || !report.EdgeEvaluation.Flags[transferTool].Enabled {
 		t.Fatalf("unexpected report: %+v", report)
 	}
 }
@@ -392,7 +392,7 @@ func (f *managementFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if path == "/environment-document/" {
 			f.document(w)
 		} else {
-			_, _ = w.Write([]byte(`{"flags":[{"enabled":true,"feature":{"name":"tool_issue_refund"},"feature_state_value":null}]}`))
+			_, _ = w.Write([]byte(`{"flags":[{"enabled":true,"feature":{"name":"tool_transfer_funds"},"feature_state_value":null}]}`))
 		}
 		return
 	}

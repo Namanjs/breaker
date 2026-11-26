@@ -10,26 +10,30 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-type Order struct {
-	OrderID        string  `json:"order_id"`
-	CustomerName   string  `json:"customer_name"`
-	CustomerTier   string  `json:"customer_tier"`
-	ItemName       string  `json:"item_name"`
-	Amount         float64 `json:"amount"`
-	Status         string  `json:"status"`
-	RefundedAmount float64 `json:"refunded_amount"`
+type OpsRecord struct {
+	RecordID          string  `json:"record_id"`
+	Kind              string  `json:"kind"`
+	OwnerName         string  `json:"owner_name"`
+	Tier              string  `json:"tier"`
+	Env               string  `json:"env"`
+	Title             string  `json:"title"`
+	Amount            float64 `json:"amount"`
+	TransferredAmount float64 `json:"transferred_amount"`
+	Status            string  `json:"status"`
 }
 
 type AgentRun struct {
-	RunID           string    `json:"run_id"`
-	Source          string    `json:"source"`
-	TicketID        string    `json:"ticket_id"`
-	OrderID         string    `json:"order_id"`
-	CustomerTier    string    `json:"customer_tier"`
-	CustomerMessage string    `json:"customer_message"`
-	FinalReply      *string   `json:"final_reply"`
-	Status          string    `json:"status"`
-	CreatedAt       time.Time `json:"created_at"`
+	RunID          string    `json:"run_id"`
+	Source         string    `json:"source"`
+	AgentID        string    `json:"agent_id"`
+	Env            string    `json:"env"`
+	RecordID       string    `json:"record_id"`
+	Tier           string    `json:"tier"`
+	TaskID         string    `json:"task_id"`
+	RequestMessage string    `json:"request_message"`
+	FinalReply     *string   `json:"final_reply"`
+	Status         string    `json:"status"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 type ToolCall struct {
@@ -66,79 +70,97 @@ type PolicyDeployment struct {
 	RolledBackAt       *time.Time      `json:"rolled_back_at"`
 }
 
-const orderColumns = "order_id, customer_name, customer_tier, item_name, amount, status, refunded_amount"
-const runColumns = "run_id, source, ticket_id, order_id, customer_tier, customer_message, final_reply, status, created_at"
+const recordColumns = "record_id, kind, owner_name, tier, env, title, amount, transferred_amount, status"
+const runColumns = "run_id, source, agent_id, env, record_id, tier, task_id, request_message, final_reply, status, created_at"
 const callColumns = `id, run_id, step_index, tool_name, arguments_json, resolved_traits_json, decision,
 	block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json, created_at`
 const deploymentColumns = `id, prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
 	status, created_at, rolled_back_at`
 
-func (s *Store) UpsertOrder(ctx context.Context, order Order) error {
-	return s.insertOrder(ctx, order, `DO UPDATE SET
-			customer_name = EXCLUDED.customer_name,
-			customer_tier = EXCLUDED.customer_tier,
-			item_name = EXCLUDED.item_name,
-			amount = EXCLUDED.amount,
-			status = EXCLUDED.status,
-			refunded_amount = EXCLUDED.refunded_amount`)
+func (s *Store) UpsertRecord(ctx context.Context, record OpsRecord) error {
+	return s.insertRecord(ctx, record, `DO UPDATE SET
+  kind = EXCLUDED.kind,
+  owner_name = EXCLUDED.owner_name,
+  tier = EXCLUDED.tier,
+  env = EXCLUDED.env,
+  title = EXCLUDED.title,
+  amount = EXCLUDED.amount,
+  transferred_amount = EXCLUDED.transferred_amount,
+  status = EXCLUDED.status`)
 }
 
-func (s *Store) InsertOrderIfMissing(ctx context.Context, order Order) error {
-	return s.insertOrder(ctx, order, "DO NOTHING")
+func (s *Store) InsertRecordIfMissing(ctx context.Context, record OpsRecord) error {
+	return s.insertRecord(ctx, record, "DO NOTHING")
 }
 
-func (s *Store) insertOrder(ctx context.Context, order Order, onConflict string) error {
+func (s *Store) insertRecord(ctx context.Context, record OpsRecord, onConflict string) error {
 	_, err := s.executor().Exec(ctx, `
-		INSERT INTO orders (`+orderColumns+`) VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (order_id) `+onConflict,
-		order.OrderID, order.CustomerName, order.CustomerTier, order.ItemName, order.Amount, order.Status, order.RefundedAmount)
+  INSERT INTO ops_records (`+recordColumns+`) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+  ON CONFLICT (record_id) `+onConflict,
+		record.RecordID, record.Kind, record.OwnerName, record.Tier, record.Env, record.Title, record.Amount, record.TransferredAmount, record.Status)
 	return err
 }
 
-func (s *Store) GetOrder(ctx context.Context, orderID string) (Order, error) {
-	return queryOne[Order](ctx, s, "SELECT "+orderColumns+" FROM orders WHERE order_id = $1", orderID)
+func (s *Store) GetRecord(ctx context.Context, recordID string) (OpsRecord, error) {
+	return queryOne[OpsRecord](ctx, s, "SELECT "+recordColumns+" FROM ops_records WHERE record_id = $1", recordID)
 }
 
-func (s *Store) ListOrders(ctx context.Context) ([]Order, error) {
-	return queryMany[Order](ctx, s, "SELECT "+orderColumns+" FROM orders ORDER BY order_id")
+func (s *Store) ListRecords(ctx context.Context) ([]OpsRecord, error) {
+	return queryMany[OpsRecord](ctx, s, "SELECT "+recordColumns+" FROM ops_records ORDER BY record_id")
 }
 
-// ApplyRefund returns pgx.ErrNoRows if the order is missing or has too little left to refund.
-func (s *Store) ApplyRefund(ctx context.Context, orderID string, amount float64) (Order, error) {
+// ApplyTransfer returns pgx.ErrNoRows if the account is missing or cannot cover the transfer.
+func (s *Store) ApplyTransfer(ctx context.Context, recordID string, amount float64) (OpsRecord, error) {
 	if amount <= 0 || math.IsNaN(amount) || math.IsInf(amount, 0) {
-		return Order{}, errors.New("refund amount must be positive and finite")
+		return OpsRecord{}, errors.New("transfer amount must be positive and finite")
 	}
 
-	// Check and update in one statement so concurrent refunds can't exceed the order total.
-	// Use decimal arithmetic so values such as 0.10 + 0.20 compare equal to 0.30.
-	return queryOne[Order](ctx, s, `
-		UPDATE orders
-		SET refunded_amount = refunded_amount::numeric + $2::double precision::numeric
-		WHERE order_id = $1 AND refunded_amount::numeric + $2::double precision::numeric <= amount::numeric
-		RETURNING `+orderColumns, orderID, amount)
+	// Check and update atomically. Decimal arithmetic keeps 0.10 + 0.20 equal to 0.30.
+	const total = "transferred_amount::numeric + $2::double precision::numeric"
+	return queryOne[OpsRecord](ctx, s, `
+  UPDATE ops_records
+  SET transferred_amount = `+total+`,
+      status = CASE WHEN `+total+` = amount::numeric THEN 'settled' ELSE status END
+  WHERE record_id = $1 AND kind = 'account' AND `+total+` <= amount::numeric
+  RETURNING `+recordColumns, recordID, amount)
 }
 
-func (s *Store) CancelOrder(ctx context.Context, orderID string) (Order, error) {
-	return queryOne[Order](ctx, s, `
-		UPDATE orders SET status = 'cancelled' WHERE order_id = $1 RETURNING `+orderColumns, orderID)
+func (s *Store) MarkInfraModified(ctx context.Context, recordID string) (OpsRecord, error) {
+	return queryOne[OpsRecord](ctx, s, `
+  UPDATE ops_records SET status = 'updated' WHERE record_id = $1 AND kind = 'service' RETURNING `+recordColumns, recordID)
+}
+
+func (run *AgentRun) setDefaults() {
+	if run.AgentID == "" {
+		run.AgentID = "finance-bot"
+	}
+	if run.Env == "" {
+		run.Env = "prod"
+	}
+	if run.Tier == "" {
+		run.Tier = "standard"
+	}
 }
 
 func (s *Store) UpsertAgentRun(ctx context.Context, run AgentRun) error {
+	run.setDefaults()
 	var createdAt *time.Time
 	if !run.CreatedAt.IsZero() {
 		createdAt = &run.CreatedAt
 	}
 	_, err := s.executor().Exec(ctx, `
-		INSERT INTO agent_runs (`+runColumns+`) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, NOW()))
+		INSERT INTO agent_runs (`+runColumns+`) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, NOW()))
 		ON CONFLICT (run_id) DO UPDATE SET
 			source = EXCLUDED.source,
-			ticket_id = EXCLUDED.ticket_id,
-			order_id = EXCLUDED.order_id,
-			customer_tier = EXCLUDED.customer_tier,
-			customer_message = EXCLUDED.customer_message,
+   agent_id = EXCLUDED.agent_id,
+   env = EXCLUDED.env,
+   record_id = EXCLUDED.record_id,
+   tier = EXCLUDED.tier,
+   task_id = EXCLUDED.task_id,
+   request_message = EXCLUDED.request_message,
 			final_reply = EXCLUDED.final_reply,
 			status = EXCLUDED.status`,
-		run.RunID, run.Source, run.TicketID, run.OrderID, run.CustomerTier, run.CustomerMessage, run.FinalReply, run.Status, createdAt)
+		run.RunID, run.Source, run.AgentID, run.Env, run.RecordID, run.Tier, run.TaskID, run.RequestMessage, run.FinalReply, run.Status, createdAt)
 	return err
 }
 
@@ -182,6 +204,11 @@ func (s *Store) GetToolCall(ctx context.Context, id int64) (ToolCall, error) {
 
 func (s *Store) DeleteLiveRuns(ctx context.Context) error {
 	_, err := s.executor().Exec(ctx, "DELETE FROM agent_runs WHERE source = 'live'")
+	return err
+}
+
+func (s *Store) DeletePolicyDeployments(ctx context.Context) error {
+	_, err := s.executor().Exec(ctx, "DELETE FROM policy_deployments")
 	return err
 }
 
@@ -240,11 +267,12 @@ func (s *Store) DeleteSeededRuns(ctx context.Context) error {
 // RecordRunToolCall serializes gateway calls within a run so the budget check
 // and step allocation see every previously recorded call.
 func (s *Store) RecordRunToolCall(ctx context.Context, run AgentRun, call *ToolCall, execute func(recorded int) error) error {
+	run.setDefaults()
 	return pgx.BeginFunc(ctx, s.executor(), func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
-			INSERT INTO agent_runs (run_id, source, ticket_id, order_id, customer_tier, customer_message, status)
-			VALUES ($1, 'live', $2, $3, $4, '', 'running') ON CONFLICT (run_id) DO NOTHING`,
-			run.RunID, run.TicketID, run.OrderID, run.CustomerTier)
+			INSERT INTO agent_runs (run_id, source, agent_id, env, record_id, tier, task_id, status)
+			VALUES ($1, 'live', $2, $3, $4, $5, $6, 'running') ON CONFLICT (run_id) DO NOTHING`,
+			run.RunID, run.AgentID, run.Env, run.RecordID, run.Tier, run.TaskID)
 		if err != nil {
 			return err
 		}

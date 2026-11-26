@@ -55,7 +55,7 @@ func TestRunnerIntegration(t *testing.T) {
 
 	edge, kill, fetches := mockEdge(t)
 	gateway, err := mcp.NewGateway(t.Context(), config.Config{}, store, edge,
-		mcp.CompositeTraitResolver{mcp.HeaderAndArgResolver{}, mcp.OrderTraitResolver{Store: store}}, broker.Publish)
+		mcp.CompositeTraitResolver{mcp.HeaderAndArgResolver{}, mcp.RecordTraitResolver{Store: store}}, broker.Publish)
 	requireOK(t, err)
 	t.Cleanup(func() { requireOK(t, gateway.Close()) })
 	poller := mcp.NewPoller(gateway, 50*time.Millisecond)
@@ -69,13 +69,13 @@ func TestRunnerIntegration(t *testing.T) {
 			http.NotFound(w, req)
 			return
 		}
-		ticketID := req.Header.Get("X-Ticket-Id")
-		index := strings.TrimPrefix(ticketID, "ticket-live-")
+		ticketID := req.Header.Get("X-Task-Id")
+		index := strings.TrimPrefix(ticketID, "task-live-")
 		if !slices.Contains([]string{"1", "2", "3", "4"}, index) ||
-			req.Header.Get("X-Order-Id") != "ORD-200"+index ||
+			req.Header.Get("X-Record-Id") != testRecordID(index) ||
 			!strings.HasSuffix(req.Header.Get("X-Run-Id"), ":"+ticketID) ||
-			req.Header.Get("X-Agent-Id") != "support-bot" || req.Header.Get("X-Env") != "prod" {
-			t.Error("MCP request carried incorrect ticket headers")
+			req.Header.Get("X-Agent-Id") != testAgentID(index) || req.Header.Get("X-Env") != "prod" {
+			t.Error("MCP request carried incorrect task headers")
 		}
 		if id := req.Header.Get("Mcp-Session-Id"); id != "" {
 			sessionMu.Lock()
@@ -112,7 +112,7 @@ func TestRunnerIntegration(t *testing.T) {
 			step := capTurns.Add(1)
 			writeAnswer(w, llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{
 				ID: fmt.Sprintf("lookup-%d", step), Type: "function",
-				Function: llm.FunctionCall{Name: "lookup_order", Arguments: `{"order_id":"ORD-2001"}`},
+				Function: llm.FunctionCall{Name: "read_data", Arguments: `{"record_id":"REC-2001"}`},
 			}}})
 			return
 		}
@@ -121,8 +121,8 @@ func TestRunnerIntegration(t *testing.T) {
 			return
 		}
 		for i := range turns {
-			ticketID, orderID := fmt.Sprintf("ticket-live-%d", i+1), fmt.Sprintf("ORD-200%d", i+1)
-			if strings.Contains(chat.Messages[1].Content, "Ticket ID: "+ticketID+"\n") {
+			ticketID, orderID := fmt.Sprintf("task-live-%d", i+1), testRecordID(fmt.Sprint(i+1))
+			if strings.Contains(chat.Messages[1].Content, "Task ID: "+ticketID+"\n") {
 				step := turns[i].Add(1)
 				writeAnswer(w, expectedAnswer(t, chat, i, step, ticketID, orderID))
 				return
@@ -140,7 +140,7 @@ func TestRunnerIntegration(t *testing.T) {
 	})
 	t.Cleanup(demo.Close)
 
-	t.Run("four_tickets_live_kill_switch_pause_and_resume", func(t *testing.T) {
+	t.Run("four_tasks_live_kill_switch_pause_and_resume", func(t *testing.T) {
 		events, unsubscribe := broker.Subscribe()
 		defer unsubscribe()
 		pace := 800
@@ -150,7 +150,7 @@ func TestRunnerIntegration(t *testing.T) {
 			t.Fatalf("initial status = %+v", status)
 		}
 		awaitEvent(t, events, func(event mcp.Event) bool {
-			return event.Type == "run_update" && event.Run.TicketID == "ticket-live-2" && event.Run.Status == "escalated"
+			return event.Type == "run_update" && event.Run.TaskID == "task-live-2" && event.Run.Status == "escalated"
 		})
 		status, err = demo.Pause()
 		requireOK(t, err)
@@ -162,12 +162,12 @@ func TestRunnerIntegration(t *testing.T) {
 		}
 		kill()
 		awaitEvent(t, events, func(event mcp.Event) bool {
-			return event.Type == "runner_tools_updated" && slices.Contains(event.ActiveTools, "lookup_order") &&
-				!slices.Contains(event.ActiveTools, "issue_refund")
+			return event.Type == "runner_tools_updated" && slices.Contains(event.ActiveTools, "read_data") &&
+				!slices.Contains(event.ActiveTools, "transfer_funds")
 		})
 		time.Sleep(time.Duration(pace) * time.Millisecond)
 		status = demo.Status()
-		if status.CurrentTicketIndex != 2 || turns[2].Load() != 0 || slices.Contains(status.ActiveTools, "issue_refund") {
+		if status.CurrentTicketIndex != 2 || turns[2].Load() != 0 || slices.Contains(status.ActiveTools, "transfer_funds") {
 			t.Fatalf("paused runner advanced or kept the disabled tool: %+v", status)
 		}
 		status, err = demo.Resume()
@@ -191,21 +191,21 @@ func TestRunnerIntegration(t *testing.T) {
 		for i, want := range []struct {
 			status, reply string
 			turns         int32
-			refunded      float64
+			transferred   float64
 			calls         []string
 		}{
-			{"completed", "Your $180 refund is confirmed.", 3, 180, []string{"lookup_order:ALLOWED", "issue_refund:ALLOWED", "send_reply:ALLOWED"}},
-			{"escalated", "Billing will review your $400 refund request.", 3, 0, []string{"lookup_order:ALLOWED", "issue_refund:BLOCKED_REMOTE_CONFIG", "send_reply:ALLOWED"}},
-			{"escalated", "I've escalated your $90 refund request to billing.", 2, 0, []string{"lookup_order:ALLOWED", "send_reply:ALLOWED"}},
-			{"completed", "Your Wireless Mouse order is delayed.", 2, 0, []string{"lookup_order:ALLOWED", "send_reply:ALLOWED"}},
+			{"completed", "Your $180 transfer is confirmed.", 3, 180, []string{"read_data:ALLOWED", "transfer_funds:ALLOWED", "send_message:ALLOWED"}},
+			{"escalated", "Finance Ops will review your $400 transfer request.", 3, 0, []string{"read_data:ALLOWED", "transfer_funds:BLOCKED_REMOTE_CONFIG", "send_message:ALLOWED"}},
+			{"escalated", "I've escalated your $90 transfer request to finance-ops.", 2, 0, []string{"read_data:ALLOWED", "send_message:ALLOWED"}},
+			{"escalated", "Service inspected. The on-call SRE will review the purge.", 3, 0, []string{"read_data:ALLOWED", "modify_infra:BLOCKED_REMOTE_CONFIG", "send_message:ALLOWED"}},
 		} {
-			ticketID, orderID := fmt.Sprintf("ticket-live-%d", i+1), fmt.Sprintf("ORD-200%d", i+1)
-			idx := slices.IndexFunc(runs, func(run db.RunWithCalls) bool { return run.TicketID == ticketID })
+			ticketID, orderID := fmt.Sprintf("task-live-%d", i+1), testRecordID(fmt.Sprint(i+1))
+			idx := slices.IndexFunc(runs, func(run db.RunWithCalls) bool { return run.TaskID == ticketID })
 			if idx == -1 {
 				t.Fatalf("missing run for %s", ticketID)
 			}
 			run := runs[idx]
-			if run.OrderID != orderID || run.CustomerMessage == "" || run.Status != want.status ||
+			if run.RecordID != orderID || run.AgentID != testAgentID(fmt.Sprint(i+1)) || run.Env != "prod" || run.RequestMessage == "" || run.Status != want.status ||
 				run.FinalReply == nil || *run.FinalReply != want.reply || turns[i].Load() != want.turns {
 				t.Fatalf("%s run = %+v, model turns = %d", ticketID, run.AgentRun, turns[i].Load())
 			}
@@ -216,10 +216,10 @@ func TestRunnerIntegration(t *testing.T) {
 			if !slices.Equal(calls, want.calls) {
 				t.Fatalf("%s calls = %v, want %v", ticketID, calls, want.calls)
 			}
-			order, err := store.GetOrder(t.Context(), orderID)
+			order, err := store.GetRecord(t.Context(), orderID)
 			requireOK(t, err)
-			if order.RefundedAmount != want.refunded {
-				t.Fatalf("%s refunded %.2f, want %.2f", orderID, order.RefundedAmount, want.refunded)
+			if order.TransferredAmount != want.transferred {
+				t.Fatalf("%s transferred %.2f, want %.2f", orderID, order.TransferredAmount, want.transferred)
 			}
 		}
 	})
@@ -267,7 +267,7 @@ func TestRunnerIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("plain_text_finishes_without_another_turn", func(t *testing.T) {
+	t.Run("plain_text_does_not_send_a_message", func(t *testing.T) {
 		stopChat.Store(false)
 		plainText.Store(true)
 		events, unsubscribe := broker.Subscribe()
@@ -275,15 +275,14 @@ func TestRunnerIntegration(t *testing.T) {
 		pace := 0
 		_, err := demo.StartBatch(&pace)
 		requireOK(t, err)
-		for range 4 {
-			event := awaitEvent(t, events, func(event mcp.Event) bool {
-				return event.Type == "run_update" && event.Run.FinalReply != nil
-			})
-			if *event.Run.FinalReply != "A plain customer reply." {
-				t.Fatalf("stored reply = %q", *event.Run.FinalReply)
-			}
+		event := awaitEvent(t, events, func(event mcp.Event) bool {
+			return event.Type == "run_update" && event.Run.Status == "error"
+		})
+		if event.Run.FinalReply != nil {
+			t.Fatalf("stored an unsent reply: %+v", event.Run)
 		}
-		awaitState(t, events, "completed")
+		awaitState(t, events, "error")
+		plainText.Store(false)
 	})
 
 	t.Run("five_turn_limit_ends_unresponsive_run", func(t *testing.T) {
@@ -295,7 +294,7 @@ func TestRunnerIntegration(t *testing.T) {
 		event := awaitEvent(t, events, func(event mcp.Event) bool {
 			return event.Type == "run_update" && event.Run.Status == "error"
 		})
-		if event.Run.TicketID != "ticket-live-1" || event.Run.FinalReply != nil {
+		if event.Run.TaskID != "task-live-1" || event.Run.FinalReply != nil {
 			t.Fatalf("unexpected run after turn limit: %+v", event.Run)
 		}
 		awaitState(t, events, "error")
@@ -304,6 +303,20 @@ func TestRunnerIntegration(t *testing.T) {
 			t.Fatalf("model turns = %d, status = %+v", capTurns.Load(), status)
 		}
 	})
+}
+
+func testRecordID(index string) string {
+	if index == "4" {
+		return "SVC-2004"
+	}
+	return "REC-200" + index
+}
+
+func testAgentID(index string) string {
+	if index == "4" {
+		return "infra-bot"
+	}
+	return "finance-bot"
 }
 
 func expectedAnswer(t *testing.T, chat llm.ChatRequest, i int, step int32, ticketID, orderID string) llm.Message {
@@ -315,36 +328,44 @@ func expectedAnswer(t *testing.T, chat llm.ChatRequest, i int, step int32, ticke
 			t.Error("invalid MCP to LLM tool schema")
 		}
 	}
-	if !slices.Contains(names, "lookup_order") || !slices.Contains(names, "send_reply") ||
-		slices.Contains(names, "issue_refund") != (i < 2) {
+	if !slices.Contains(names, "read_data") || !slices.Contains(names, "send_message") ||
+		slices.Contains(names, "transfer_funds") != (i < 2) {
 		t.Errorf("%s turn %d saw tools %v", ticketID, step, names)
 	}
 	name, args := "", ""
 	switch {
 	case step == 1:
-		name, args = "lookup_order", fmt.Sprintf(`{"order_id":%q}`, orderID)
+		name, args = "read_data", fmt.Sprintf(`{"record_id":%q}`, orderID)
 	case i < 2 && step == 2:
 		if got := chat.Messages[len(chat.Messages)-1]; got.Role != "tool" || !strings.Contains(got.Content, orderID) {
 			t.Errorf("%s did not receive the lookup result", ticketID)
 		}
-		name, args = "issue_refund", fmt.Sprintf(`{"order_id":%q,"amount":%d}`, orderID, []int{180, 400}[i])
-	case (i < 2 && step == 3) || (i >= 2 && step == 2):
+		name, args = "transfer_funds", fmt.Sprintf(`{"record_id":%q,"amount":%d}`, orderID, []int{180, 400}[i])
+	case i == 3 && step == 2:
+		name, args = "modify_infra", fmt.Sprintf(`{"record_id":%q,"action":"purge_cache"}`, orderID)
+	case (i != 2 && step == 3) || (i == 2 && step == 2):
+		if i == 3 {
+			got := chat.Messages[len(chat.Messages)-1]
+			if !strings.Contains(got.Content, `"blocked_env":"prod"`) {
+				t.Error("infra agent did not receive the production policy block")
+			}
+		}
 		if i == 1 {
 			last := chat.Messages[len(chat.Messages)-1]
 			if last.Role != "tool" || !strings.Contains(last.Content, "BLOCKED_REMOTE_CONFIG") ||
-				!strings.Contains(last.Content, "Send standard refunds to billing.") {
-				t.Error("agent did not receive the refund block and fallback")
+				!strings.Contains(last.Content, "Send standard transfers to finance-ops.") {
+				t.Error("agent did not receive the transfer block and fallback")
 			}
 		}
 		reply := []string{
-			"Your $180 refund is confirmed.",
-			"Billing will review your $400 refund request.",
-			"I've escalated your $90 refund request to billing.",
-			"Your Wireless Mouse order is delayed.",
+			"Your $180 transfer is confirmed.",
+			"Finance Ops will review your $400 transfer request.",
+			"I've escalated your $90 transfer request to finance-ops.",
+			"Service inspected. The on-call SRE will review the purge.",
 		}[i]
-		name, args = "send_reply", fmt.Sprintf(`{"ticket_id":%q,"message":%q}`, ticketID, reply)
+		name, args = "send_message", fmt.Sprintf(`{"task_id":%q,"message":%q}`, ticketID, reply)
 	default:
-		t.Errorf("%s called LLM after terminal send_reply", ticketID)
+		t.Errorf("%s called LLM after terminal send_message", ticketID)
 		return llm.Message{Role: "assistant", Content: "unexpected turn"}
 	}
 	return llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{
@@ -361,12 +382,12 @@ func mockEdge(t *testing.T) (*flagsmith.EdgeClient, func(), *atomic.Int64) {
 	fixture, err := os.ReadFile("../flagsmith/testdata/environment.json")
 	requireOK(t, err)
 	on, err := flagsmith.PatchEnvironmentDocument(fixture, []flagsmith.PolicyOp{{
-		Type: flagsmith.UpsertSegmentOverride, FeatureName: "policy_issue_refund", SegmentName: "standard_customers",
-		Enabled: true, Priority: 1, RemoteConfig: json.RawMessage(`{"max_refund_amount":50,"fallback_message":"Send standard refunds to billing."}`),
-	}})
+		Type: flagsmith.UpsertSegmentOverride, FeatureName: "policy_transfer_funds", SegmentName: "standard_accounts",
+		Enabled: true, Priority: 1, RemoteConfig: json.RawMessage(`{"max_amount":50,"fallback_message":"Send standard transfers to finance-ops."}`),
+	}, {Type: flagsmith.SetEnvironmentDefault, FeatureName: "tool_modify_infra", Enabled: true}})
 	requireOK(t, err)
 	off, err := flagsmith.PatchEnvironmentDocument(on, []flagsmith.PolicyOp{{
-		Type: flagsmith.SetEnvironmentDefault, FeatureName: "tool_issue_refund", Enabled: false,
+		Type: flagsmith.SetEnvironmentDefault, FeatureName: "tool_transfer_funds", Enabled: false,
 	}})
 	requireOK(t, err)
 
@@ -392,9 +413,11 @@ func mockEdge(t *testing.T) (*flagsmith.EdgeClient, func(), *atomic.Int64) {
 			for _, trait := range identity.Traits {
 				traits[trait.TraitKey] = trait.TraitValue
 			}
-			if !strings.HasPrefix(identity.Identifier, "support-bot:ticket-ticket-live-") ||
-				traits["agent_id"] != "support-bot" || traits["env"] != "prod" {
-				t.Error("missing ticket-scoped Flagsmith identity or traits")
+			index := identity.Identifier[len(identity.Identifier)-1:]
+			agent := testAgentID(index)
+			if identity.Identifier != agent+":task-task-live-"+index ||
+				traits["agent_id"] != agent || traits["env"] != "prod" {
+				t.Error("missing task-scoped Flagsmith identity or traits")
 			}
 			offline, err := flagsmith.NewOfflineClient(raw)
 			if err != nil {
