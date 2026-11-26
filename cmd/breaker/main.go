@@ -21,6 +21,7 @@ import (
 	"github.com/Namanjs/breaker/internal/flagsmith"
 	"github.com/Namanjs/breaker/internal/llm"
 	"github.com/Namanjs/breaker/internal/mcp"
+	"github.com/Namanjs/breaker/internal/runner"
 	"github.com/Namanjs/breaker/internal/seed"
 )
 
@@ -180,8 +181,17 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 		return fmt.Errorf("initial Flagsmith sync: %w", err)
 	}
 
+	addr := fmt.Sprintf("127.0.0.1:%d", cfg.Port)
+	var support *llm.Client
+	if cfg.SupportLLMAPIKey != "" {
+		support = llm.NewClient(cfg.SupportLLMBaseURL, cfg.SupportLLMAPIKey, cfg.SupportLLMModel)
+	}
+	demo := runner.New(runner.Options{
+		Endpoint: "http://" + addr + "/mcp", Poller: poller, Store: store, LLM: support, Publish: broker.Publish,
+	})
+	defer demo.Close()
 	console := &api.Server{
-		Store: store, Edge: edge, Gateway: gateway.HTTPHandler(), Poller: poller, Broker: broker,
+		Store: store, Edge: edge, Gateway: gateway.HTTPHandler(), Poller: poller, Broker: broker, Runner: demo,
 	}
 	if cfg.FlagsmithOrgAPIKey != "" {
 		console.Management = flagsmith.NewManagementClient(cfg.FlagsmithAPIURL, cfg.FlagsmithOrgAPIKey, edge)
@@ -190,9 +200,11 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 		console.Assistant = copilot.NewRuleAssistant(llm.NewClient(cfg.CopilotLLMBaseURL, cfg.CopilotLLMAPIKey, cfg.CopilotLLMModel))
 	}
 
+	requests, cancelRequests := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelRequests()
 	server := &http.Server{
-		Addr: fmt.Sprintf("127.0.0.1:%d", cfg.Port), Handler: console.Handler(), ReadHeaderTimeout: 5 * time.Second,
-		BaseContext: func(net.Listener) context.Context { return ctx },
+		BaseContext: func(net.Listener) context.Context { return requests },
+		Addr:        addr, Handler: console.Handler(), ReadHeaderTimeout: 5 * time.Second,
 	}
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- server.ListenAndServe() }()
@@ -200,6 +212,8 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 	case err := <-serverDone:
 		return err
 	case <-ctx.Done():
+		demo.Close()
+		cancelRequests()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdown); err != nil {

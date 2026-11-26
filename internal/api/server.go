@@ -17,6 +17,7 @@ import (
 	"github.com/Namanjs/breaker/internal/flagsmith"
 	"github.com/Namanjs/breaker/internal/llm"
 	"github.com/Namanjs/breaker/internal/mcp"
+	"github.com/Namanjs/breaker/internal/runner"
 	"github.com/Namanjs/breaker/internal/seed"
 	"github.com/jackc/pgx/v5"
 )
@@ -27,6 +28,7 @@ type Server struct {
 	Management *flagsmith.ManagementClient
 	Assistant  *copilot.RuleAssistant
 	Broker     *SSEBroker
+	Runner     *runner.Runner
 	Gateway    http.Handler
 	Poller     interface{ SyncNow(context.Context) error }
 
@@ -48,6 +50,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/dry-run", s.dryRun)
 	mux.HandleFunc("POST /api/policies/apply", s.apply)
 	mux.HandleFunc("POST /api/policies/{id}/revert", s.revert)
+	mux.HandleFunc("GET /api/demo/status", s.demoStatus)
+	mux.HandleFunc("POST /api/demo/run-batch", s.runBatch)
+	mux.HandleFunc("POST /api/demo/pause", s.controlBatch((*runner.Runner).Pause))
+	mux.HandleFunc("POST /api/demo/resume", s.controlBatch((*runner.Runner).Resume))
+	mux.HandleFunc("POST /api/demo/stop", s.controlBatch(func(r *runner.Runner) (runner.BatchStatus, error) {
+		return r.Stop(), nil
+	}))
 	mux.HandleFunc("POST /api/demo/reset", s.reset)
 	return cors(mux)
 }
@@ -305,6 +314,56 @@ func (s *Server) syncAndPublish(ctx context.Context, event string, id int64, res
 	s.Broker.Publish(mcp.Event{Type: event, DeploymentID: id})
 }
 
+func (s *Server) demoStatus(w http.ResponseWriter, _ *http.Request) {
+	status := runner.IdleStatus()
+	if s.Runner != nil {
+		status = s.Runner.Status()
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) runBatch(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		PaceMS *int `json:"pace_ms"`
+	}
+	if !readJSON(w, r, &input, true) {
+		return
+	}
+	if s.Runner == nil {
+		fail(w, http.StatusServiceUnavailable, runner.ErrUnavailable.Error())
+		return
+	}
+	s.mutations.Lock()
+	defer s.mutations.Unlock()
+
+	status, err := s.Runner.StartBatch(input.PaceMS)
+	switch {
+	case errors.Is(err, runner.ErrActive):
+		fail(w, http.StatusConflict, err.Error())
+	case errors.Is(err, runner.ErrInvalidPace):
+		fail(w, http.StatusBadRequest, err.Error())
+	case err != nil:
+		fail(w, http.StatusServiceUnavailable, err.Error())
+	default:
+		writeJSON(w, http.StatusAccepted, status)
+	}
+}
+
+func (s *Server) controlBatch(action func(*runner.Runner) (runner.BatchStatus, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.Runner == nil {
+			fail(w, http.StatusServiceUnavailable, runner.ErrUnavailable.Error())
+			return
+		}
+		status, err := action(s.Runner)
+		if err != nil {
+			fail(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, status)
+	}
+}
+
 func (s *Server) reset(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		ResetFlagsmith bool `json:"reset_flagsmith"`
@@ -314,6 +373,10 @@ func (s *Server) reset(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mutations.Lock()
 	defer s.mutations.Unlock()
+
+	if s.Runner != nil {
+		s.Runner.Stop()
+	}
 
 	ctx := r.Context()
 	counts, err := seed.ResetDemo(ctx, s.Store)

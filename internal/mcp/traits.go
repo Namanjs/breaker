@@ -21,8 +21,6 @@ type CallContext struct {
 	ExtraTraits map[string]any
 }
 
-type callContextKey struct{}
-
 func callContextFromHeaders(headers http.Header) CallContext {
 	meta := CallContext{
 		RunID:       headers.Get("X-Run-Id"),

@@ -23,6 +23,7 @@ import (
 	"github.com/Namanjs/breaker/internal/flagsmith"
 	"github.com/Namanjs/breaker/internal/llm"
 	"github.com/Namanjs/breaker/internal/mcp"
+	"github.com/Namanjs/breaker/internal/runner"
 	"github.com/Namanjs/breaker/internal/seed"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -164,6 +165,10 @@ func TestConsoleAPI(t *testing.T) {
 		_, err := store.ApplyRefund(t.Context(), "ORD-1001", 15)
 		requireOK(t, err)
 		requireOK(t, store.UpsertAgentRun(t.Context(), db.AgentRun{RunID: "reset-me", Source: "live", Status: "completed"}))
+		poller := &blockingBatchPoller{}
+		server.Runner = runner.New(runner.Options{LLM: llm.NewClient("", "fixture-support", "", 0), Poller: poller})
+		t.Cleanup(server.Runner.Close)
+		request(t, handler, "POST", "/api/demo/run-batch", "", 202, nil)
 		var reset struct {
 			Database  seed.Counts                   `json:"database"`
 			Flagsmith *flagsmith.EnvironmentSummary `json:"flagsmith"`
@@ -177,6 +182,9 @@ func TestConsoleAPI(t *testing.T) {
 			t.Fatal("database reset did not restore demo data")
 		}
 		assertEvent(t, events, "demo_reset", 0)
+		if server.Runner.Status().State != "stopped" || poller.active.Load() != 0 {
+			t.Fatal("reset returned with a demo batch still running")
+		}
 		_, err = server.Management.ApplyOps(t.Context(), []flagsmith.PolicyOp{
 			{Type: flagsmith.SetEnvironmentDefault, FeatureName: "tool_issue_refund"},
 		})
@@ -198,6 +206,7 @@ func TestConsoleMissingKeys(t *testing.T) {
 		{"/api/policies/apply", `{"ops":` + killOps + `}`, "FLAGSMITH_ORG_API_KEY"},
 		{"/api/policies/1/revert", "", "FLAGSMITH_ORG_API_KEY"},
 		{"/api/demo/reset", `{"reset_flagsmith":true}`, "FLAGSMITH_ORG_API_KEY"},
+		{"/api/demo/run-batch", "", "SUPPORT_LLM_API_KEY"},
 	} {
 		var response map[string]string
 		request(t, handler, "POST", tc.path, tc.body, 503, &response)
@@ -205,6 +214,74 @@ func TestConsoleMissingKeys(t *testing.T) {
 			t.Fatalf("missing setting name in %s response", tc.path)
 		}
 	}
+}
+
+func TestDemoBatchControls(t *testing.T) {
+	broker := NewSSEBroker()
+	t.Cleanup(broker.Close)
+	poller := &blockingBatchPoller{}
+	demo := runner.New(runner.Options{
+		LLM: llm.NewClient("", "fixture-support", "", 0), Poller: poller, Publish: broker.Publish,
+	})
+	t.Cleanup(demo.Close)
+	handler := (&Server{Broker: broker, Gateway: http.NotFoundHandler(), Runner: demo}).Handler()
+	events, unsubscribe := broker.Subscribe()
+	defer unsubscribe()
+
+	check := func(method, path, body string, statusCode int, state string) {
+		t.Helper()
+		var status runner.BatchStatus
+		request(t, handler, method, "/api/demo/"+path, body, statusCode, &status)
+		if status.State != state || status.Paused != (state == "paused") || status.TotalTickets != 4 ||
+			status.CurrentTicketIndex != 0 || status.CurrentRunID != "" || status.ActiveTools == nil {
+			t.Fatalf("%s status = %+v", path, status)
+		}
+	}
+	check("GET", "status", "", 200, "idle")
+	request(t, handler, "POST", "/api/demo/pause", "", 409, nil)
+	request(t, handler, "POST", "/api/demo/resume", "", 409, nil)
+	for _, body := range []string{`{"pace_ms":-1}`, `{"pace_ms":0.25}`, `{"pace_ms":9223372036854775807}`, `{"pace":5}`, `{}{}`} {
+		request(t, handler, "POST", "/api/demo/run-batch", body, 400, nil)
+	}
+	check("POST", "run-batch", `{"pace_ms":0}`, 202, "running")
+	request(t, handler, "POST", "/api/demo/run-batch", "", 409, nil)
+	check("POST", "pause", "", 200, "paused")
+	check("GET", "status", "", 200, "paused")
+	request(t, handler, "POST", "/api/demo/pause", "", 409, nil)
+	request(t, handler, "POST", "/api/demo/run-batch", "", 409, nil)
+	check("POST", "resume", "", 200, "running")
+	request(t, handler, "POST", "/api/demo/resume", "", 409, nil)
+	check("POST", "stop", "", 200, "stopped")
+	check("GET", "status", "", 200, "stopped")
+	check("POST", "stop", "", 200, "stopped")
+	if poller.active.Load() != 0 {
+		t.Fatal("stopped batch retained its poller")
+	}
+
+	for _, want := range []string{"running", "paused", "running", "stopped"} {
+		select {
+		case event := <-events:
+			if status, ok := event.BatchStatus.(runner.BatchStatus); event.Type != "batch_status" || !ok || status.State != want {
+				t.Fatalf("got %+v, want %s batch_status", event, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("missing %s batch_status", want)
+		}
+	}
+	check("POST", "run-batch", "", 202, "running")
+	check("POST", "stop", "", 200, "stopped")
+}
+
+type blockingBatchPoller struct {
+	active atomic.Int32
+}
+
+func (p *blockingBatchPoller) StartBatch() { p.active.Add(1) }
+func (p *blockingBatchPoller) StopBatch()  { p.active.Add(-1) }
+
+func (*blockingBatchPoller) SyncNow(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 func TestConsoleSSE(t *testing.T) {
@@ -231,6 +308,9 @@ func TestConsoleSSE(t *testing.T) {
 		{Type: "tool_call", ToolCall: &db.ToolCall{ID: 12}},
 		{Type: "flagsmith_sync", UpdatedAt: "fixture"},
 		{Type: "tools_list_changed", VisibilityChanges: []mcp.ToolVisibilityChange{{ToolName: "issue_refund"}}},
+		{Type: "batch_status", BatchStatus: runner.IdleStatus()},
+		{Type: "run_update", Run: &db.AgentRun{RunID: "fixture-run", Status: "running"}},
+		{Type: "runner_tools_updated", ActiveTools: []string{"lookup_order", "send_reply"}},
 	} {
 		broker.Publish(event)
 		if !scanner.Scan() || scanner.Text() != "event: "+event.Type || !scanner.Scan() {

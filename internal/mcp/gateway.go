@@ -32,6 +32,9 @@ type ToolVisibilityChange struct {
 type Event struct {
 	DeploymentID      int64                  `json:"deployment_id,omitempty"`
 	Type              string                 `json:"type"`
+	Run               *db.AgentRun           `json:"run,omitempty"`
+	BatchStatus       any                    `json:"batch_status,omitempty"`
+	ActiveTools       []string               `json:"active_tools,omitempty"`
 	ToolCall          *db.ToolCall           `json:"tool_call,omitempty"`
 	UpdatedAt         string                 `json:"updated_at,omitempty"`
 	VisibilityChanges []ToolVisibilityChange `json:"visibility_changes,omitempty"`
@@ -102,10 +105,7 @@ func NewGateway(ctx context.Context, cfg config.Config, store *db.Store, edge *f
 }
 
 func (g *Gateway) HTTPHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		meta := callContextFromHeaders(r.Header)
-		g.handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callContextKey{}, meta)))
-	})
+	return g.handler
 }
 
 func (g *Gateway) Close() error {
@@ -191,10 +191,12 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 	defer cancelTrace()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	meta, ok := ctx.Value(callContextKey{}).(CallContext)
-	if !ok {
-		meta = callContextFromHeaders(nil)
+	// The session context can retain init-time values. Extra carries this call's headers.
+	var headers http.Header
+	if req.Extra != nil {
+		headers = req.Extra.Header
 	}
+	meta := callContextFromHeaders(headers)
 	if meta.RunID == "" {
 		switch {
 		case meta.TicketID != "":
