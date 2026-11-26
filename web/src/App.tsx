@@ -246,6 +246,7 @@ export function App() {
           onDiscard={clearDraft}
           onRevert={id => revertDeployment(id, false)}
           onRevertAutoApplied={id => revertDeployment(id, true)}
+          onDismissFeedback={dismissFeedback}
         />
       ) : mode === 'live' ? (
         <LiveCircuitMode
