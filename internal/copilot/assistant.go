@@ -49,6 +49,8 @@ Output only valid JSON: {"summary":"...","rationale":"...","ops":[{"type":"...",
 Operation types: set_environment_default (omit segment_name), upsert_segment_override, remove_segment_override.
 Use exact feature and segment names from the live environment.
 tool_issue_refund is a global kill switch. Never upsert a segment override on it. Always use policy_issue_refund for per-segment caps.
+When the request changes a refund cap for one named customer tier, emit one upsert_segment_override on policy_issue_refund for that tier. Leave the environment default and other tiers alone.
+If the operator asks to keep a cap that already matches the live environment, preserve it without emitting an operation for it.
 A policy_issue_refund write requires remote_config with a non-negative numeric max_refund_amount and fallback_message giving clear human escalation guidance.
 An agent_guardrails write requires remote_config with a non-negative integer max_actions_per_run.
 Use the current override priority when editing an existing override. Preserve legitimate calls wherever possible.`

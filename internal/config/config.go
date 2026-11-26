@@ -50,14 +50,14 @@ func Load() (Config, error) {
 		UpstreamCmd:        os.Getenv("UPSTREAM_CMD"),
 		LLMBaseURL:         envOr("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"),
 		LLMAPIKey:          envOr("LLM_API_KEY", strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))),
-		LLMModel:           envOr("LLM_MODEL", "gemini-2.5-flash"),
+		LLMModel:           envOr("LLM_MODEL", "gemini-3.5-flash-lite"),
 	}
 	cfg.CopilotLLMBaseURL = envOr("COPILOT_LLM_BASE_URL", cfg.LLMBaseURL)
 	cfg.CopilotLLMAPIKey = envOr("COPILOT_LLM_API_KEY", cfg.LLMAPIKey)
 	cfg.CopilotLLMModel = envOr("COPILOT_LLM_MODEL", cfg.LLMModel)
 	cfg.SupportLLMBaseURL = envOr("SUPPORT_LLM_BASE_URL", cfg.LLMBaseURL)
 	cfg.SupportLLMAPIKey = envOr("SUPPORT_LLM_API_KEY", cfg.LLMAPIKey)
-	cfg.SupportLLMModel = envOr("SUPPORT_LLM_MODEL", envOr("LLM_MODEL", "gemini-2.5-flash-lite"))
+	cfg.SupportLLMModel = envOr("SUPPORT_LLM_MODEL", cfg.LLMModel)
 	return cfg, nil
 }
 

@@ -28,6 +28,8 @@ type ToolCall struct {
 	ID       string       `json:"id"`
 	Type     string       `json:"type"`
 	Function FunctionCall `json:"function"`
+	// Gemini requires its thought signature on subsequent messages in the same turn.
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"`
 }
 
 type FunctionCall struct {
@@ -72,7 +74,7 @@ func NewClient(baseURL, key, model string, interval ...time.Duration) *Client {
 		baseURL = DefaultBaseURL
 	}
 	if model == "" {
-		model = "gemini-2.5-flash"
+		model = "gemini-3.5-flash-lite"
 	}
 	minInterval := 1500 * time.Millisecond
 	if len(interval) > 0 {
@@ -150,7 +152,7 @@ func (c *Client) Chat(ctx context.Context, request ChatRequest) (Message, error)
 			// Provider error bodies and transport errors may reflect credentials.
 			return Message{}, fmt.Errorf("LLM chat request failed (HTTP %d)", status)
 		}
-		delay := retryAfter(resp.Header.Get("Retry-After"), 250*time.Millisecond<<retries)
+		delay := retryAfter(resp.Header.Get("Retry-After"), time.Second<<retries)
 		retries++
 		if err := wait(ctx, delay); err != nil {
 			return Message{}, err

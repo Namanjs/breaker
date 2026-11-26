@@ -35,11 +35,11 @@ func TestLoadDefaults(t *testing.T) {
 		FlagsmithEdgeURL:  "https://edge.api.flagsmith.com/api/v1",
 		FlagsmithAPIURL:   "https://api.flagsmith.com/api/v1",
 		LLMBaseURL:        "https://generativelanguage.googleapis.com/v1beta/openai",
-		LLMModel:          "gemini-2.5-flash",
+		LLMModel:          "gemini-3.5-flash-lite",
 		CopilotLLMBaseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
-		CopilotLLMModel:   "gemini-2.5-flash",
+		CopilotLLMModel:   "gemini-3.5-flash-lite",
 		SupportLLMBaseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
-		SupportLLMModel:   "gemini-2.5-flash-lite",
+		SupportLLMModel:   "gemini-3.5-flash-lite",
 	}
 	if got != want {
 		t.Fatalf("Load() = %+v, want %+v", got, want)

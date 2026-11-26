@@ -38,6 +38,42 @@ func TestChatCompletion(t *testing.T) {
 	}
 }
 
+func TestChatPreservesToolCallExtraContent(t *testing.T) {
+	const signature = `{"google":{"thought_signature":"fixture-signature"}}`
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != "gemini-3.5-flash-lite" {
+			t.Error("expected the default Gemini model")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if len(body.Messages) == 1 {
+			fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"lookup_order","arguments":"{}"},"extra_content":%s}]}}]}`, signature)
+			return
+		}
+		if len(body.Messages) != 3 || len(body.Messages[1].ToolCalls) != 1 ||
+			string(body.Messages[1].ToolCalls[0].ExtraContent) != signature || body.Messages[2].ToolCallID != "call-1" {
+			t.Error("the follow-up did not preserve the original tool call metadata")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ready"}}]}`)
+	}))
+	defer mock.Close()
+
+	client := NewClient(mock.URL, "fixture-token", "", 0)
+	messages := []Message{{Role: "user", Content: "Check my order."}}
+	answer, err := client.Chat(t.Context(), ChatRequest{Messages: messages})
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages = append(messages, answer, Message{Role: "tool", Content: "{}", ToolCallID: "call-1"})
+	reply, err := client.Chat(t.Context(), ChatRequest{Messages: messages})
+	if err != nil || reply.Content != "ready" {
+		t.Fatalf("unexpected tool follow-up: %+v, %v", reply, err)
+	}
+}
+
 func TestJSONSchemaFallback(t *testing.T) {
 	for _, reject := range []bool{false, true} {
 		t.Run(fmt.Sprintf("provider_rejects_schema=%t", reject), func(t *testing.T) {
