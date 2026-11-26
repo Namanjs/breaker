@@ -1171,6 +1171,10 @@ func TestExperimentTraffic(t *testing.T) {
 	if reset.Total != 0 || console.ExperimentRunner.Status() != experiments.IdleStatus() {
 		t.Fatalf("demo reset left experiment activity: %+v", reset)
 	}
+
+	killOps := `[{"type":"set_environment_default","feature_name":"tool_transfer_funds","enabled":false}]`
+	request(t, handler, "POST", "/api/policies/apply", `{"prompt":"Disable transfer tool","ops":`+killOps+`}`, 200, nil)
+	request(t, handler, "POST", "/api/experiments/run", "", 409, nil)
 }
 
 func TestExperimentPromoteAndRevert(t *testing.T) {

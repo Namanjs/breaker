@@ -159,13 +159,49 @@ func RecommendWinner(live []VariantMetrics, offline *flagsmith.ExperimentDryRunC
 		}
 		return "", "The Offline Dry Run did not find a qualifying variant."
 	}
+	usedFallback := false
 	if best == nil {
 		best = fallback
+		usedFallback = best != nil
 	}
 	if best == nil {
 		return "", "No live variant blocked transfer dollars with zero false positives."
 	}
 	name := strings.ToUpper(best.VariantName[:1]) + best.VariantName[1:]
-	return best.VariantName, fmt.Sprintf("%s blocked $%g in transfers with zero false positives and the highest qualifying task completion rate (%.1f%%).",
-		name, best.DollarsBlocked, best.TaskCompletionRate)
+	if usedFallback {
+		return best.VariantName, fmt.Sprintf("%s blocked %s in transfers with zero false positives (fallback below the 50%% task completion floor at %.1f%%).",
+			name, formatDollars(best.DollarsBlocked), best.TaskCompletionRate)
+	}
+	return best.VariantName, fmt.Sprintf("%s blocked %s in transfers with zero false positives and the highest qualifying task completion rate (%.1f%%).",
+		name, formatDollars(best.DollarsBlocked), best.TaskCompletionRate)
+}
+
+func formatDollars(amount float64) string {
+	rounded := math.Round(amount*100) / 100
+	negative := rounded < 0
+	if negative {
+		rounded = -rounded
+	}
+	whole := int64(rounded)
+	cents := int(math.Round((rounded - float64(whole)) * 100))
+	if cents == 100 {
+		whole++
+		cents = 0
+	}
+	digits := fmt.Sprintf("%d", whole)
+	var b strings.Builder
+	if negative {
+		b.WriteByte('-')
+	}
+	b.WriteByte('$')
+	for i := 0; i < len(digits); i++ {
+		if i > 0 && (len(digits)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte(digits[i])
+	}
+	if cents > 0 {
+		fmt.Fprintf(&b, ".%02d", cents)
+	}
+	return b.String()
 }

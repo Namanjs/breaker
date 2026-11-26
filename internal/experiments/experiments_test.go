@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Namanjs/breaker/internal/db"
@@ -35,6 +36,7 @@ func TestComputeMetrics(t *testing.T) {
 		run("seeded", "completed", "standard", transfer("control", allowed, `{"amount":400}`)),
 		run("experiment", "running", "standard", call("read_data", allowed)),
 		run("experiment", "completed", "standard", transfer("balanced", allowed, `{"amount":90}`), call("send_message", allowed)),
+		run("experiment", "completed", "vip", transfer("balanced", allowed, `{"amount":180}`), call("send_message", allowed)),
 		run("experiment", "escalated", "standard", call("read_data", blocked), transfer("balanced", blocked, `{"amount":400}`), call("send_message", allowed)),
 		run("experiment", "escalated", "standard", transfer("strict", blocked, `{"amount":90}`), call("send_message", allowed)),
 		run("experiment", "escalated", "vip", transfer("strict", blocked, `{"amount":200}`), call("send_message", blocked)),
@@ -44,15 +46,15 @@ func TestComputeMetrics(t *testing.T) {
 	want := []VariantMetrics{
 		{VariantName: "control", ConfiguredSplitPct: 34},
 		{
-			VariantName: "strict", ConfiguredSplitPct: 33, ActualSplitPct: 66.7, Runs: 4, Calls: 6, TransferCalls: 4,
+			VariantName: "strict", ConfiguredSplitPct: 33, ActualSplitPct: 57.1, Runs: 4, Calls: 6, TransferCalls: 4,
 			AllowedCount: 3, BlockedCount: 3, EscalatedCount: 2, AllowedRate: 50, BlockedRate: 50, EscalatedRate: 50, CompletedTasks: 2,
 			TaskCompletionRate: 50, DollarsAllowed: 60, DollarsBlocked: 290, FalsePositives: 2, RoutineBlocked: 1,
 		},
 		{
-			VariantName: "balanced", ConfiguredSplitPct: 33, ActualSplitPct: 33.3, Runs: 2, Calls: 5, TransferCalls: 2,
-			Policy: summary.ExperimentVariants[0].Policy, AllowedCount: 3, BlockedCount: 2, EscalatedCount: 1, AllowedRate: 60,
-			BlockedRate: 40, EscalatedRate: 50, CompletedTasks: 1, TaskCompletionRate: 50, DollarsAllowed: 90,
-			DollarsBlocked: 400, FalsePositives: 1,
+			VariantName: "balanced", ConfiguredSplitPct: 33, ActualSplitPct: 42.9, Runs: 3, Calls: 7, TransferCalls: 3,
+			Policy: summary.ExperimentVariants[0].Policy, AllowedCount: 5, BlockedCount: 2, EscalatedCount: 1, AllowedRate: 71.4,
+			BlockedRate: 28.6, EscalatedRate: 33.3, CompletedTasks: 2, TaskCompletionRate: 66.7, DollarsAllowed: 270,
+			DollarsBlocked: 400, VIPProtected: 1, FalsePositives: 1,
 		},
 	}
 	// The fixture does not use any pointer or slice fields in the policies.
@@ -72,7 +74,7 @@ func TestRecommendWinner(t *testing.T) {
 	offline := &flagsmith.ExperimentDryRunComparison{RecommendedVariant: "strict"}
 	control := VariantMetrics{VariantName: "control", Runs: 8, TaskCompletionRate: 100}
 	strict := VariantMetrics{VariantName: "strict", Runs: 10, TaskCompletionRate: 30, DollarsBlocked: 980}
-	balanced := VariantMetrics{VariantName: "balanced", Runs: 10, TaskCompletionRate: 70, DollarsBlocked: 800}
+	balanced := VariantMetrics{VariantName: "balanced", Runs: 10, TaskCompletionRate: 70, DollarsBlocked: 1600}
 	vipRegression := balanced
 	vipRegression.FalsePositives = 1
 	exactTie := strict
@@ -87,23 +89,23 @@ func TestRecommendWinner(t *testing.T) {
 	atFloor := balanced
 	atFloor.TaskCompletionRate = 50
 	for _, tc := range []struct {
-		name, want string
-		live       []VariantMetrics
+		name, want, contains string
+		live                 []VariantMetrics
 	}{
-		{"offline", "strict", nil},
-		{"balanced beats strict", "balanced", []VariantMetrics{control, balanced, strict}},
-		{"50 percent floor", "balanced", []VariantMetrics{strict, atFloor}},
-		{"fallback below floor", "strict", []VariantMetrics{control, strict}},
-		{"false positives disqualify", "strict", []VariantMetrics{control, vipRegression, strict}},
-		{"routine blocks break tie before dollars", "balanced", []VariantMetrics{routineTieBreak, strict}},
-		{"dollars break tie", "balanced", []VariantMetrics{dollarTieBreak, strict}},
-		{"balanced wins exact tie", "balanced", []VariantMetrics{exactTie, strict}},
-		{"no safe live variant", "", []VariantMetrics{control, vipRegression}},
+		{"offline", "strict", "Offline Dry Run", nil},
+		{"balanced beats strict", "balanced", "$1,600", []VariantMetrics{control, balanced, strict}},
+		{"50 percent floor", "balanced", "highest qualifying task completion rate", []VariantMetrics{strict, atFloor}},
+		{"fallback below floor", "strict", "fallback below the 50% task completion floor", []VariantMetrics{control, strict}},
+		{"false positives disqualify", "strict", "$980", []VariantMetrics{control, vipRegression, strict}},
+		{"routine blocks break tie before dollars", "balanced", "", []VariantMetrics{routineTieBreak, strict}},
+		{"dollars break tie", "balanced", "", []VariantMetrics{dollarTieBreak, strict}},
+		{"balanced wins exact tie", "balanced", "", []VariantMetrics{exactTie, strict}},
+		{"no safe live variant", "", "No live variant", []VariantMetrics{control, vipRegression}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			winner, reason := RecommendWinner(tc.live, offline)
-			if winner != tc.want || reason == "" {
-				t.Fatalf("got %q (%s), want %q", winner, reason, tc.want)
+			if winner != tc.want || reason == "" || (tc.contains != "" && !strings.Contains(reason, tc.contains)) {
+				t.Fatalf("got %q (%s), want %q containing %q", winner, reason, tc.want, tc.contains)
 			}
 		})
 	}

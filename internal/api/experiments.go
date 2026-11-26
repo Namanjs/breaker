@@ -60,8 +60,13 @@ func (s *Server) runExperiment(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadGateway, "Flagsmith state unavailable")
 		return
 	}
-	if !doc.Summary().Flags[flagsmith.ExperimentTransferFlag].Enabled {
+	summary := doc.Summary()
+	if !summary.Flags[flagsmith.ExperimentTransferFlag].Enabled {
 		fail(w, http.StatusConflict, "experiment_transfer_policy is currently OFF in Flagsmith")
+		return
+	}
+	if summary.ToolHidden("transfer_funds") {
+		fail(w, http.StatusConflict, "tool_transfer_funds is currently OFF in Flagsmith; re-enable it or reset the demo first")
 		return
 	}
 	if s.Poller != nil {
