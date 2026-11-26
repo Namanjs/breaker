@@ -1753,11 +1753,19 @@
   }
   .experiment-metrics {
     display: grid;
-    gap: 9px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 12px;
   }
   .experiment-metrics > div {
+    grid-column: 1 / -1;
     padding-bottom: 8px;
     border-bottom: 1px solid var(--border);
+  }
+  .experiment-metrics > .experiment-key-metric {
+    grid-column: auto;
+  }
+  .experiment-key-metric dd {
+    flex-direction: column;
   }
   .experiment-metrics dt {
     color: var(--text-secondary);
@@ -1771,8 +1779,8 @@
     margin-top: 3px;
     font-size: 12px;
   }
-  .experiment-metrics strong {
-    font-size: 18px;
+  .experiment-key-metric strong {
+    font-size: 20px;
     font-weight: 650;
   }
   .experiment-offline > header {

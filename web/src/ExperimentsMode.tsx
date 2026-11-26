@@ -46,16 +46,17 @@ function VariantCard({ variant, total, recommended, disabled, onPromote }: {
       </div>
 
       <dl className="experiment-metrics">
-        <div>
-          <dt>Task Completion</dt>
+        <div className="experiment-key-metric">
+          <dt>Tasks Completed</dt>
           <dd className="mono">
-            <strong>{variant.task_completion_rate.toFixed(1)}%</strong> ({variant.completed_tasks}/{variant.runs})
+            <strong>{variant.task_completion_rate.toFixed(1)}%</strong>
+            <span>{variant.completed_tasks}/{variant.runs} tasks</span>
           </dd>
         </div>
-        <div>
-          <dt>Transfer Dollars</dt>
+        <div className="experiment-key-metric">
+          <dt>$ Blocked</dt>
           <dd className="mono">
-            <span className="emerald">{money(variant.dollars_blocked)} blocked</span>
+            <strong className="emerald">{money(variant.dollars_blocked)}</strong>
             <span>{money(variant.dollars_allowed)} allowed</span>
           </dd>
         </div>
@@ -70,6 +71,7 @@ function VariantCard({ variant, total, recommended, disabled, onPromote }: {
         <div>
           <dt>Safety &amp; Friction</dt>
           <dd className="mono">
+            <span title="Allowed VIP transfers">VIP protected: {variant.vip_protected}</span>
             <span title="Blocked VIP or safe tool calls">False positives: {variant.false_positives}</span>
             <span title="Blocked standard transfers of $100 or less">Routine blocked: {variant.routine_blocked}</span>
           </dd>
@@ -141,7 +143,7 @@ export function ExperimentsMode({
         </div>
         <div className="experiment-row">
           <Badge className="experiment-traffic-label" tone="sky">
-            {overview?.traffic_label ?? 'Synthetic identities via live /mcp + Flagsmith Edge'} ({status?.total ?? 36} runs, 0 LLM calls)
+            {overview?.traffic_label ?? 'Synthetic identities via live /mcp + Flagsmith Edge'} · {status?.total ?? 42} runs (36 standard + 6 VIP), 0 LLM calls
           </Badge>
           <button type="button" className="btn btn-primary" disabled={disabled} onClick={onRun}>
             {running ? `Running ${status.completed} / ${status.total}…` : starting ? 'Starting…' : 'Run Synthetic Experiment Traffic'}

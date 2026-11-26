@@ -134,6 +134,7 @@ export type VariantMetrics = {
   task_completion_rate: number
   dollars_allowed: number
   dollars_blocked: number
+  vip_protected: number
   false_positives: number
   routine_blocked: number
 }
