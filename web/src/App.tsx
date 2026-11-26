@@ -277,6 +277,7 @@ export function App() {
           onRun={runExperiment}
           onPromote={promoteExperiment}
           onRevert={revertDeployment}
+          onDismissFeedback={dismissFeedback}
         />
       )}
     </div>

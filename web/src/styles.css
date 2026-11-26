@@ -1770,4 +1770,369 @@
       opacity: 1;
     }
   }
+
+  /* =========================================================================
+     Experiments view — comparison table + designed empty state
+     ========================================================================= */
+  .experiments-layout {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    padding: 20px 20px 32px;
+    max-width: 1280px;
+    width: 100%;
+    margin: 0 auto;
+  }
+
+  .exp-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 16px;
+  }
+
+  .exp-header-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .exp-title-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+
+  .exp-flag-name {
+    font-size: 13px;
+    color: var(--text-3);
+  }
+
+  .exp-subtitle {
+    font-size: 14px;
+    line-height: 22px;
+    color: var(--text-2);
+  }
+
+  .exp-subtitle code {
+    font-size: 13px;
+    color: var(--text);
+  }
+
+  .exp-promoted-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 12px 20px;
+  }
+
+  /* Variants strip + stacked split bar */
+  .exp-variants-panel {
+    overflow: hidden;
+  }
+
+  .exp-variants-strip {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .exp-variant-col {
+    padding: 16px 20px;
+    border-right: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .exp-variant-col:last-child {
+    border-right: 0;
+  }
+
+  .exp-variant-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .exp-variant-name {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text);
+    margin-right: auto;
+  }
+
+  .exp-variant-policy {
+    font-size: 13px;
+    line-height: 20px;
+    color: var(--text-2);
+  }
+
+  .split-swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    flex-shrink: 0;
+  }
+
+  .swatch-0 { background: #4A515E; }
+  .swatch-1 { background: #7D8594; }
+  .swatch-2 { background: #C2C8D1; }
+
+  .exp-split-bars {
+    padding: 14px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .split-bar-row {
+    display: grid;
+    grid-template-columns: 76px 1fr 164px;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .split-bar-label {
+    white-space: nowrap;
+  }
+
+  .stacked-bar {
+    display: flex;
+    gap: 2px;
+    height: 6px;
+    border-radius: 3px;
+    overflow: hidden;
+    background: var(--raised);
+  }
+
+  .stacked-seg {
+    height: 100%;
+    transition: width 220ms var(--ease);
+  }
+
+  .stacked-empty {
+    width: 100%;
+    height: 100%;
+    background: var(--raised);
+  }
+
+  .split-bar-values {
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  /* Designed empty state before live traffic */
+  .exp-empty-panel {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 20px;
+    padding: 28px 24px;
+  }
+
+  .exp-empty-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-width: 560px;
+  }
+
+  .exp-empty-copy p {
+    font-size: 14px;
+    line-height: 22px;
+    color: var(--text-2);
+  }
+
+  .exp-progress-wrap {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 8px;
+  }
+
+  .exp-progress-track {
+    width: 200px;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--raised);
+    overflow: hidden;
+  }
+
+  .exp-progress-fill {
+    display: block;
+    height: 100%;
+    background: var(--text);
+    transition: width 160ms var(--ease);
+  }
+
+  /* Comparison table */
+  .exp-results-panel,
+  .exp-offline-panel {
+    overflow: hidden;
+  }
+
+  .table-scroll {
+    width: 100%;
+    overflow-x: auto;
+  }
+
+  .compare-table,
+  .offline-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  .compare-table th,
+  .compare-table td,
+  .offline-table th,
+  .offline-table td {
+    padding: 12px 20px;
+    text-align: left;
+    border-bottom: 1px solid var(--line);
+    vertical-align: middle;
+  }
+
+  .compare-table thead th,
+  .offline-table thead th {
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 500;
+    color: var(--text-3);
+  }
+
+  .compare-table tbody th {
+    font-weight: 400;
+    color: var(--text-2);
+  }
+
+  .compare-table .metric-col {
+    width: 28%;
+  }
+
+  .compare-table .variant-col {
+    width: 24%;
+  }
+
+  .compare-table .is-winner {
+    background: var(--raised);
+  }
+
+  .variant-th {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .compare-primary {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .compare-sub {
+    margin-left: 8px;
+    font-size: 12px;
+    color: var(--text-3);
+  }
+
+  .secondary-metric-row th,
+  .secondary-metric-row td {
+    font-size: 13px;
+    color: var(--text-2);
+  }
+
+  .compare-table tfoot td {
+    border-bottom: 0;
+    padding-top: 14px;
+    padding-bottom: 14px;
+  }
+
+  .exp-recommendation {
+    padding: 14px 20px;
+    border-top: 1px solid var(--line);
+    font-size: 14px;
+    line-height: 22px;
+    color: var(--text-2);
+  }
+
+  /* Offline replay table */
+  .exp-tie-note {
+    padding: 12px 20px;
+    border-bottom: 1px solid var(--line);
+    font-size: 13px;
+    line-height: 20px;
+    color: var(--text-2);
+  }
+
+  .offline-table tbody tr:last-child th,
+  .offline-table tbody tr:last-child td {
+    border-bottom: 0;
+  }
+
+  .offline-table tbody th {
+    font-weight: 500;
+    color: var(--text);
+  }
+
+  .offline-table .num {
+    text-align: right;
+  }
+
+  .guard-table-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+
+  @media (max-width: 767px) {
+    .experiments-layout {
+      padding: 16px;
+    }
+
+    .exp-variants-strip {
+      grid-template-columns: 1fr;
+    }
+
+    .exp-variant-col {
+      border-right: 0;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .exp-variant-col:last-child {
+      border-bottom: 0;
+    }
+
+    .split-bar-row {
+      grid-template-columns: 72px 1fr;
+    }
+
+    .split-bar-values {
+      grid-column: 1 / -1;
+      text-align: left;
+    }
+
+    .exp-empty-panel {
+      padding: 20px 16px;
+    }
+
+    .compare-table th,
+    .compare-table td,
+    .offline-table th,
+    .offline-table td {
+      padding: 10px 12px;
+    }
+  }
 }
