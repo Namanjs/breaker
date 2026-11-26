@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -20,8 +21,11 @@ import (
 	"testing"
 	"time"
 
+	flagsmithSDK "github.com/Flagsmith/flagsmith-go-client/v5"
+	"github.com/Namanjs/breaker/internal/config"
 	"github.com/Namanjs/breaker/internal/copilot"
 	"github.com/Namanjs/breaker/internal/db"
+	"github.com/Namanjs/breaker/internal/experiments"
 	"github.com/Namanjs/breaker/internal/flagsmith"
 	"github.com/Namanjs/breaker/internal/llm"
 	"github.com/Namanjs/breaker/internal/mcp"
@@ -33,6 +37,23 @@ import (
 
 const capOps = `[{"type":"upsert_segment_override","feature_name":"policy_transfer_funds","segment_name":"standard_accounts","priority":1,"enabled":true,"remote_config":{"max_amount":50,"fallback_message":"Escalate to finance-ops for human approval."}}]`
 const killOps = `[{"type":"set_environment_default","feature_name":"tool_transfer_funds","enabled":false}]`
+
+func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "store-mcp" {
+		ctx := context.Background()
+		store, err := db.New(ctx, os.Getenv("BREAKER_EXPERIMENT_TEST_DSN"))
+		if err != nil {
+			os.Exit(1)
+		}
+		err = mcp.RunStoreServer(ctx, store)
+		store.Close()
+		if err != nil && !errors.Is(err, context.Canceled) {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
 
 func TestEmbeddedConsole(t *testing.T) {
 	broker := NewSSEBroker()
@@ -577,6 +598,12 @@ func request(t *testing.T, handler http.Handler, method, path, body string, stat
 
 func isolatedStore(t *testing.T) *db.Store {
 	t.Helper()
+	store, _ := isolatedStoreAndDSN(t)
+	return store
+}
+
+func isolatedStoreAndDSN(t *testing.T) (*db.Store, string) {
+	t.Helper()
 	dsn := os.Getenv("DATABASE_URL")
 	explicit := dsn != ""
 	if !explicit {
@@ -611,7 +638,7 @@ func isolatedStore(t *testing.T) *db.Store {
 	requireOK(t, err)
 	t.Cleanup(store.Close)
 	requireOK(t, store.Migrate(ctx))
-	return store
+	return store, isolated.String()
 }
 
 func mockFlagsmith(t *testing.T) string {
@@ -661,6 +688,32 @@ func newStatefulMockFlagsmith(t *testing.T) (string, func(bool), func() int) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/environment-document/":
 			_, _ = w.Write(raw)
+		case r.Method == http.MethodPost && r.URL.Path == "/identities/":
+			var identity flagsmithSDK.IdentityTraits
+			if err := json.NewDecoder(r.Body).Decode(&identity); err != nil || !identity.Transient {
+				w.WriteHeader(400)
+				return
+			}
+			traits := make(map[string]any, len(identity.Traits))
+			for _, trait := range identity.Traits {
+				traits[trait.TraitKey] = trait.TraitValue
+			}
+			offline, err := flagsmith.NewOfflineClient(raw)
+			if err != nil {
+				w.WriteHeader(500)
+				return
+			}
+			defer offline.Close(r.Context())
+			result, err := flagsmith.EvaluateOffline(r.Context(), offline, identity.Identifier, traits)
+			if err != nil {
+				w.WriteHeader(500)
+				return
+			}
+			states := make([]flagsmith.FeatureState, 0, len(result.Flags))
+			for name, flag := range result.Flags {
+				states = append(states, flagsmith.FeatureState{Feature: flagsmith.Feature{Name: name}, Enabled: flag.Enabled, Value: flag.Value})
+			}
+			writeJSON(w, 200, map[string]any{"flags": states, "matched_segments": result.MatchedSegments})
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/23/features/":
 			features := []flagsmith.Feature{}
 			for _, state := range doc.FeatureStates {
@@ -820,6 +873,45 @@ func newStatefulMockFlagsmith(t *testing.T) (string, func(bool), func() int) {
 				return
 			}
 			writeJSON(w, 201, map[string]any{"id": body.FeatureSegment})
+		case r.Method == http.MethodPut && r.URL.Path == "/environments/fixture-environment-key/featurestates/106/":
+			var body struct {
+				Enabled bool   `json:"enabled"`
+				Value   string `json:"feature_state_value"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(400)
+				return
+			}
+			raw, err = flagsmith.PatchEnvironmentDocument(raw, []flagsmith.PolicyOp{{
+				Type: flagsmith.SetEnvironmentDefault, FeatureName: "agent_guardrails",
+				Enabled: body.Enabled, RemoteConfig: json.RawMessage(body.Value),
+			}})
+			if err != nil {
+				w.WriteHeader(500)
+				return
+			}
+			w.WriteHeader(204)
+		case r.Method == http.MethodPatch && r.URL.Path == "/features/featurestates/109/":
+			var body struct {
+				Enabled bool `json:"enabled"`
+				Value   struct {
+					String string `json:"string_value"`
+				} `json:"feature_state_value"`
+				Allocations json.RawMessage `json:"multivariate_feature_state_values"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Value.String == "" || len(body.Allocations) != 0 {
+				w.WriteHeader(400)
+				return
+			}
+			raw, err = flagsmith.PatchEnvironmentDocument(raw, []flagsmith.PolicyOp{{
+				Type: flagsmith.SetEnvironmentDefault, FeatureName: flagsmith.ExperimentTransferFlag,
+				Enabled: body.Enabled, RemoteConfig: json.RawMessage(body.Value.String),
+			}})
+			if err != nil {
+				w.WriteHeader(500)
+				return
+			}
+			w.WriteHeader(204)
 		case r.Method == http.MethodPut && r.URL.Path == "/environments/fixture-environment-key/featurestates/103/":
 			var update struct{ Enabled bool }
 			if err := json.NewDecoder(r.Body).Decode(&update); err != nil || update.Enabled == enabled {
@@ -872,5 +964,297 @@ func requireOK(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestExperimentTraffic(t *testing.T) {
+	ctx := t.Context()
+	store, dsn := isolatedStoreAndDSN(t)
+	t.Setenv("BREAKER_EXPERIMENT_TEST_DSN", dsn)
+	_, err := seed.SeedAll(ctx, store)
+	requireOK(t, err)
+	url := mockFlagsmith(t)
+	edge := flagsmith.NewEdgeClient(url, "fixture-server")
+	broker := NewSSEBroker()
+	defer broker.Close()
+	gateway, err := mcp.NewGateway(ctx, config.Config{}, store, edge,
+		mcp.CompositeTraitResolver{mcp.HeaderAndArgResolver{}, mcp.RecordTraitResolver{Store: store}}, broker.Publish)
+	requireOK(t, err)
+	defer func() { requireOK(t, gateway.Close()) }()
+	poller := mcp.NewPoller(gateway, 0)
+	defer poller.Close()
+	console := &Server{Store: store, Edge: edge, Gateway: gateway.HTTPHandler(), Broker: broker, Poller: poller,
+		Management: flagsmith.NewManagementClient(url, "fixture-org", edge)}
+	server := httptest.NewUnstartedServer(nil)
+	console.ExperimentRunner = experiments.New("http://"+server.Listener.Addr().String()+"/mcp", store, broker.Publish)
+	server.Config.Handler = console.Handler()
+	server.Start()
+	defer server.Close()
+	defer console.ExperimentRunner.Close()
+
+	handler := server.Config.Handler
+	type overview struct {
+		Enabled     bool                                 `json:"enabled"`
+		TrafficMode string                               `json:"traffic_mode"`
+		Total       int                                  `json:"total_experiment_runs"`
+		Variants    []experiments.VariantMetrics         `json:"variants"`
+		Winner      string                               `json:"recommended_winner"`
+		Reason      string                               `json:"recommendation_reason"`
+		Offline     flagsmith.ExperimentDryRunComparison `json:"offline_comparison"`
+	}
+	var initial overview
+	request(t, handler, "GET", "/api/experiments", "", 200, &initial)
+	if !initial.Enabled || initial.TrafficMode != "synthetic" || initial.Total != 0 ||
+		len(initial.Variants) != 3 || initial.Winner != initial.Offline.RecommendedVariant || !strings.Contains(initial.Reason, "Offline Dry Run") {
+		t.Fatalf("unexpected experiment overview before traffic: %+v", initial)
+	}
+
+	exercise := func(t *testing.T) map[string]string {
+		t.Helper()
+		events, unsubscribe := broker.Subscribe()
+		defer unsubscribe()
+		var started struct {
+			Status experiments.RunStatus `json:"run_status"`
+		}
+		request(t, handler, "POST", "/api/experiments/run", "", 202, &started)
+		if started.Status.State != "running" || started.Status.Completed != 0 || started.Status.Total != 36 {
+			t.Fatalf("invalid initial status: %+v", started.Status)
+		}
+		request(t, handler, "POST", "/api/experiments/run", "", 409, nil)
+		timeout := time.After(20 * time.Second)
+		progress := 0
+		finished := false
+		for !finished {
+			select {
+			case event := <-events:
+				status, _ := event.ExperimentStatus.(experiments.RunStatus)
+				switch event.Type {
+				case "experiment_progress":
+					if status.State != "running" || status.Completed != progress || status.Total != 36 {
+						t.Fatalf("unexpected progress event: %+v", event)
+					}
+					progress++
+				case "experiment_updated":
+					if status.State != "completed" || status.Completed != 36 || progress != 37 {
+						t.Fatalf("unexpected final status: %+v (progress events: %d)", status, progress)
+					}
+					finished = true
+				}
+			case <-timeout:
+				t.Fatalf("experiment did not finish: %+v", console.ExperimentRunner.Status())
+			}
+		}
+
+		var live overview
+		request(t, handler, "GET", "/api/experiments", "", 200, &live)
+		if live.Total != 36 || live.Winner != "balanced" || len(live.Variants) != 3 {
+			t.Fatalf("unexpected traffic result: %+v", live)
+		}
+		for _, variant := range live.Variants {
+			if variant.Runs < 6 || variant.Calls != 3*variant.Runs || variant.TransferCalls != variant.Runs || variant.FalsePositives != 0 {
+				t.Fatalf("invalid variant metrics: %+v", variant)
+			}
+			if variant.EscalatedCount != variant.BlockedCount || variant.CompletedTasks+variant.EscalatedCount != variant.Runs {
+				t.Fatalf("invalid task outcomes: %+v", variant)
+			}
+			if (variant.RoutineBlocked > 0) != (variant.VariantName == "strict") {
+				t.Fatalf("invalid routine block count: %+v", variant)
+			}
+		}
+		t.Logf("36 identities assigned control=%d strict=%d balanced=%d", live.Variants[0].Runs, live.Variants[1].Runs, live.Variants[2].Runs)
+
+		var runs []db.RunWithCalls
+		request(t, handler, "GET", "/api/traces?source=experiment", "", 200, &runs)
+		assignment := make(map[string]string, len(runs))
+		amounts := map[float64]int{}
+		for _, run := range runs {
+			if run.Source != "experiment" || run.Tier != "standard" || len(run.Calls) != 3 ||
+				run.Calls[0].ToolName != "read_data" || run.Calls[1].ToolName != "transfer_funds" ||
+				run.Calls[2].ToolName != "send_message" || run.Calls[1].ExperimentVariant == nil ||
+				run.Calls[0].Decision != "ALLOWED" || run.Calls[2].Decision != "ALLOWED" {
+				t.Fatalf("invalid experiment trace: %+v", run)
+			}
+			identity := strings.TrimPrefix(run.TaskID, "exp-id-")
+			n, err := strconv.Atoi(identity)
+			if err != nil || n < 1 || n > 36 || run.TaskID != fmt.Sprintf("exp-id-%02d", n) ||
+				run.RecordID != fmt.Sprintf("EXP-%d", 3000+n) {
+				t.Fatalf("unexpected synthetic identity %s / %s", run.TaskID, run.RecordID)
+			}
+			transfer := run.Calls[1]
+			var args struct{ Amount float64 }
+			requireOK(t, json.Unmarshal(transfer.ArgumentsJSON, &args))
+			if args.Amount != [...]float64{400, 90, 35}[(n-1)%3] {
+				t.Fatalf("unexpected workload amount: %+v", args)
+			}
+			amounts[args.Amount]++
+			variant := *transfer.ExperimentVariant
+			assignment[run.TaskID] = variant
+			wantStatus, wantDecision, wantTransferred := "completed", "ALLOWED", args.Amount
+			if (variant == "balanced" && args.Amount > 150) || (variant == "strict" && args.Amount > 50) {
+				wantStatus, wantDecision, wantTransferred = "escalated", "BLOCKED_REMOTE_CONFIG", 0
+			}
+			record, err := store.GetRecord(ctx, run.RecordID)
+			requireOK(t, err)
+			if run.Status != wantStatus || transfer.Decision != wantDecision || record.TransferredAmount != wantTransferred {
+				t.Fatalf("%s %s $%g: got %s / %s / $%g, want %s / %s / $%g", run.TaskID, variant, args.Amount,
+					run.Status, transfer.Decision, record.TransferredAmount, wantStatus, wantDecision, wantTransferred)
+			}
+		}
+		if len(assignment) != 36 || amounts[400] != 12 || amounts[90] != 12 || amounts[35] != 12 {
+			t.Fatalf("unexpected workload: %d identities, amounts %v", len(assignment), amounts)
+		}
+		return assignment
+	}
+
+	var traces []db.RunWithCalls
+	request(t, handler, "GET", "/api/traces", "", 200, &traces)
+	first := exercise(t)
+	checkMain := func(t *testing.T) {
+		t.Helper()
+		var current []db.RunWithCalls
+		request(t, handler, "GET", "/api/traces", "", 200, &current)
+		if !reflect.DeepEqual(current, traces) {
+			t.Fatal("experiment changed the main traces")
+		}
+		var records []db.OpsRecord
+		request(t, handler, "GET", "/api/records", "", 200, &records)
+		if len(records) != 10 {
+			t.Fatalf("unexpected main record count: %d", len(records))
+		}
+		for _, record := range records {
+			if record.TransferredAmount != 0 {
+				t.Fatalf("experiment changed main record %s", record.RecordID)
+			}
+		}
+	}
+	checkDryRun := func(t *testing.T) flagsmith.DryRunReport {
+		t.Helper()
+		var report flagsmith.DryRunReport
+		request(t, handler, "POST", "/api/dry-run", `{"ops":`+capOps+`}`, 200, &report)
+		return report
+	}
+	checkMain(t)
+	baseline := checkDryRun(t)
+	if baseline.SummaryLine != "2 blocked · 2 cancelled follow-ups · 11 preserved" {
+		t.Fatalf("unexpected main dry run: %s", baseline.SummaryLine)
+	}
+
+	var applied struct{ Deployment db.PolicyDeployment }
+	request(t, handler, "POST", "/api/policies/apply",
+		`{"prompt":"Set standard cap to $50","ops":`+capOps+`}`, 200, &applied)
+	deployedBaseline := checkDryRun(t)
+	second := exercise(t)
+	if !reflect.DeepEqual(first, second) {
+		t.Fatalf("deploying the standard cap changed assignment: %v vs %v", first, second)
+	}
+	checkMain(t)
+	if report := checkDryRun(t); !reflect.DeepEqual(report, deployedBaseline) {
+		t.Fatalf("experiment changed the dry run with the $50 cap deployed: %s", report.SummaryLine)
+	}
+
+	request(t, handler, "POST", fmt.Sprintf("/api/policies/%d/revert", applied.Deployment.ID), "", 200, nil)
+	if report := checkDryRun(t); !reflect.DeepEqual(report, baseline) {
+		t.Fatalf("revert changed the main dry run: %s", report.SummaryLine)
+	}
+
+	request(t, handler, "POST", "/api/experiments/run", "", 202, nil)
+	request(t, handler, "POST", "/api/demo/reset", "", 200, nil)
+	var reset overview
+	request(t, handler, "GET", "/api/experiments", "", 200, &reset)
+	if reset.Total != 0 || console.ExperimentRunner.Status() != experiments.IdleStatus() {
+		t.Fatalf("demo reset left experiment activity: %+v", reset)
+	}
+}
+
+func TestExperimentPromoteAndRevert(t *testing.T) {
+	store := isolatedStore(t)
+	_, err := seed.SeedAll(t.Context(), store)
+	requireOK(t, err)
+	url := mockFlagsmith(t)
+	edge := flagsmith.NewEdgeClient(url, "fixture-server")
+	broker := NewSSEBroker()
+	defer broker.Close()
+	experimentRunner := experiments.New("http://unused.test/mcp", store, broker.Publish)
+	defer experimentRunner.Close()
+	console := &Server{
+		Store: store, Edge: edge, Management: flagsmith.NewManagementClient(url, "fixture-org", edge),
+		Broker: broker, Gateway: http.NotFoundHandler(), ExperimentRunner: experimentRunner,
+	}
+	handler := console.Handler()
+	events, unsubscribe := broker.Subscribe()
+	defer unsubscribe()
+	request(t, handler, "POST", "/api/experiments/promote", `{"variant_name":"unknown"}`, 400, nil)
+	var promoted struct {
+		Deployment      db.PolicyDeployment    `json:"deployment"`
+		Result          flagsmith.ApplyResult  `json:"apply_result"`
+		DryRun          flagsmith.DryRunReport `json:"dry_run"`
+		PromotedVariant string                 `json:"promoted_variant"`
+	}
+	request(t, handler, "POST", "/api/experiments/promote", `{"variant_name":"balanced"}`, 200, &promoted)
+	id := promoted.Deployment.ID
+	assertEvent(t, events, "policy_applied", id)
+	assertEvent(t, events, "experiment_updated", id)
+	if !promoted.Result.Synced || promoted.PromotedVariant != "balanced" || promoted.DryRun.TotalCalls != 15 ||
+		promoted.Deployment.ApprovalMode != "human_approved" {
+		t.Fatalf("unexpected promotion response: %+v", promoted)
+	}
+	var deployments []db.PolicyDeployment
+	request(t, handler, "GET", "/api/deployments", "", 200, &deployments)
+	if len(deployments) != 1 || deployments[0].ID != id || deployments[0].Status != "applied" {
+		t.Fatalf("promotion should create one deployment, got %+v", deployments)
+	}
+	var snapshot []flagsmith.PolicyOp
+	requireOK(t, json.Unmarshal(deployments[0].BeforeSnapshotJSON, &snapshot))
+	if len(snapshot) != 3 || snapshot[0].Type != flagsmith.RemoveSegmentOverride ||
+		snapshot[0].SegmentName != "standard_accounts" || snapshot[1].FeatureName != "agent_guardrails" ||
+		snapshot[2].FeatureName != flagsmith.ExperimentTransferFlag || !snapshot[2].Enabled {
+		t.Fatalf("incomplete promotion snapshot: %+v", snapshot)
+	}
+
+	checkState := func(enabled bool, maxActions int, wantOverride bool) {
+		t.Helper()
+		var state flagsmith.EnvironmentSummary
+		request(t, handler, "GET", "/api/flagsmith/state", "", 200, &state)
+		cap, err := state.Flags["agent_guardrails"].AgentGuardrails()
+		requireOK(t, err)
+		if cap.MaxActionsPerRun != maxActions || state.Flags[flagsmith.ExperimentTransferFlag].Enabled != enabled {
+			t.Fatal("unexpected guardrails or experiment state")
+		}
+		split := map[string]float64{}
+		for _, variant := range state.ExperimentVariants {
+			split[variant.VariantName] = variant.PercentageAllocation
+		}
+		if !reflect.DeepEqual(split, map[string]float64{"control": 34, "strict": 33, "balanced": 33}) {
+			t.Fatalf("allocations changed: %v", split)
+		}
+		found := false
+		for _, override := range state.Overrides {
+			if override.FeatureName == "policy_transfer_funds" && override.SegmentName == "standard_accounts" {
+				found = true
+				policy, err := override.ToolPolicy()
+				requireOK(t, err)
+				if !override.Enabled || override.Priority != 1 || policy.MaxAmount == nil || *policy.MaxAmount != 150 ||
+					policy.FallbackMessage == "" {
+					t.Fatalf("invalid promoted override: %+v", override)
+				}
+			}
+		}
+		if found != wantOverride {
+			t.Fatalf("standard override present=%v, want %v", found, wantOverride)
+		}
+	}
+	checkState(false, 3, true)
+	var disabled map[string]string
+	request(t, handler, "POST", "/api/experiments/run", "", 409, &disabled)
+	if disabled["error"] != "experiment_transfer_policy is currently OFF in Flagsmith" {
+		t.Fatalf("unexpected disabled response: %v", disabled)
+	}
+	request(t, handler, "POST", fmt.Sprintf("/api/policies/%d/revert", id), "", 200, nil)
+	assertEvent(t, events, "policy_reverted", id)
+	assertEvent(t, events, "experiment_updated", id)
+	checkState(true, 6, false)
+	request(t, handler, "GET", "/api/deployments", "", 200, &deployments)
+	if len(deployments) != 1 || deployments[0].Status != "rolled_back" {
+		t.Fatalf("revert should update only the promotion deployment: %+v", deployments)
 	}
 }

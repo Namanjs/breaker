@@ -18,6 +18,7 @@ import (
 	"github.com/Namanjs/breaker/internal/config"
 	"github.com/Namanjs/breaker/internal/copilot"
 	"github.com/Namanjs/breaker/internal/db"
+	"github.com/Namanjs/breaker/internal/experiments"
 	"github.com/Namanjs/breaker/internal/flagsmith"
 	"github.com/Namanjs/breaker/internal/llm"
 	"github.com/Namanjs/breaker/internal/mcp"
@@ -193,6 +194,10 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 	console := &api.Server{
 		Store: store, Edge: edge, Gateway: gateway.HTTPHandler(), Poller: poller, Broker: broker, Runner: demo,
 	}
+	if strings.TrimSpace(cfg.UpstreamCmd) == "" {
+		console.ExperimentRunner = experiments.New("http://"+addr+"/mcp", store, broker.Publish)
+		defer console.ExperimentRunner.Close()
+	}
 	if cfg.FlagsmithOrgAPIKey != "" {
 		console.Management = flagsmith.NewManagementClient(cfg.FlagsmithAPIURL, cfg.FlagsmithOrgAPIKey, edge)
 	}
@@ -212,6 +217,9 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 	case err := <-serverDone:
 		return err
 	case <-ctx.Done():
+		if console.ExperimentRunner != nil {
+			console.ExperimentRunner.Close()
+		}
 		demo.Close()
 		cancelRequests()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)

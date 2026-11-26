@@ -33,6 +33,7 @@ type Event struct {
 	DeploymentID      int64                  `json:"deployment_id,omitempty"`
 	Type              string                 `json:"type"`
 	Run               *db.AgentRun           `json:"run,omitempty"`
+	ExperimentStatus  any                    `json:"experiment_status,omitempty"`
 	BatchStatus       any                    `json:"batch_status,omitempty"`
 	ActiveTools       []string               `json:"active_tools,omitempty"`
 	ToolCall          *db.ToolCall           `json:"tool_call,omitempty"`

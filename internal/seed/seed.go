@@ -156,16 +156,21 @@ func buildCalls(run *db.RunWithCalls, resource db.OpsRecord, transfer bool, repl
 	return nil
 }
 
-// ResetExperimentRecords prepares dedicated accounts without mutating demo records.
+const ExperimentRecordCount = 36
+
+// ResetExperimentRecords resets the synthetic workload and its traces together.
 func ResetExperimentRecords(ctx context.Context, store *db.Store) error {
 	return store.WithSeedTransaction(ctx, func(tx *db.Store) error {
+		if err := tx.DeleteExperimentRuns(ctx); err != nil {
+			return fmt.Errorf("delete experiment runs: %w", err)
+		}
 		return resetExperimentRecords(ctx, tx)
 	})
 }
 
 func resetExperimentRecords(ctx context.Context, store *db.Store) error {
-	amounts := [...]float64{35, 75, 125, 180, 275, 400}
-	for i := range 36 {
+	amounts := [...]float64{400, 90, 35}
+	for i := range ExperimentRecordCount {
 		id := fmt.Sprintf("EXP-%d", 3001+i)
 		record := db.OpsRecord{
 			RecordID: id, Kind: "account", OwnerName: "Experiment Finance", Tier: "standard",

@@ -15,6 +15,7 @@ import (
 
 	"github.com/Namanjs/breaker/internal/copilot"
 	"github.com/Namanjs/breaker/internal/db"
+	"github.com/Namanjs/breaker/internal/experiments"
 	"github.com/Namanjs/breaker/internal/flagsmith"
 	"github.com/Namanjs/breaker/internal/llm"
 	"github.com/Namanjs/breaker/internal/mcp"
@@ -25,14 +26,15 @@ import (
 )
 
 type Server struct {
-	Store      *db.Store
-	Edge       *flagsmith.EdgeClient
-	Management *flagsmith.ManagementClient
-	Assistant  *copilot.RuleAssistant
-	Broker     *SSEBroker
-	Runner     *runner.Runner
-	Gateway    http.Handler
-	Poller     interface{ SyncNow(context.Context) error }
+	Store            *db.Store
+	Edge             *flagsmith.EdgeClient
+	Management       *flagsmith.ManagementClient
+	Assistant        *copilot.RuleAssistant
+	Broker           *SSEBroker
+	Runner           *runner.Runner
+	ExperimentRunner *experiments.Runner
+	Gateway          http.Handler
+	Poller           interface{ SyncNow(context.Context) error }
 
 	mutations sync.Mutex
 }
@@ -53,6 +55,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/dry-run", s.dryRun)
 	mux.HandleFunc("POST /api/policies/apply", s.apply)
 	mux.HandleFunc("POST /api/policies/{id}/revert", s.revert)
+	mux.HandleFunc("GET /api/experiments", s.experimentOverview)
+	mux.HandleFunc("POST /api/experiments/run", s.runExperiment)
+	mux.HandleFunc("POST /api/experiments/promote", s.promoteExperiment)
 	mux.HandleFunc("GET /api/demo/status", s.demoStatus)
 	mux.HandleFunc("POST /api/demo/run-batch", s.runBatch)
 	mux.HandleFunc("POST /api/demo/pause", s.controlBatch((*runner.Runner).Pause))
@@ -211,6 +216,10 @@ func (s *Server) simulate(w http.ResponseWriter, ctx context.Context, ops []flag
 	if doc == nil {
 		return nil
 	}
+	return simulateInputs(w, ctx, raw, doc, runs, ops)
+}
+
+func simulateInputs(w http.ResponseWriter, ctx context.Context, raw []byte, doc *flagsmith.EnvironmentDocument, runs []db.RunWithCalls, ops []flagsmith.PolicyOp) *flagsmith.DryRunReport {
 	if err := flagsmith.ValidateProposalOps(doc, ops); err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return nil
@@ -267,6 +276,10 @@ func (s *Server) applyAndPersist(
 	w http.ResponseWriter, r *http.Request, prompt string,
 	proposal flagsmith.PolicyProposal, report *flagsmith.DryRunReport, approvalMode string,
 ) (*db.PolicyDeployment, *flagsmith.ApplyResult, bool) {
+	experimentChange := touchesExperiment(proposal.Ops)
+	if experimentChange && s.experimentIsRunning(w) {
+		return nil, nil, false
+	}
 	opsJSON, err := json.Marshal(proposal.Ops)
 	if err != nil {
 		fail(w, http.StatusBadRequest, "cannot encode policy operations")
@@ -308,6 +321,9 @@ func (s *Server) applyAndPersist(
 		return nil, nil, false
 	}
 	s.syncAndPublish(ctx, "policy_applied", id, result)
+	if experimentChange {
+		s.publishExperimentUpdate(id)
+	}
 	deployment, err = s.Store.GetPolicyDeployment(ctx, id)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "policy applied but could not load deployment "+strconv.FormatInt(id, 10))
@@ -358,6 +374,10 @@ func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "cannot decode deployment snapshot")
 		return
 	}
+	experimentChange := touchesExperiment(before)
+	if experimentChange && s.experimentIsRunning(w) {
+		return
+	}
 	if r.Context().Err() != nil {
 		return
 	}
@@ -377,6 +397,9 @@ func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.syncAndPublish(ctx, "policy_reverted", id, result)
+	if experimentChange {
+		s.publishExperimentUpdate(id)
+	}
 	deployment, err = s.Store.GetPolicyDeployment(ctx, id)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "policy reverted but could not load deployment")
@@ -460,11 +483,17 @@ func (s *Server) reset(w http.ResponseWriter, r *http.Request) {
 		s.Runner.Stop()
 	}
 
+	if s.ExperimentRunner != nil {
+		s.ExperimentRunner.Stop()
+	}
 	ctx := r.Context()
 	counts, err := seed.ResetDemo(ctx, s.Store)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "database reset failed")
 		return
+	}
+	if s.ExperimentRunner != nil {
+		s.ExperimentRunner.ResetStatus()
 	}
 	result := struct {
 		Database  seed.Counts                   `json:"database"`
