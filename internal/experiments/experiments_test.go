@@ -2,11 +2,13 @@ package experiments
 
 import (
 	"encoding/json"
+	"os"
 	"slices"
 	"testing"
 
 	"github.com/Namanjs/breaker/internal/db"
 	"github.com/Namanjs/breaker/internal/flagsmith"
+	"github.com/Namanjs/breaker/internal/seed"
 )
 
 func TestComputeMetrics(t *testing.T) {
@@ -77,13 +79,23 @@ func TestRecommendWinner(t *testing.T) {
 	exactTie.VariantName = "balanced"
 	dollarTieBreak := exactTie
 	dollarTieBreak.DollarsBlocked++
+	routineTieBreak := exactTie
+	routineTieBreak.DollarsBlocked--
+	strict.RoutineBlocked = 1
+	exactTie.RoutineBlocked = 1
+	dollarTieBreak.RoutineBlocked = 1
+	atFloor := balanced
+	atFloor.TaskCompletionRate = 50
 	for _, tc := range []struct {
 		name, want string
 		live       []VariantMetrics
 	}{
 		{"offline", "strict", nil},
-		{"completion wins", "balanced", []VariantMetrics{control, balanced, strict}},
+		{"balanced beats strict", "balanced", []VariantMetrics{control, balanced, strict}},
+		{"50 percent floor", "balanced", []VariantMetrics{strict, atFloor}},
+		{"fallback below floor", "strict", []VariantMetrics{control, strict}},
 		{"false positives disqualify", "strict", []VariantMetrics{control, vipRegression, strict}},
+		{"routine blocks break tie before dollars", "balanced", []VariantMetrics{routineTieBreak, strict}},
 		{"dollars break tie", "balanced", []VariantMetrics{dollarTieBreak, strict}},
 		{"balanced wins exact tie", "balanced", []VariantMetrics{exactTie, strict}},
 		{"no safe live variant", "", []VariantMetrics{control, vipRegression}},
@@ -94,5 +106,100 @@ func TestRecommendWinner(t *testing.T) {
 				t.Fatalf("got %q (%s), want %q", winner, reason, tc.want)
 			}
 		})
+	}
+}
+
+func TestSyntheticCohortOfflineSplit(t *testing.T) {
+	raw, err := os.ReadFile("../flagsmith/testdata/environment.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc flagsmith.EnvironmentDocument
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	summary := doc.Summary()
+	client, err := flagsmith.NewOfflineClient(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close(t.Context())
+
+	var assignments [2][seed.ExperimentRecordCount]string
+	for pass := range assignments {
+		amounts := make(map[string]map[float64]int)
+		var runs []db.RunWithCalls
+		for i := range seed.ExperimentRecordCount {
+			record := seed.ExperimentRecord(i)
+			identifier := flagsmith.ExperimentIdentity(record.RecordID)
+			traits := map[string]any{
+				"account_tier": record.Tier, "env": record.Env, "resource_kind": record.Kind, "agent_id": "finance-bot", "amount": record.Amount,
+				flagsmith.ExperimentCohortTrait: flagsmith.ExperimentTransferCohort,
+			}
+			eval, err := flagsmith.EvaluateOffline(t.Context(), client, identifier, traits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			flag := eval.Flags[flagsmith.ExperimentTransferFlag]
+			variant, err := flag.ExperimentPolicy()
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := map[string]any{"amount": record.Amount}
+			decision := flagsmith.EvaluateToolPolicy("transfer_funds", eval, nil, false, 1, args, traits, summary)
+			if decision.ExperimentVariant != variant.VariantName {
+				t.Fatalf("%s: assigned %s, recorded %q", identifier, variant.VariantName, decision.ExperimentVariant)
+			}
+			assignments[pass][i] = decision.ExperimentVariant
+			status := "completed"
+			if decision.Decision != "ALLOWED" {
+				status = "escalated"
+			}
+			if record.Tier == "vip" {
+				segment := flagsmith.MatchedSegment(summary, decision.Flag, eval.Flags[decision.Flag], eval.MatchedSegments)
+				if decision.Decision != "ALLOWED" || decision.Flag != "policy_transfer_funds" || segment == nil || *segment != "vip_accounts" {
+					t.Fatalf("%s: VIP transfer did not use its protected override: %+v", identifier, decision)
+				}
+			} else {
+				if amounts[variant.VariantName] == nil {
+					amounts[variant.VariantName] = make(map[float64]int)
+				}
+				amounts[variant.VariantName][record.Amount]++
+			}
+
+			rawArgs, err := json.Marshal(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runs = append(runs, db.RunWithCalls{
+				AgentRun: db.AgentRun{Source: "experiment", Tier: record.Tier, Status: status},
+				Calls: []db.ToolCall{{
+					ToolName: "transfer_funds", ExperimentVariant: &decision.ExperimentVariant, Decision: decision.Decision, ArgumentsJSON: rawArgs,
+				}},
+			})
+		}
+
+		metrics := ComputeMetrics(summary, runs)
+		vipProtected := 0
+		for _, variant := range metrics {
+			if variant.Runs < 8 || variant.FalsePositives != 0 || variant.VIPProtected == 0 {
+				t.Fatalf("unexpected variant coverage: %+v", variant)
+			}
+			vipProtected += variant.VIPProtected
+			for _, amount := range []float64{400, 90, 35} {
+				if amounts[variant.VariantName][amount] == 0 {
+					t.Fatalf("%s has no $%g standard transfers", variant.VariantName, amount)
+				}
+			}
+		}
+		if len(metrics) != 3 || vipProtected != 6 {
+			t.Fatalf("expected three variants protecting six VIP transfers, got %+v", metrics)
+		}
+		if winner, reason := RecommendWinner(metrics, nil); winner != "balanced" {
+			t.Fatalf("winner is %q: %s", winner, reason)
+		}
+	}
+	if assignments[0] != assignments[1] {
+		t.Fatalf("variant assignments changed: %v vs %v", assignments[0], assignments[1])
 	}
 }

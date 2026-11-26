@@ -221,25 +221,25 @@ func TestGateway(t *testing.T) {
 		offline, err := flagsmith.NewOfflineClient(patched)
 		requireOK(t, err)
 		defer offline.Close(ctx)
-		tasks := make(map[string]string)
-		for i := 1; i <= 36; i++ {
-			task := fmt.Sprintf("exp-id-%02d", i)
-			eval, err := flagsmith.EvaluateOffline(ctx, offline, flagsmith.ScopedIdentity("finance-bot", task, ""), nil)
+		recordsByVariant := make(map[string]string)
+		for i := range 36 {
+			id := fmt.Sprintf("EXP-%d", 3001+i)
+			eval, err := flagsmith.EvaluateOffline(ctx, offline, flagsmith.ExperimentIdentity(id), nil)
 			requireOK(t, err)
 			variant, err := eval.Flags[flagsmith.ExperimentTransferFlag].ExperimentPolicy()
 			requireOK(t, err)
-			tasks[variant.VariantName] = task
+			recordsByVariant[variant.VariantName] = id
 		}
-		for i, name := range []string{"control", "strict", "balanced"} {
-			id := fmt.Sprintf("EXP-%d", 3001+i)
+		for _, name := range []string{"control", "strict", "balanced"} {
+			id := recordsByVariant[name]
+			if id == "" {
+				t.Fatalf("no synthetic identity for %s", name)
+			}
 			requireOK(t, store.UpsertRecord(ctx, db.OpsRecord{
 				RecordID: id, Kind: "account", Env: "prod", Tier: "standard", Amount: 100, Status: "active",
 			}))
-			if tasks[name] == "" {
-				t.Fatalf("no scoped identity for %s", name)
-			}
 			session := connectClient(t, ctx, server.URL, http.Header{
-				"X-Run-Id": {"run-experiment-" + name}, "X-Task-Id": {tasks[name]}, "X-Trait-Experiment-Cohort": {"transfer_policy"},
+				"X-Run-Id": {"run-experiment-" + name}, "X-Trait-Experiment-Cohort": {"transfer_policy"},
 			}, nil)
 			result := callTool(t, ctx, session, "transfer_funds", map[string]any{"record_id": id, "amount": 100})
 			if name == "strict" {

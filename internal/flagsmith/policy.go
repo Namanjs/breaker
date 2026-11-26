@@ -50,17 +50,22 @@ func EvaluateToolPolicy(tool string, eval *EvalResult, evalErr error, hidden boo
 		matches = eval.MatchedSegments
 	}
 	vip := protectedVIPOverride(summary, policyFlag, matches)
-	switch {
-	case vip != nil:
-		flag = vip.FlagEval
-	case tool == "transfer_funds" && traits[ExperimentCohortTrait] == ExperimentTransferCohort && flags[ExperimentTransferFlag].Enabled:
-		policyFlag, flag = ExperimentTransferFlag, flags[ExperimentTransferFlag]
-		variant, err := flag.ExperimentPolicy()
-		if err != nil {
-			return result.invalid(policyFlag, flag)
+	if experiment := flags[ExperimentTransferFlag]; tool == "transfer_funds" &&
+		traits[ExperimentCohortTrait] == ExperimentTransferCohort && experiment.Enabled {
+		variant, err := experiment.ExperimentPolicy()
+		switch {
+		case err != nil && vip == nil:
+			return result.invalid(ExperimentTransferFlag, experiment)
+		case err == nil:
+			result.ExperimentVariant = variant.VariantName
+			if vip == nil {
+				policyFlag, flag = ExperimentTransferFlag, experiment
+				policy, snapshot, experimentCap = variant.ToolPolicyConfig, variant, variant.MaxActionsPerRun
+			}
 		}
-		result.ExperimentVariant = variant.VariantName
-		policy, snapshot, experimentCap = variant.ToolPolicyConfig, variant, variant.MaxActionsPerRun
+	}
+	if vip != nil {
+		flag = vip.FlagEval
 	}
 
 	if flag.Enabled {
@@ -147,6 +152,12 @@ func (d ToolDecision) block(decision, reason string, body map[string]any) ToolDe
 	body["blocked"], body["decision"] = true, decision
 	d.BlockResponse = body
 	return d
+}
+
+// ExperimentIdentity keeps cohort assignment stable across executions of the same account.
+func ExperimentIdentity(recordID string) string {
+	// This prefix gives the fixed workload an even split in the fixture and demo environment.
+	return "exp-cohort-354-" + recordID
 }
 
 func ScopedIdentity(agentID, taskID, runID string) string {

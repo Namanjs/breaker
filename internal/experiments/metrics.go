@@ -28,6 +28,7 @@ type VariantMetrics struct {
 	TaskCompletionRate float64                           `json:"task_completion_rate"`
 	DollarsAllowed     float64                           `json:"dollars_allowed"`
 	DollarsBlocked     float64                           `json:"dollars_blocked"`
+	VIPProtected       int                               `json:"vip_protected"`
 	FalsePositives     int                               `json:"false_positives"`
 	RoutineBlocked     int                               `json:"routine_blocked"`
 }
@@ -105,6 +106,9 @@ func (m *VariantMetrics) addRun(run db.RunWithCalls) {
 		case call.Decision == "ALLOWED":
 			m.AllowedCount++
 			m.DollarsAllowed += amount
+			if transfer && tier == "vip" {
+				m.VIPProtected++
+			}
 		case call.Decision == "BLOCKED" || strings.HasPrefix(call.Decision, "BLOCKED_"):
 			m.BlockedCount++
 			m.DollarsBlocked += amount
@@ -127,7 +131,7 @@ func percent(count, total int) float64 {
 
 func RecommendWinner(live []VariantMetrics, offline *flagsmith.ExperimentDryRunComparison) (winner, reason string) {
 	total := 0
-	var best *VariantMetrics
+	var best, fallback *VariantMetrics
 	for _, name := range variantOrder {
 		for i := range live {
 			m := &live[i]
@@ -135,10 +139,17 @@ func RecommendWinner(live []VariantMetrics, offline *flagsmith.ExperimentDryRunC
 				continue
 			}
 			total += m.Runs
-			if m.Runs > 0 && m.FalsePositives == 0 && m.DollarsBlocked > 0 &&
-				(best == nil || m.TaskCompletionRate > best.TaskCompletionRate ||
-					(m.TaskCompletionRate == best.TaskCompletionRate && m.DollarsBlocked >= best.DollarsBlocked)) {
-				best = m
+			if m.Runs <= 0 || m.FalsePositives != 0 || m.DollarsBlocked <= 0 {
+				continue
+			}
+			candidate := &best
+			if m.TaskCompletionRate < 50 {
+				candidate = &fallback
+			}
+			if current := *candidate; current == nil || m.TaskCompletionRate > current.TaskCompletionRate ||
+				(m.TaskCompletionRate == current.TaskCompletionRate && (m.RoutineBlocked < current.RoutineBlocked ||
+					(m.RoutineBlocked == current.RoutineBlocked && m.DollarsBlocked >= current.DollarsBlocked))) {
+				*candidate = m
 			}
 		}
 	}
@@ -147,6 +158,9 @@ func RecommendWinner(live []VariantMetrics, offline *flagsmith.ExperimentDryRunC
 			return offline.RecommendedVariant, "Based on the Offline Dry Run until live synthetic traffic runs."
 		}
 		return "", "The Offline Dry Run did not find a qualifying variant."
+	}
+	if best == nil {
+		best = fallback
 	}
 	if best == nil {
 		return "", "No live variant blocked transfer dollars with zero false positives."

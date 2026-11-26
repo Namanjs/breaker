@@ -58,9 +58,13 @@ func TestSeedAll(t *testing.T) {
 		}
 
 		requireOK(t, ResetExperimentRecords(ctx, store))
-		for i := 3001; i <= 3036; i++ {
-			_, err := store.GetRecord(ctx, fmt.Sprintf("EXP-%d", i))
+		for i := range ExperimentRecordCount {
+			want := ExperimentRecord(i)
+			record, err := store.GetRecord(ctx, want.RecordID)
 			requireOK(t, err)
+			if record.Tier != want.Tier || record.Env != want.Env || record.Amount != want.Amount {
+				t.Fatalf("unexpected synthetic account: %+v", record)
+			}
 		}
 		_, err = store.ApplyTransfer(ctx, "EXP-3001", 35)
 		requireOK(t, err)

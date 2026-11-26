@@ -208,7 +208,6 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 			meta.RunID = "live:" + rand.Text()
 		}
 	}
-	identifier := flagsmith.ScopedIdentity(meta.AgentID, meta.TaskID, meta.RunID)
 
 	rawArgs := req.Params.Arguments
 	args := make(map[string]any)
@@ -242,6 +241,10 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 	source := "live"
 	if experiment {
 		source = "experiment"
+	}
+	identifier := flagsmith.ScopedIdentity(meta.AgentID, meta.TaskID, meta.RunID)
+	if cohort && experimentRecord {
+		identifier = flagsmith.ExperimentIdentity(id)
 	}
 	if id != "" && cohort != experimentRecord {
 		resolveErr = errors.New("the record is outside this run's traffic source")

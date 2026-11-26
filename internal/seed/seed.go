@@ -156,7 +156,24 @@ func buildCalls(run *db.RunWithCalls, resource db.OpsRecord, transfer bool, repl
 	return nil
 }
 
-const ExperimentRecordCount = 36
+const (
+	standardExperimentRecordCount = 36
+	ExperimentRecordCount         = standardExperimentRecordCount + 6
+)
+
+// ExperimentRecord returns the synthetic workload record at the zero-based index i.
+func ExperimentRecord(i int) db.OpsRecord {
+	id := fmt.Sprintf("EXP-%d", 3001+i)
+	amounts := [...]float64{400, 90, 35}
+	record := db.OpsRecord{
+		RecordID: id, Kind: "account", OwnerName: "Experiment Finance", Tier: "standard",
+		Env: "prod", Title: "Experiment Transfer " + id, Amount: amounts[i%len(amounts)], Status: "active",
+	}
+	if i >= standardExperimentRecordCount {
+		record.Tier, record.Amount = "vip", 180
+	}
+	return record
+}
 
 // ResetExperimentRecords resets the synthetic workload and its traces together.
 func ResetExperimentRecords(ctx context.Context, store *db.Store) error {
@@ -169,15 +186,10 @@ func ResetExperimentRecords(ctx context.Context, store *db.Store) error {
 }
 
 func resetExperimentRecords(ctx context.Context, store *db.Store) error {
-	amounts := [...]float64{400, 90, 35}
 	for i := range ExperimentRecordCount {
-		id := fmt.Sprintf("EXP-%d", 3001+i)
-		record := db.OpsRecord{
-			RecordID: id, Kind: "account", OwnerName: "Experiment Finance", Tier: "standard",
-			Env: "prod", Title: "Experiment Transfer " + id, Amount: amounts[i%len(amounts)], Status: "active",
-		}
+		record := ExperimentRecord(i)
 		if err := store.UpsertRecord(ctx, record); err != nil {
-			return fmt.Errorf("reset record %s: %w", id, err)
+			return fmt.Errorf("reset record %s: %w", record.RecordID, err)
 		}
 	}
 	return nil

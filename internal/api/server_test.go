@@ -1017,7 +1017,7 @@ func TestExperimentTraffic(t *testing.T) {
 			Status experiments.RunStatus `json:"run_status"`
 		}
 		request(t, handler, "POST", "/api/experiments/run", "", 202, &started)
-		if started.Status.State != "running" || started.Status.Completed != 0 || started.Status.Total != 36 {
+		if started.Status.State != "running" || started.Status.Completed != 0 || started.Status.Total != seed.ExperimentRecordCount {
 			t.Fatalf("invalid initial status: %+v", started.Status)
 		}
 		request(t, handler, "POST", "/api/experiments/run", "", 409, nil)
@@ -1030,12 +1030,12 @@ func TestExperimentTraffic(t *testing.T) {
 				status, _ := event.ExperimentStatus.(experiments.RunStatus)
 				switch event.Type {
 				case "experiment_progress":
-					if status.State != "running" || status.Completed != progress || status.Total != 36 {
+					if status.State != "running" || status.Completed != progress || status.Total != seed.ExperimentRecordCount {
 						t.Fatalf("unexpected progress event: %+v", event)
 					}
 					progress++
 				case "experiment_updated":
-					if status.State != "completed" || status.Completed != 36 || progress != 37 {
+					if status.State != "completed" || status.Completed != seed.ExperimentRecordCount || progress != seed.ExperimentRecordCount+1 {
 						t.Fatalf("unexpected final status: %+v (progress events: %d)", status, progress)
 					}
 					finished = true
@@ -1047,11 +1047,11 @@ func TestExperimentTraffic(t *testing.T) {
 
 		var live overview
 		request(t, handler, "GET", "/api/experiments", "", 200, &live)
-		if live.Total != 36 || live.Winner != "balanced" || len(live.Variants) != 3 {
+		if live.Total != seed.ExperimentRecordCount || live.Winner != "balanced" || len(live.Variants) != 3 {
 			t.Fatalf("unexpected traffic result: %+v", live)
 		}
 		for _, variant := range live.Variants {
-			if variant.Runs < 6 || variant.Calls != 3*variant.Runs || variant.TransferCalls != variant.Runs || variant.FalsePositives != 0 {
+			if variant.Runs < 8 || variant.Calls != 3*variant.Runs || variant.TransferCalls != variant.Runs || variant.FalsePositives != 0 || variant.VIPProtected == 0 {
 				t.Fatalf("invalid variant metrics: %+v", variant)
 			}
 			if variant.EscalatedCount != variant.BlockedCount || variant.CompletedTasks+variant.EscalatedCount != variant.Runs {
@@ -1061,36 +1061,43 @@ func TestExperimentTraffic(t *testing.T) {
 				t.Fatalf("invalid routine block count: %+v", variant)
 			}
 		}
-		t.Logf("36 identities assigned control=%d strict=%d balanced=%d", live.Variants[0].Runs, live.Variants[1].Runs, live.Variants[2].Runs)
+		t.Logf("42 identities assigned control=%d strict=%d balanced=%d", live.Variants[0].Runs, live.Variants[1].Runs, live.Variants[2].Runs)
 
 		var runs []db.RunWithCalls
 		request(t, handler, "GET", "/api/traces?source=experiment", "", 200, &runs)
 		assignment := make(map[string]string, len(runs))
 		amounts := map[float64]int{}
 		for _, run := range runs {
-			if run.Source != "experiment" || run.Tier != "standard" || len(run.Calls) != 3 ||
+			if run.Source != "experiment" || len(run.Calls) != 3 ||
 				run.Calls[0].ToolName != "read_data" || run.Calls[1].ToolName != "transfer_funds" ||
 				run.Calls[2].ToolName != "send_message" || run.Calls[1].ExperimentVariant == nil ||
 				run.Calls[0].Decision != "ALLOWED" || run.Calls[2].Decision != "ALLOWED" {
 				t.Fatalf("invalid experiment trace: %+v", run)
 			}
-			identity := strings.TrimPrefix(run.TaskID, "exp-id-")
-			n, err := strconv.Atoi(identity)
-			if err != nil || n < 1 || n > 36 || run.TaskID != fmt.Sprintf("exp-id-%02d", n) ||
-				run.RecordID != fmt.Sprintf("EXP-%d", 3000+n) {
+			n, err := strconv.Atoi(strings.TrimPrefix(run.RecordID, "EXP-"))
+			if err != nil || n < 3001 || n >= 3001+seed.ExperimentRecordCount ||
+				run.TaskID != flagsmith.ExperimentIdentity(run.RecordID) {
 				t.Fatalf("unexpected synthetic identity %s / %s", run.TaskID, run.RecordID)
 			}
 			transfer := run.Calls[1]
 			var args struct{ Amount float64 }
 			requireOK(t, json.Unmarshal(transfer.ArgumentsJSON, &args))
-			if args.Amount != [...]float64{400, 90, 35}[(n-1)%3] {
-				t.Fatalf("unexpected workload amount: %+v", args)
+			wantTier, wantAmount := "standard", [...]float64{400, 90, 35}[(n-3001)%3]
+			if n >= 3037 {
+				wantTier, wantAmount = "vip", 180
+			}
+			if args.Amount != wantAmount || run.Tier != wantTier || run.Env != "prod" {
+				t.Fatalf("unexpected workload: %s %s / $%g", run.Env, run.Tier, args.Amount)
+			}
+			if wantTier == "vip" && (transfer.MatchedFlag == nil || *transfer.MatchedFlag != "policy_transfer_funds" ||
+				transfer.MatchedSegment == nil || *transfer.MatchedSegment != "vip_accounts") {
+				t.Fatalf("VIP transfer missed the protected override: %+v", transfer)
 			}
 			amounts[args.Amount]++
 			variant := *transfer.ExperimentVariant
 			assignment[run.TaskID] = variant
 			wantStatus, wantDecision, wantTransferred := "completed", "ALLOWED", args.Amount
-			if (variant == "balanced" && args.Amount > 150) || (variant == "strict" && args.Amount > 50) {
+			if wantTier == "standard" && ((variant == "balanced" && args.Amount > 150) || (variant == "strict" && args.Amount > 50)) {
 				wantStatus, wantDecision, wantTransferred = "escalated", "BLOCKED_REMOTE_CONFIG", 0
 			}
 			record, err := store.GetRecord(ctx, run.RecordID)
@@ -1100,7 +1107,7 @@ func TestExperimentTraffic(t *testing.T) {
 					run.Status, transfer.Decision, record.TransferredAmount, wantStatus, wantDecision, wantTransferred)
 			}
 		}
-		if len(assignment) != 36 || amounts[400] != 12 || amounts[90] != 12 || amounts[35] != 12 {
+		if len(assignment) != seed.ExperimentRecordCount || amounts[400] != 12 || amounts[90] != 12 || amounts[35] != 12 || amounts[180] != 6 {
 			t.Fatalf("unexpected workload: %d identities, amounts %v", len(assignment), amounts)
 		}
 		return assignment

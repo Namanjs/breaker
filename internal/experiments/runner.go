@@ -169,11 +169,15 @@ func (r *Runner) runBatch(ctx context.Context) error {
 }
 
 func (r *Runner) runIdentity(ctx context.Context, prefix string, i int) (err error) {
-	taskID := fmt.Sprintf("exp-id-%02d", i+1)
-	recordID := fmt.Sprintf("EXP-%d", 3001+i)
+	recordID := seed.ExperimentRecord(i).RecordID
+	taskID := flagsmith.ExperimentIdentity(recordID)
+	record, err := r.store.GetRecord(ctx, recordID)
+	if err != nil {
+		return fmt.Errorf("%s: read synthetic workload failed", taskID)
+	}
 	run := db.AgentRun{
 		RunID: prefix + taskID, Source: "experiment", Status: "running", TaskID: taskID,
-		RecordID: recordID, AgentID: "finance-bot", Tier: "standard", Env: "prod",
+		RecordID: recordID, AgentID: "finance-bot", Tier: record.Tier, Env: record.Env,
 		RequestMessage: "Run synthetic transfer workload",
 	}
 	client := sdk.NewClient(&sdk.Implementation{Name: "breaker-experiment", Version: "1.0.0"}, nil)
@@ -190,10 +194,6 @@ func (r *Runner) runIdentity(ctx context.Context, prefix string, i int) (err err
 	}
 	defer session.Close()
 
-	record, err := r.store.GetRecord(ctx, recordID)
-	if err != nil {
-		return fmt.Errorf("%s: read synthetic workload failed", taskID)
-	}
 	if err := r.store.UpsertAgentRun(ctx, run); err != nil {
 		return fmt.Errorf("%s: create run failed", taskID)
 	}

@@ -66,8 +66,8 @@ func TestExperimentVariantsAndPrecedence(t *testing.T) {
 		kill, experiment                                bool
 	}{
 		{name: "kill before VIP and experiment", tier: "vip", variant: experimentStrict, amount: 300, kill: true, experiment: true, decision: "BLOCKED_KILL_SWITCH", flag: transferTool},
-		{name: "VIP preserves an eligible transfer", tier: "vip", variant: experimentStrict, amount: 180, experiment: true, decision: "ALLOWED", flag: transferPolicy},
-		{name: "VIP still blocks above its cap", tier: "vip", variant: experimentControl, amount: 300, experiment: true, decision: "BLOCKED_REMOTE_CONFIG", flag: transferPolicy},
+		{name: "VIP preserves an eligible transfer", tier: "vip", variant: experimentStrict, amount: 180, experiment: true, decision: "ALLOWED", flag: transferPolicy, assignment: "strict"},
+		{name: "VIP still blocks above its cap", tier: "vip", variant: experimentControl, amount: 300, experiment: true, decision: "BLOCKED_REMOTE_CONFIG", flag: transferPolicy, assignment: "control"},
 		{name: "disabled experiment uses standard override", tier: "standard", variant: experimentControl, amount: 100, decision: "BLOCKED_REMOTE_CONFIG", flag: transferPolicy},
 		{name: "default policy for unmatched identity", amount: 300, decision: "ALLOWED", flag: transferPolicy},
 		{name: "balanced enforces its run cap", tier: "standard", variant: experimentBalanced, amount: 35, count: 3, globalCap: 6, experiment: true, decision: "BLOCKED_RATE_LIMIT", flag: ExperimentTransferFlag, assignment: "balanced"},
