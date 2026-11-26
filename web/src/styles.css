@@ -1404,4 +1404,370 @@
       align-items: flex-start;
     }
   }
+
+  /* =========================================================================
+     Live view — animated circuit breaker hero + 60/40 batch & toolset
+     ========================================================================= */
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .live-layout {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    padding: 16px 20px 20px;
+    min-height: calc(100vh - 56px);
+    max-width: 1600px;
+    width: 100%;
+    margin: 0 auto;
+  }
+
+  .circuit-hero {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 220px;
+    padding: 12px 24px;
+    flex-shrink: 0;
+  }
+
+  .circuit-svg {
+    width: 100%;
+    height: 100%;
+    max-width: 1120px;
+    display: block;
+    overflow: visible;
+  }
+
+  .wire-seg {
+    transition: stroke 200ms var(--ease), fill 200ms var(--ease);
+  }
+
+  .switch-lever {
+    transform-origin: 0px 0px;
+    transform: rotate(0deg);
+    transition: transform 220ms var(--ease);
+  }
+
+  .switch-lever.is-open {
+    transform: rotate(-35deg);
+  }
+
+  .call-packet {
+    transform: translate(120px, 44px);
+    opacity: 0;
+  }
+
+  .call-packet.is-allowed {
+    animation: packet-allow 640ms var(--ease) forwards;
+  }
+
+  .call-packet.is-blocked {
+    animation: packet-block 880ms var(--ease) forwards;
+  }
+
+  @keyframes packet-allow {
+    0%   { transform: translate(120px, 44px); opacity: 0; }
+    12%  { opacity: 1; }
+    88%  { opacity: 1; }
+    100% { transform: translate(960px, 44px); opacity: 0.95; }
+  }
+
+  @keyframes packet-block {
+    0%   { transform: translate(120px, 44px); opacity: 0; }
+    14%  { opacity: 1; }
+    48%  { transform: translate(356px, 44px); opacity: 1; }
+    64%  { transform: translate(356px, 44px); opacity: 1; }
+    100% { transform: translate(160px, 44px); opacity: 0.95; }
+  }
+
+  .live-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+
+  .live-status-text {
+    font-size: 13px;
+    line-height: 20px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .live-columns {
+    display: grid;
+    grid-template-columns: 60fr 40fr;
+    gap: 16px;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .live-batch-col,
+  .live-side-col {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  /* Batch vertical stepper */
+  .batch-stepper {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+  }
+
+  .stepper-row {
+    position: relative;
+    display: grid;
+    grid-template-columns: 24px 1fr;
+    gap: 14px;
+    padding: 16px 20px;
+    border-bottom: 1px solid var(--line);
+    transition: background-color 160ms var(--ease);
+  }
+
+  .stepper-row:last-child {
+    border-bottom: 0;
+  }
+
+  .stepper-row.is-current {
+    background: var(--raised);
+  }
+
+  .step-marker {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--bg);
+    color: var(--text-3);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: 600;
+    margin-top: 1px;
+    flex-shrink: 0;
+  }
+
+  .step-marker.is-running {
+    border-color: var(--text);
+    color: var(--text);
+  }
+
+  .step-marker.is-allow {
+    border-color: rgb(61 214 140 / 0.4);
+    background: var(--allow-bg);
+    color: var(--allow);
+  }
+
+  .step-marker.is-hold {
+    border-color: rgb(245 181 71 / 0.4);
+    background: var(--hold-bg);
+    color: var(--hold);
+  }
+
+  .step-marker.is-block {
+    border-color: rgb(255 92 97 / 0.4);
+    background: var(--block-bg);
+    color: var(--block);
+  }
+
+  .stepper-content {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .stepper-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .stepper-title {
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 500;
+    color: var(--text);
+  }
+
+  .stepper-outcome {
+    font-size: 13px;
+    line-height: 19px;
+    margin-top: 4px;
+  }
+
+  .stepper-calls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 6px;
+  }
+
+  .stepper-call-token {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-2);
+  }
+
+  .stepper-progress {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2px;
+    background: var(--text);
+    opacity: 0.45;
+  }
+
+  /* Side column: Agent's toolset + Event log */
+  .side-section {
+    padding: 18px 20px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .side-section:last-child {
+    border-bottom: 0;
+    flex: 1;
+  }
+
+  .toolset-list {
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--line);
+  }
+
+  .toolset-row {
+    padding: 10px 0;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    transition: opacity 400ms var(--ease);
+  }
+
+  .toolset-row:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+
+  .toolset-row-main {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .toolset-name {
+    font-size: 13px;
+    color: var(--text);
+    transition: opacity 400ms var(--ease), color 400ms var(--ease);
+  }
+
+  .toolset-row.is-killed .toolset-name {
+    text-decoration: line-through;
+    color: var(--text-3);
+    opacity: 0.6;
+  }
+
+  .toolset-kill-note {
+    font-size: 12px;
+    line-height: 18px;
+  }
+
+  .event-log-list {
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--line);
+  }
+
+  .event-log-row {
+    display: grid;
+    grid-template-columns: 6px 1fr auto;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--line);
+    font-size: 13px;
+    line-height: 18px;
+  }
+
+  .event-log-row:last-child {
+    border-bottom: 0;
+  }
+
+  .event-log-text {
+    color: var(--text-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .event-log-time {
+    font-size: 12px;
+    color: var(--text-3);
+  }
+
+  @media (max-width: 1099px) {
+    .live-columns {
+      grid-template-columns: 1fr;
+    }
+
+    .live-layout {
+      padding: 12px 16px 20px;
+      min-height: 0;
+    }
+  }
+
+  @media (max-width: 639px) {
+    .circuit-hero {
+      height: auto;
+      padding: 12px;
+    }
+
+    .stepper-row,
+    .side-section {
+      padding: 14px 16px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .switch-lever,
+    .wire-seg,
+    .toolset-row,
+    .toolset-name {
+      transition: none;
+    }
+
+    .call-packet.is-allowed {
+      animation: none;
+      transform: translate(960px, 44px);
+      opacity: 1;
+    }
+
+    .call-packet.is-blocked {
+      animation: none;
+      transform: translate(356px, 44px);
+      opacity: 1;
+    }
+  }
 }

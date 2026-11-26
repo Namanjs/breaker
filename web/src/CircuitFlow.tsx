@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import type {
   AgentRun,
   BatchStatus,
@@ -6,106 +7,46 @@ import type {
   ToolCall,
   ToolVisibilityChange,
 } from './api'
-import {
-  AgentBadge,
-  Badge,
-  callArgSummary,
-  Decision,
-  money,
-  parseFlagConfig,
-} from './ui'
+import { callAmount, callArgSummary, money, parseFlagConfig } from './ui'
 
-const TOOL_ORDER = ['tool_read_data', 'tool_transfer_funds', 'tool_modify_infra', 'tool_send_message']
-
-function orderedToolFlags(environment?: EnvironmentSummary): { flagName: string; toolName: string; enabled: boolean }[] {
-  const flags = environment?.flags ?? {}
-  const keys = Object.keys(flags).filter(name => name.startsWith('tool_'))
-  keys.sort((a, b) => {
-    const ia = TOOL_ORDER.indexOf(a)
-    const ib = TOOL_ORDER.indexOf(b)
-    if (ia !== -1 && ib !== -1) return ia - ib
-    if (ia !== -1) return -1
-    if (ib !== -1) return 1
-    return a.localeCompare(b)
-  })
-  return keys.map(flagName => ({
-    flagName,
-    toolName: flagName.replace(/^tool_/, ''),
-    enabled: flags[flagName].enabled,
-  }))
+function formatTripReason(call: ToolCall | null, trippedKillFlag: string | null): string {
+  if (call && call.decision !== 'ALLOWED') {
+    const snap = call.policy_snapshot_json as Record<string, unknown> | null
+    const amt = callAmount(call)
+    if (call.decision === 'BLOCKED_KILL_SWITCH') {
+      return `Tripped · ${call.matched_flag ?? `tool_${call.tool_name}`} kill switch off`
+    }
+    if (snap && typeof snap.max_amount === 'number' && amt !== undefined) {
+      return `Tripped · amount ${money(amt)} over ${money(snap.max_amount)} cap`
+    }
+    if (snap && Array.isArray(snap.blocked_envs) && snap.blocked_envs.length > 0) {
+      return `Tripped · ${snap.blocked_envs.join(', ')} environment blocked`
+    }
+    if (snap && typeof snap.max_actions_per_run === 'number') {
+      return `Tripped · exceeded ${snap.max_actions_per_run} actions/run`
+    }
+    return call.block_reason ? `Tripped · ${call.block_reason}` : 'Tripped · blocked by Flagsmith'
+  }
+  if (trippedKillFlag) {
+    return `Tripped · ${trippedKillFlag} switched off`
+  }
+  return 'Closed · Guarding /mcp'
 }
 
-function BreakerSwitchGraphic({ tripped }: { tripped: boolean }) {
-  return (
-    <svg
-      className={`breaker-switch-svg ${tripped ? 'tripped' : 'closed'}`}
-      viewBox="0 0 112 36"
-      width="112"
-      height="36"
-      aria-label={tripped ? 'Circuit tripped open' : 'Circuit closed'}
-    >
-      <line x1="4" y1="22" x2="28" y2="22" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
-      <line x1="84" y1="22" x2="108" y2="22" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
-      <circle cx="30" cy="22" r="4" fill="#090D13" stroke="currentColor" strokeWidth="2.2" />
-      <circle cx="82" cy="22" r="4" fill="#090D13" stroke="currentColor" strokeWidth="2.2" />
-      {tripped ? (
-        <>
-          <path d="M33.5 19.5L74 6.5" stroke="#F43F5E" strokeWidth="2.8" strokeLinecap="round" />
-          <path d="M77 12L82 15M79 8L85 9" stroke="#F59E0B" strokeWidth="1.4" strokeLinecap="round" opacity="0.85" />
-        </>
-      ) : (
-        <line x1="34" y1="22" x2="78" y2="22" stroke="#10B981" strokeWidth="2.8" strokeLinecap="round" />
-      )}
-    </svg>
-  )
-}
-
-function FlowArrow({ active, tripped }: { active: boolean; tripped: boolean }) {
-  return (
-    <div className={`circuit-arrow ${tripped ? 'tripped' : active ? 'active' : ''}`} aria-hidden="true">
-      <svg width="24" height="16" viewBox="0 0 24 16" fill="none">
-        <path
-          d="M1 8H21M21 8L15 3M21 8L15 13"
-          stroke="currentColor"
-          strokeWidth="1.75"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      </svg>
-    </div>
-  )
-}
-
-function summarizePolicyRule(call: ToolCall | null, environment?: EnvironmentSummary): string {
-  if (!call) {
-    const flags = environment?.flags ?? {}
-    const transferOff = flags.tool_transfer_funds && !flags.tool_transfer_funds.enabled
-    if (transferOff) return 'tool_transfer_funds · OFF'
-    return 'Awaiting evaluation'
+function summarizeFlagEvaluation(call: ToolCall | null, environment?: EnvironmentSummary, trippedKillFlag?: string | null): string {
+  if (call) {
+    const flag = call.matched_flag ?? `policy_${call.tool_name}`
+    const seg = call.matched_segment ? ` (${call.matched_segment})` : ''
+    return `Evaluated ${flag}${seg}`
   }
-  const snap = call.policy_snapshot_json as Record<string, unknown> | null
-  if (call.decision === 'BLOCKED_KILL_SWITCH') {
-    return `${call.matched_flag ?? `tool_${call.tool_name}`} · OFF`
+  if (trippedKillFlag) {
+    return `${trippedKillFlag} · OFF`
   }
-  if (snap && typeof snap === 'object') {
-    if (typeof snap.max_amount === 'number') {
-      return `max_amount: ${money(snap.max_amount)}`
-    }
-    if (Array.isArray(snap.blocked_envs) && snap.blocked_envs.length > 0) {
-      return `blocked_envs: [${snap.blocked_envs.join(', ')}]`
-    }
-    if (typeof snap.max_actions_per_run === 'number') {
-      return `max_actions_per_run: ${snap.max_actions_per_run}`
-    }
+  const transferDefault = parseFlagConfig<{ max_amount?: number }>(environment?.flags?.policy_transfer_funds)
+  if (transferDefault?.max_amount !== undefined) {
+    return `Edge synced · cap ${money(transferDefault.max_amount)}`
   }
-  if (call.matched_flag) {
-    const flag = environment?.flags?.[call.matched_flag]
-    const cfg = parseFlagConfig<{ max_amount?: number; blocked_envs?: string[] }>(flag)
-    if (cfg?.max_amount !== undefined) return `max_amount: ${money(cfg.max_amount)}`
-    if (cfg?.blocked_envs?.length) return `blocked_envs: [${cfg.blocked_envs.join(', ')}]`
-    return flag?.enabled ? 'enabled: true' : 'enabled: false'
-  }
-  return 'evaluated'
+  return 'Edge document synced'
 }
 
 export function CircuitFlow({
@@ -115,7 +56,6 @@ export function CircuitFlow({
   latestCall,
   lastRun,
   syncPulse,
-  toolsPulse,
   lastVisibilityChange,
 }: {
   environment?: EnvironmentSummary
@@ -127,7 +67,6 @@ export function CircuitFlow({
   toolsPulse: boolean
   lastVisibilityChange: { changes: ToolVisibilityChange[]; pulse: boolean } | null
 }) {
-  // Resolve the active call & run from SSE first, falling back to latest live run in DB
   const fallbackRun = liveRuns.find(r => r.run_id === batch?.current_run_id) ?? liveRuns[liveRuns.length - 1]
   const fallbackCalls = fallbackRun?.calls ?? []
   const activeCall = latestCall ?? (fallbackCalls.length ? fallbackCalls[fallbackCalls.length - 1] : null)
@@ -137,228 +76,344 @@ export function CircuitFlow({
     (lastRun?.source === 'live' ? lastRun : undefined) ??
     fallbackRun
 
+  // Detect any operator-tripped kill switch (excluding tool_modify_infra when its 20% rollout is the baseline default).
+  const flags = environment?.flags ?? {}
+  const infraRollout = environment?.overrides?.some(
+    o => o.feature_name === 'tool_modify_infra' && o.segment_name === 'rollout_20_pct' && o.enabled,
+  )
+  const trippedKillFlag =
+    Object.keys(flags).find(name => {
+      if (!name.startsWith('tool_')) return false
+      if (flags[name].enabled) return false
+      if (name === 'tool_modify_infra' && infraRollout) return false
+      return true
+    }) ?? null
+
+  const callBlocked = activeCall ? activeCall.decision !== 'ALLOWED' : false
+  const callAllowed = activeCall ? activeCall.decision === 'ALLOWED' : false
+  const switchOpen = callBlocked || Boolean(trippedKillFlag)
+  const batchRunning = batch?.state === 'running'
+  const batchPaused = batch?.state === 'paused'
+
+  // Trigger the 300ms Tools flash when an allowed call arrives.
+  const [toolsFlash, setToolsFlash] = useState(false)
+  const activeCallId = activeCall?.id ?? null
+
+  useEffect(() => {
+    if (!activeCallId || !callAllowed) return
+    setToolsFlash(true)
+    const timer = setTimeout(() => setToolsFlash(false), 320)
+    return () => clearTimeout(timer)
+  }, [activeCallId, callAllowed])
+
   const activeAgentId =
     matchingRun?.agent_id ??
     (activeCall?.resolved_traits_json?.agent_id as string | undefined) ??
     ''
-  const activeTaskId = matchingRun?.task_id ?? ''
   const activeRecordId = matchingRun?.record_id ?? activeCall?.arguments_json?.record_id ?? ''
-  const activeTier =
-    (activeCall?.resolved_traits_json?.account_tier as string | undefined) ??
-    matchingRun?.tier ??
-    ''
-  const activeEnv =
-    (activeCall?.resolved_traits_json?.env as string | undefined) ??
-    matchingRun?.env ??
-    ''
 
-  const toolFlags = orderedToolFlags(environment)
-  const enabledToolNamesFromFlags = toolFlags.filter(t => t.enabled).map(t => t.toolName)
+  const agentSub = activeAgentId
+    ? batchRunning && matchingRun?.status === 'running'
+      ? `${activeAgentId} · thinking…`
+      : activeRecordId
+        ? `${activeAgentId} · ${activeRecordId}`
+        : activeAgentId
+    : batchRunning
+      ? 'Starting agent session…'
+      : 'Idle · Ready'
 
-  const batchTools = batch?.active_tools && batch.active_tools.length > 0 ? batch.active_tools : null
-  const agentTools = batchTools ?? enabledToolNamesFromFlags
+  const breakerSub = formatTripReason(activeCall, trippedKillFlag)
+  const flagsmithSub = summarizeFlagEvaluation(activeCall, environment, trippedKillFlag)
+  const toolsSub = activeCall
+    ? callBlocked
+      ? 'Protected · bypassed'
+      : `Executed ${activeCall.tool_name}`
+    : 'Guarded upstream'
 
-  const removedChanges = (lastVisibilityChange?.changes ?? []).filter(c => !c.enabled)
-  const removedToolNames = removedChanges.map(c => c.tool_name)
-  const toolDroppedPulse = Boolean(lastVisibilityChange?.pulse && removedToolNames.length > 0) || toolsPulse
+  const packetLabel = activeCall
+    ? `${activeCall.tool_name}${callArgSummary(activeCall) ? ` ${callArgSummary(activeCall).split(' · ').pop()}` : ''}`
+    : ''
 
-  const isBlocked = activeCall ? activeCall.decision !== 'ALLOWED' : false
-  const isAllowed = activeCall ? activeCall.decision === 'ALLOWED' : false
-  const rolloutOverride = environment?.overrides?.find(
-    o => o.feature_name === 'tool_modify_infra' && o.segment_name === 'rollout_20_pct' && o.enabled,
-  )
+  const removedTool = (lastVisibilityChange?.changes ?? []).find(c => !c.enabled)?.tool_name
 
-  const escalationMessage =
-    activeCall?.block_reason ||
-    (activeCall?.response_json &&
-    typeof activeCall.response_json === 'object' &&
-    'fallback_message' in activeCall.response_json
-      ? String((activeCall.response_json as Record<string, unknown>).fallback_message)
-      : '')
+  // Accessible live announcement for screen readers.
+  const announcement = activeCall
+    ? callBlocked
+      ? `${activeCall.tool_name} blocked: ${breakerSub}`
+      : `${activeCall.tool_name} allowed and executed upstream`
+    : removedTool
+      ? `Kill switch tripped: ${removedTool} removed from agent`
+      : batchPaused
+        ? 'Live batch paused'
+        : 'Circuit ready and guarding /mcp'
+
+  // Wire geometry in 1080x168 viewBox: 4 stations at x=120, 400, 680, 960; main wire y=66
+  const wireTone = switchOpen ? 'var(--block)' : callAllowed ? 'var(--allow)' : 'var(--line-strong)'
+  const leftWireTone = activeCall ? (callBlocked ? 'var(--block)' : 'var(--allow)') : 'var(--line-strong)'
+  const rightWireTone = switchOpen ? 'var(--line)' : callAllowed ? 'var(--allow)' : 'var(--line-strong)'
 
   return (
-    <section className="circuit-panel" aria-label="Live Circuit Schematic">
-      <div className="circuit-nodes">
-        {/* Node 1: AI Agent */}
-        <div className={`circuit-node node-agent ${toolDroppedPulse ? 'flash-rose' : ''}`}>
-          <div className="node-kicker">
-            <span className="node-index mono">01</span>
-            <span>AI Agent</span>
-          </div>
-          <div className="node-main">
-            {activeAgentId ? (
-              <div className="node-agent-head">
-                <AgentBadge agentId={activeAgentId} />
-                {activeTaskId && <code className="muted">{activeTaskId}</code>}
-              </div>
-            ) : (
-              <span className="node-idle">Idle · Ready</span>
-            )}
-            <div className="node-tool-pills">
-              {agentTools.map(tool => (
-                <code key={tool} className="mcp-tool-pill active">
-                  {tool}
-                </code>
-              ))}
-              {removedToolNames
-                .filter(name => !agentTools.includes(name))
-                .map(name => (
-                  <code key={name} className="mcp-tool-pill removed" title="Removed via MCP tools/list_changed">
-                    {name} · removed
-                  </code>
-                ))}
-            </div>
-          </div>
-        </div>
-
-        <FlowArrow active={Boolean(activeCall)} tripped={false} />
-
-        {/* Node 2: Breaker Proxy */}
-        <div className={`circuit-node node-breaker ${isBlocked ? 'is-tripped' : isAllowed ? 'is-allowed' : ''}`}>
-          <div className="node-kicker">
-            <span className="node-index mono">02</span>
-            <span>Breaker Proxy</span>
-            <code className="muted">/mcp</code>
-          </div>
-          <div className="node-main">
-            {activeCall ? (
-              <>
-                <div className="node-call-sig">
-                  <code className="call-fn">{activeCall.tool_name}</code>
-                  <span className="mono muted">{callArgSummary(activeCall) || activeRecordId}</span>
-                </div>
-                {(activeTier || activeEnv) && (
-                  <div className="node-traits">
-                    {activeTier && <Badge tone={activeTier === 'vip' ? 'sky' : 'neutral'}>{activeTier}</Badge>}
-                    {activeEnv && <Badge tone={activeEnv === 'prod' ? 'amber' : 'neutral'}>{activeEnv}</Badge>}
-                  </div>
-                )}
-              </>
-            ) : (
-              <span className="node-idle">Waiting for MCP tool call</span>
-            )}
-            <div className="breaker-switch-wrap">
-              <BreakerSwitchGraphic tripped={isBlocked} />
-              <span className={`switch-state mono ${isBlocked ? 'rose' : isAllowed ? 'emerald' : 'muted'}`}>
-                {isBlocked ? 'TRIPPED OPEN' : isAllowed ? 'CLOSED' : 'STANDBY'}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        <FlowArrow active={Boolean(activeCall)} tripped={isBlocked} />
-
-        {/* Node 3: Flagsmith Engine */}
-        <div className={`circuit-node node-flagsmith ${syncPulse ? 'flash-sky' : ''}`}>
-          <div className="node-kicker">
-            <span className="node-index mono">03</span>
-            <span>Flagsmith Engine</span>
-            <span className={`engine-pulse ${syncPulse ? 'active' : ''}`} aria-hidden="true" />
-          </div>
-          <div className="node-main">
-            {activeCall ? (
-              <>
-                <div className="node-flag-match">
-                  <code className="flag-name">{activeCall.matched_flag ?? '—'}</code>
-                  <Badge tone={activeCall.matched_segment ? 'sky' : 'neutral'}>
-                    {activeCall.matched_segment ?? 'default'}
-                  </Badge>
-                </div>
-                <p className="node-rule-detail mono">{summarizePolicyRule(activeCall, environment)}</p>
-              </>
-            ) : (
-              <>
-                <span className="node-idle">Edge Document Synced</span>
-                <p className="node-rule-detail mono">{summarizePolicyRule(null, environment)}</p>
-              </>
-            )}
-          </div>
-        </div>
-
-        <FlowArrow active={isAllowed} tripped={isBlocked} />
-
-        {/* Node 4: Real Tools */}
-        <div className={`circuit-node node-upstream ${isBlocked ? 'is-bypassed' : isAllowed ? 'is-executed' : ''}`}>
-          <div className="node-kicker">
-            <span className="node-index mono">04</span>
-            <span>Real Tools</span>
-            <code className="muted">upstream</code>
-          </div>
-          <div className="node-main">
-            {activeCall ? (
-              isBlocked ? (
-                <>
-                  <Badge tone="red">PROTECTED · BYPASSED</Badge>
-                  <p className="node-outcome-sub">Blocked before upstream execution</p>
-                </>
-              ) : (
-                <>
-                  <Badge tone="green">EXECUTED</Badge>
-                  <p className="node-outcome-sub mono">
-                    {activeCall.tool_name} ({activeRecordId || 'ok'})
-                  </p>
-                </>
-              )
-            ) : (
-              <>
-                <Badge tone="neutral">STANDBY</Badge>
-                <p className="node-outcome-sub">Guarded by Breaker gateway</p>
-              </>
-            )}
-          </div>
-        </div>
+    <section className="surface-panel circuit-hero" aria-label="Live circuit breaker">
+      <div className="sr-only" aria-live="polite" role="status">
+        {announcement}
       </div>
 
-      {/* Amber Escalation Return Arrow when a call is blocked */}
-      {isBlocked && activeCall && (
-        <div className="escalation-return" role="status">
-          <div className="escalation-arrow">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path
-                d="M13 4v5a2 2 0 0 1-2 2H3m0 0l3-3m-3 3l3 3"
-                stroke="currentColor"
-                strokeWidth="1.6"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+      <svg
+        className="circuit-svg"
+        viewBox="0 0 1080 184"
+        role="img"
+        aria-label="Circuit diagram from Agent through Breaker and Flagsmith to Tools"
+      >
+        {/* Main horizontal wire segments */}
+        {/* Agent (120) -> Breaker left terminal (368) */}
+        <line
+          x1="136"
+          y1="64"
+          x2="366"
+          y2="64"
+          stroke={leftWireTone}
+          strokeWidth="2"
+          strokeLinecap="round"
+          className="wire-seg"
+        />
+
+        {/* Breaker right terminal (434) -> Flagsmith (680) */}
+        <line
+          x1="434"
+          y1="64"
+          x2="664"
+          y2="64"
+          stroke={rightWireTone}
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeDasharray={switchOpen ? '5 6' : undefined}
+          className="wire-seg"
+        />
+
+        {/* Flagsmith (680) -> Tools (960) */}
+        <line
+          x1="696"
+          y1="64"
+          x2="944"
+          y2="64"
+          stroke={rightWireTone}
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeDasharray={switchOpen ? '5 6' : undefined}
+          className="wire-seg"
+        />
+
+        {/* Policy signal link from Flagsmith down and over to Breaker switch */}
+        <path
+          d="M 680 80 L 680 106 L 400 106 L 400 84"
+          fill="none"
+          stroke={syncPulse ? 'var(--text)' : 'var(--line)'}
+          strokeWidth="1.25"
+          strokeDasharray="3 4"
+          className="wire-seg"
+        />
+
+        {/* Escalation return path from Breaker back to Agent when blocked */}
+        {callBlocked && activeCall && (
+          <g className="escalation-path">
+            <path
+              d="M 372 78 C 330 112, 180 112, 134 78"
+              fill="none"
+              stroke="var(--hold)"
+              strokeWidth="1.75"
+              strokeDasharray="4 4"
+            />
+            <polygon points="130,74 140,76 135,84" fill="var(--hold)" />
+            <g transform="translate(252, 114)">
+              <rect
+                x="-76"
+                y="-11"
+                width="152"
+                height="22"
+                rx="11"
+                fill="#111317"
+                stroke="rgba(245, 181, 71, 0.35)"
+                strokeWidth="1"
               />
-            </svg>
-            <span className="mono">ESCALATED → AI AGENT</span>
-          </div>
-          <Decision
-            value={activeCall.decision}
-            matchedFlag={activeCall.matched_flag}
-            toolName={activeCall.tool_name}
-            response={activeCall.response_json}
-            blockReason={activeCall.block_reason}
-          />
-          <span className="escalation-reason">
-            {escalationMessage || 'Policy block guidance returned to agent.'}
-          </span>
-        </div>
-      )}
-
-      {/* Live Circuit Switches Strip */}
-      <div className="circuit-switches" aria-label="Flagsmith tool circuit switches">
-        <span className="switches-label">Tool Circuits</span>
-        <div className="switches-list">
-          {toolFlags.map(({ flagName, toolName, enabled }) => {
-            const isInfraRollout = flagName === 'tool_modify_infra' && rolloutOverride
-            const changedNow = lastVisibilityChange?.pulse &&
-              lastVisibilityChange.changes.some(c => c.flag_name === flagName)
-            return (
-              <div
-                key={flagName}
-                className={`circuit-switch-pill ${enabled ? 'on' : 'off'} ${changedNow ? 'flash' : ''}`}
+              <text
+                x="0"
+                y="4"
+                textAnchor="middle"
+                fill="var(--hold)"
+                fontSize="11"
+                fontWeight="600"
+                fontFamily="var(--font-sans)"
               >
-                <span className="switch-dot" aria-hidden="true" />
-                <code>{toolName}</code>
-                {isInfraRollout && <span className="rollout-tag">20%</span>}
-                <span className="switch-badge mono">{enabled ? 'ON' : 'TRIPPED OFF'}</span>
-              </div>
-            )
-          })}
-        </div>
-      </div>
+                Escalated to human
+              </text>
+            </g>
+          </g>
+        )}
+
+        {/* Animated call packet (keyed on activeCall.id so every call animates cleanly) */}
+        {activeCall && packetLabel && (
+          <g
+            key={activeCall.id}
+            className={`call-packet ${callBlocked ? 'is-blocked' : 'is-allowed'}`}
+          >
+            <rect
+              x="-72"
+              y="-13"
+              width="144"
+              height="24"
+              rx="12"
+              fill="#171A1F"
+              stroke={callBlocked ? 'var(--block)' : 'var(--allow)'}
+              strokeWidth="1.25"
+            />
+            <circle
+              cx="-58"
+              cy="-1"
+              r="3"
+              fill={callBlocked ? 'var(--block)' : 'var(--allow)'}
+            />
+            <text
+              x="6"
+              y="3"
+              textAnchor="middle"
+              fill="var(--text)"
+              fontSize="11"
+              fontFamily="var(--font-mono)"
+            >
+              {packetLabel.length > 20 ? `${packetLabel.slice(0, 19)}…` : packetLabel}
+            </text>
+          </g>
+        )}
+
+        {/* Station 1: Agent */}
+        <g transform="translate(120, 64)">
+          <circle
+            r="14"
+            fill="var(--panel)"
+            stroke={batchRunning ? 'var(--text)' : 'var(--line-strong)'}
+            strokeWidth="1.75"
+          />
+          <circle
+            r="4"
+            fill={batchRunning ? 'var(--allow)' : batchPaused ? 'var(--hold)' : 'var(--text-3)'}
+          />
+        </g>
+
+        {/* Station 2: Breaker mechanical switch */}
+        <g transform="translate(400, 64)">
+          {/* Left pivot terminal */}
+          <circle
+            cx="-34"
+            cy="0"
+            r="5"
+            fill="var(--panel)"
+            stroke={wireTone}
+            strokeWidth="2"
+          />
+          {/* Right contact terminal */}
+          <circle
+            cx="34"
+            cy="0"
+            r="5"
+            fill="var(--panel)"
+            stroke={switchOpen ? 'var(--line-strong)' : wireTone}
+            strokeWidth="2"
+          />
+          {/* Pivoting blade lever — rotates -35deg open around left pivot terminal */}
+          <g transform="translate(-34, 0)">
+            <g className={`switch-lever ${switchOpen ? 'is-open' : 'is-closed'}`}>
+              <line
+                x1="0"
+                y1="0"
+                x2="68"
+                y2="0"
+                stroke={switchOpen ? 'var(--block)' : 'var(--allow)'}
+                strokeWidth="3.2"
+                strokeLinecap="round"
+              />
+            </g>
+          </g>
+        </g>
+
+        {/* Station 3: Flagsmith */}
+        <g transform="translate(680, 64)">
+          <circle
+            r="14"
+            fill="var(--panel)"
+            stroke={syncPulse ? 'var(--text)' : 'var(--line-strong)'}
+            strokeWidth="1.75"
+          />
+          <circle
+            r="4"
+            fill={trippedKillFlag ? 'var(--block)' : 'var(--allow)'}
+          />
+        </g>
+
+        {/* Station 4: Tools */}
+        <g transform="translate(960, 64)">
+          <circle
+            r="14"
+            fill={toolsFlash ? 'var(--allow-bg)' : 'var(--panel)'}
+            stroke={
+              toolsFlash
+                ? 'var(--allow)'
+                : callBlocked
+                  ? 'var(--line)'
+                  : callAllowed
+                    ? 'var(--allow)'
+                    : 'var(--line-strong)'
+            }
+            strokeWidth="1.75"
+            className="wire-seg"
+          />
+          <circle
+            r="4"
+            fill={callAllowed ? 'var(--allow)' : 'var(--text-3)'}
+          />
+        </g>
+
+        {/* Station labels + one-line live state underneath */}
+        {[
+          { x: 120, title: 'Agent', sub: agentSub, tone: 'var(--text-2)' },
+          {
+            x: 400,
+            title: 'Breaker',
+            sub: breakerSub,
+            tone: switchOpen ? 'var(--block)' : 'var(--text-2)',
+          },
+          { x: 680, title: 'Flagsmith', sub: flagsmithSub, tone: 'var(--text-2)' },
+          {
+            x: 960,
+            title: 'Tools',
+            sub: toolsSub,
+            tone: callAllowed ? 'var(--allow)' : 'var(--text-2)',
+          },
+        ].map(station => (
+          <g key={station.title} transform={`translate(${station.x}, 144)`}>
+            <text
+              x="0"
+              y="0"
+              textAnchor="middle"
+              fill="var(--text)"
+              fontSize="14"
+              fontWeight="600"
+              fontFamily="var(--font-sans)"
+            >
+              {station.title}
+            </text>
+            <text
+              x="0"
+              y="20"
+              textAnchor="middle"
+              fill={station.tone}
+              fontSize="12"
+              fontFamily="var(--font-sans)"
+            >
+              {station.sub.length > 34 ? `${station.sub.slice(0, 33)}…` : station.sub}
+            </text>
+          </g>
+        ))}
+      </svg>
     </section>
   )
 }
