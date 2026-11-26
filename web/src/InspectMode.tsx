@@ -23,7 +23,7 @@ import {
   Time,
 } from './ui'
 
-export type Pending = 'draft' | 'apply' | 'revert' | 'reset' | 'batch' | null
+export type Pending = 'draft' | 'apply' | 'revert' | 'reset' | 'batch' | 'experiment-run' | 'experiment-promote' | null
 export type Feedback = {
   message: string
   tone: 'green' | 'amber' | 'red'

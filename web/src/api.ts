@@ -99,6 +99,84 @@ export type BatchStatus = {
   error: string
 }
 
+export type ExperimentVariantName = 'control' | 'strict' | 'balanced'
+
+export type ExperimentVariantPolicy = {
+  variant_name: ExperimentVariantName
+  max_amount?: number
+  blocked_envs?: string[]
+  fallback_message: string
+  max_actions_per_run?: number
+}
+
+export type ExperimentRunStatus = {
+  state: 'idle' | 'running' | 'completed' | 'stopped' | 'error'
+  completed: number
+  total: number
+  error?: string
+}
+
+export type VariantMetrics = {
+  variant_name: ExperimentVariantName
+  configured_split_pct: number
+  actual_split_pct: number
+  policy: ExperimentVariantPolicy
+  runs: number
+  calls: number
+  transfer_calls: number
+  allowed_count: number
+  blocked_count: number
+  escalated_count: number
+  allowed_rate: number
+  blocked_rate: number
+  escalated_rate: number
+  completed_tasks: number
+  task_completion_rate: number
+  dollars_allowed: number
+  dollars_blocked: number
+  false_positives: number
+  routine_blocked: number
+}
+
+export type ExperimentDryRunVariant = {
+  variant_name: ExperimentVariantName
+  percentage_allocation: number
+  policy: ExperimentVariantPolicy
+  blocked_count: number
+  cancelled_followups_count: number
+  preserved_count: number
+  vip_regressions: number
+  safe_tools_blocked: number
+  dollar_exposure_prevented: number
+  passes_safety_guard: boolean
+  guard_checks: GuardCheck[]
+  summary_line: string
+}
+
+export type ExperimentDryRunComparison = {
+  variants: ExperimentDryRunVariant[]
+  recommended_variant?: ExperimentVariantName
+}
+
+export type ExperimentOverview = {
+  flag_name: 'experiment_transfer_policy'
+  enabled: boolean
+  traffic_mode: 'synthetic'
+  traffic_label: string
+  run_status: ExperimentRunStatus
+  total_experiment_runs: number
+  variants: VariantMetrics[]
+  offline_comparison: ExperimentDryRunComparison
+  recommended_winner: ExperimentVariantName | ''
+  recommendation_reason: string
+}
+
+export type ExperimentEvent = {
+  type: 'experiment_progress' | 'experiment_updated'
+  experiment_status: ExperimentRunStatus
+  deployment_id?: number
+}
+
 export type ToolVisibilityChange = {
   tool_name: string
   enabled: boolean

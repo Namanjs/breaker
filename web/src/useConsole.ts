@@ -4,6 +4,9 @@ import {
   type AgentRun,
   type BatchStatus,
   type EnvironmentSummary,
+  type ExperimentEvent,
+  type ExperimentOverview,
+  type ExperimentRunStatus,
   type PolicyDeployment,
   type RunWithCalls,
   type StreamEvent,
@@ -25,6 +28,7 @@ function useResource<T>(path: string) {
       if (!controller.signal.aborted) {
         setData(result)
         setError('')
+        return result
       }
     } catch (cause) {
       if (!controller.signal.aborted) setError((cause as Error).message)
@@ -45,11 +49,30 @@ export function useConsole(onReset: () => void) {
   const environment = useResource<EnvironmentSummary>('/flagsmith/state')
   const traces = useResource<RunWithCalls[]>('/traces')
   const deployments = useResource<PolicyDeployment[]>('/deployments')
+  const experiments = useResource<ExperimentOverview>('/experiments')
   const batch = useResource<BatchStatus>('/demo/status')
   const { refresh: refreshEnvironment } = environment
   const { refresh: refreshTraces } = traces
   const { refresh: refreshDeployments } = deployments
   const { refresh: refreshBatch, receive: receiveBatch } = batch
+
+  const { refresh: fetchExperiments } = experiments
+  const [experimentStatus, setExperimentStatus] = useState<ExperimentRunStatus>()
+  const experimentStatusVersion = useRef(0)
+
+  const receiveExperimentStatus = useCallback((status: ExperimentRunStatus) => {
+    experimentStatusVersion.current++
+    setExperimentStatus(status)
+  }, [])
+
+  const refreshExperiments = useCallback(async () => {
+    const version = experimentStatusVersion.current
+    const result = await fetchExperiments()
+    // A response can arrive after newer SSE progress.
+    if (result && version === experimentStatusVersion.current) {
+      setExperimentStatus(result.run_status)
+    }
+  }, [fetchExperiments])
 
   const [connected, setConnected] = useState(false)
   const [sync, setSync] = useState({ timestamp: '', pulse: false })
@@ -66,7 +89,8 @@ export function useConsole(onReset: () => void) {
     refreshTraces(),
     refreshDeployments(),
     refreshBatch(),
-  ]), [refreshEnvironment, refreshTraces, refreshDeployments, refreshBatch])
+    refreshExperiments(),
+  ]), [refreshEnvironment, refreshTraces, refreshDeployments, refreshBatch, refreshExperiments])
 
   useEffect(() => {
     void refresh()
@@ -74,6 +98,7 @@ export function useConsole(onReset: () => void) {
     let syncTimer: ReturnType<typeof setTimeout>
     let toolsTimer: ReturnType<typeof setTimeout>
     let visibilityTimer: ReturnType<typeof setTimeout>
+    let experimentTimer: ReturnType<typeof setTimeout> | undefined
     let wasConnected = false
     let previousTools: string[] = []
 
@@ -94,6 +119,23 @@ export function useConsole(onReset: () => void) {
     function receive(event: Event) {
       const payload = JSON.parse((event as MessageEvent<string>).data) as StreamEvent
       switch (event.type) {
+        case 'experiment_progress':
+        case 'experiment_updated': {
+          const { experiment_status } = payload as StreamEvent & ExperimentEvent
+          receiveExperimentStatus(experiment_status)
+          if (event.type === 'experiment_updated') {
+            clearTimeout(experimentTimer)
+            experimentTimer = undefined
+            void refreshExperiments()
+          } else if (experimentTimer === undefined) {
+            experimentTimer = setTimeout(() => {
+              experimentTimer = undefined
+              void refreshExperiments()
+            }, 500)
+          }
+          break
+        }
+
         case 'flagsmith_sync':
         case 'tools_list_changed':
           setSync(last => ({ timestamp: payload.updated_at || last.timestamp, pulse: true }))
@@ -111,6 +153,7 @@ export function useConsole(onReset: () => void) {
             }
           }
           void refreshEnvironment()
+          if (event.type === 'flagsmith_sync') void refreshExperiments()
           break
 
         case 'tool_call':
@@ -142,12 +185,15 @@ export function useConsole(onReset: () => void) {
 
         case 'policy_applied':
         case 'policy_reverted':
+          void refreshExperiments()
           void refreshDeployments()
           void refreshEnvironment()
           void refreshTraces()
           break
 
         case 'demo_reset':
+          clearTimeout(experimentTimer)
+          experimentTimer = undefined
           setLatestCall(null)
           setLastRun(null)
           setLastVisibilityChange(null)
@@ -167,6 +213,8 @@ export function useConsole(onReset: () => void) {
       'policy_applied',
       'policy_reverted',
       'demo_reset',
+      'experiment_progress',
+      'experiment_updated',
     ]) {
       stream.addEventListener(type, receive)
     }
@@ -176,14 +224,20 @@ export function useConsole(onReset: () => void) {
       clearTimeout(syncTimer)
       clearTimeout(toolsTimer)
       clearTimeout(visibilityTimer)
+      clearTimeout(experimentTimer)
     }
-  }, [onReset, receiveBatch, refresh, refreshDeployments, refreshEnvironment, refreshTraces])
+  }, [
+    onReset, receiveBatch, receiveExperimentStatus, refresh, refreshDeployments,
+    refreshEnvironment, refreshExperiments, refreshTraces,
+  ])
 
   return {
     environment,
     traces,
     deployments,
     batch,
+    experiments: { ...experiments, refresh: refreshExperiments },
+    experimentStatus,
     connected,
     sync,
     toolsPulse,

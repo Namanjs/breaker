@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react'
 import type { BatchStatus, EnvironmentSummary } from './api'
 import { BreakerLogo, Time } from './ui'
 
-export type ConsoleMode = 'inspect' | 'live'
+export type ConsoleMode = 'inspect' | 'live' | 'experiments'
 
 export function Header({
   mode,
@@ -11,6 +11,7 @@ export function Header({
   connected,
   sync,
   batch,
+  experimentRunning,
   busy,
   refresh,
   reset,
@@ -21,6 +22,7 @@ export function Header({
   connected: boolean
   sync: { timestamp: string; pulse: boolean }
   batch?: BatchStatus
+  experimentRunning: boolean
   busy: boolean
   refresh: () => void
   reset: (flagsmith: boolean) => void
@@ -83,6 +85,17 @@ export function Header({
               className={`live-indicator ${batch?.state === 'paused' ? 'paused' : 'running'}`}
               aria-label={`Batch ${batch?.state}`}
             />
+          )}
+        </button>
+        <button
+          type="button"
+          className="mode-tab"
+          aria-pressed={mode === 'experiments'}
+          onClick={() => onMode('experiments')}
+        >
+          <span>Experiments</span>
+          {experimentRunning && (
+            <span className="live-indicator running" role="img" aria-label="Experiment running" />
           )}
         </button>
       </nav>

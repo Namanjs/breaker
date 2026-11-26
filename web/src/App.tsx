@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState } from 'react'
-import { post, type DraftResponse } from './api'
+import { post, type ApplyResult, type DraftResponse, type ExperimentVariantName } from './api'
+import { ExperimentsMode } from './ExperimentsMode'
 import { Header, type ConsoleMode } from './Header'
 import { ActionFeedback, InspectMode, type Feedback, type Incident, type Pending } from './InspectMode'
 import { LiveCircuitMode, type BatchAction } from './LiveCircuitMode'
@@ -34,6 +35,8 @@ export function App() {
     traces,
     deployments,
     batch,
+    experiments,
+    experimentStatus,
     connected,
     sync,
     toolsPulse,
@@ -132,6 +135,30 @@ export function App() {
       void environment.refresh()
       void deployments.refresh()
       void traces.refresh()
+      void experiments.refresh()
+    })
+  }
+
+  function runExperiment() {
+    void act('experiment-run', async () => {
+      await post('/experiments/run')
+      await Promise.all([environment.refresh(), deployments.refresh(), experiments.refresh()])
+    })
+  }
+
+  function promoteExperiment(variantName: ExperimentVariantName) {
+    void act('experiment-promote', async () => {
+      const { apply_result } = await post<{ apply_result: ApplyResult }>('/experiments/promote', {
+        variant_name: variantName,
+      })
+      if (!apply_result.synced) {
+        setFeedback({
+          action: 'experiment-promote',
+          tone: 'amber',
+          message: 'Promotion published. Awaiting Flagsmith Edge sync.',
+        })
+      }
+      await Promise.all([environment.refresh(), deployments.refresh(), experiments.refresh()])
     })
   }
 
@@ -165,6 +192,7 @@ export function App() {
         connected={connected}
         sync={sync}
         batch={batch.data}
+        experimentRunning={experimentStatus?.state === 'running'}
         busy={busy}
         refresh={() => {
           void refresh()
@@ -209,7 +237,7 @@ export function App() {
           onRevert={id => revertDeployment(id, false)}
           onRevertAutoApplied={id => revertDeployment(id, true)}
         />
-      ) : (
+      ) : mode === 'live' ? (
         <LiveCircuitMode
           environment={environment.data}
           runs={traces.data}
@@ -223,6 +251,21 @@ export function App() {
           lastRun={lastRun}
           lastVisibilityChange={lastVisibilityChange}
           onBatch={controlBatch}
+        />
+      ) : (
+        <ExperimentsMode
+          overview={experiments.data}
+          status={experimentStatus}
+          error={experiments.error}
+          runs={traces.data}
+          deployments={deployments.data}
+          environment={environment.data}
+          busy={busy}
+          starting={pending === 'experiment-run'}
+          feedback={feedback?.action.startsWith('experiment-') || feedback?.action === 'revert' || feedback?.action === 'reset' ? feedback : null}
+          onRun={runExperiment}
+          onPromote={promoteExperiment}
+          onRevert={revertDeployment}
         />
       )}
     </div>
