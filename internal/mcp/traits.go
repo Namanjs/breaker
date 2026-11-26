@@ -50,6 +50,10 @@ func callContextFromHeaders(headers http.Header) CallContext {
 	return meta
 }
 
+func (meta CallContext) inTransferExperiment() bool {
+	return meta.ExtraTraits[flagsmith.ExperimentCohortTrait] == flagsmith.ExperimentTransferCohort
+}
+
 type TraitResolver interface {
 	Resolve(ctx context.Context, meta CallContext, toolName string, args map[string]any) (map[string]any, error)
 }

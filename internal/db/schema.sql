@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS ops_records (
 
 CREATE TABLE IF NOT EXISTS agent_runs (
     run_id TEXT PRIMARY KEY,
-    source TEXT NOT NULL CHECK (source IN ('seeded','live')),
+    source TEXT NOT NULL,
     agent_id TEXT NOT NULL DEFAULT 'finance-bot',
     env TEXT NOT NULL DEFAULT 'prod',
     record_id TEXT NOT NULL DEFAULT '',
@@ -47,6 +47,18 @@ ALTER TABLE agent_runs
     ADD COLUMN IF NOT EXISTS agent_id TEXT NOT NULL DEFAULT 'finance-bot',
     ADD COLUMN IF NOT EXISTS env TEXT NOT NULL DEFAULT 'prod';
 
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'agent_runs'::regclass AND conname = 'agent_runs_source_valid'
+    ) THEN
+        ALTER TABLE agent_runs DROP CONSTRAINT IF EXISTS agent_runs_source_check;
+        ALTER TABLE agent_runs ADD CONSTRAINT agent_runs_source_valid
+            CHECK (source IN ('seeded','live','experiment'));
+    END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS tool_calls (
     id BIGSERIAL PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES agent_runs(run_id) ON DELETE CASCADE,
@@ -62,6 +74,8 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     response_json JSONB NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS experiment_variant TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_tool_calls_run_step ON tool_calls(run_id, step_index);
 

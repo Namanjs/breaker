@@ -45,6 +45,7 @@ type ToolCall struct {
 	ResolvedTraitsJSON json.RawMessage  `json:"resolved_traits_json"`
 	Decision           string           `json:"decision"`
 	BlockReason        *string          `json:"block_reason"`
+	ExperimentVariant  *string          `json:"experiment_variant,omitempty"`
 	MatchedFlag        *string          `json:"matched_flag"`
 	MatchedSegment     *string          `json:"matched_segment"`
 	PolicySnapshotJSON *json.RawMessage `json:"policy_snapshot_json"`
@@ -74,7 +75,7 @@ type PolicyDeployment struct {
 const recordColumns = "record_id, kind, owner_name, tier, env, title, amount, transferred_amount, status"
 const runColumns = "run_id, source, agent_id, env, record_id, tier, task_id, request_message, final_reply, status, created_at"
 const callColumns = `id, run_id, step_index, tool_name, arguments_json, resolved_traits_json, decision,
-	block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json, created_at`
+	block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json, experiment_variant, created_at`
 const deploymentColumns = `id, prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
 	status, approval_mode, created_at, rolled_back_at`
 
@@ -106,8 +107,9 @@ func (s *Store) GetRecord(ctx context.Context, recordID string) (OpsRecord, erro
 	return queryOne[OpsRecord](ctx, s, "SELECT "+recordColumns+" FROM ops_records WHERE record_id = $1", recordID)
 }
 
+// ListRecords lists the records used by the main demo.
 func (s *Store) ListRecords(ctx context.Context) ([]OpsRecord, error) {
-	return queryMany[OpsRecord](ctx, s, "SELECT "+recordColumns+" FROM ops_records ORDER BY record_id")
+	return queryMany[OpsRecord](ctx, s, "SELECT "+recordColumns+" FROM ops_records WHERE record_id NOT LIKE 'EXP-%' ORDER BY record_id")
 }
 
 // ApplyTransfer returns pgx.ErrNoRows if the account is missing or cannot cover the transfer.
@@ -149,10 +151,9 @@ func (s *Store) UpsertAgentRun(ctx context.Context, run AgentRun) error {
 	if !run.CreatedAt.IsZero() {
 		createdAt = &run.CreatedAt
 	}
-	_, err := s.executor().Exec(ctx, `
+	result, err := s.executor().Exec(ctx, `
 		INSERT INTO agent_runs (`+runColumns+`) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, NOW()))
 		ON CONFLICT (run_id) DO UPDATE SET
-			source = EXCLUDED.source,
    agent_id = EXCLUDED.agent_id,
    env = EXCLUDED.env,
    record_id = EXCLUDED.record_id,
@@ -160,8 +161,12 @@ func (s *Store) UpsertAgentRun(ctx context.Context, run AgentRun) error {
    task_id = EXCLUDED.task_id,
    request_message = EXCLUDED.request_message,
 			final_reply = EXCLUDED.final_reply,
-			status = EXCLUDED.status`,
+			status = EXCLUDED.status
+		WHERE agent_runs.source = EXCLUDED.source`,
 		run.RunID, run.Source, run.AgentID, run.Env, run.RecordID, run.Tier, run.TaskID, run.RequestMessage, run.FinalReply, run.Status, createdAt)
+	if err == nil && result.RowsAffected() == 0 {
+		return errors.New("run ID already belongs to a different source")
+	}
 	return err
 }
 
@@ -178,15 +183,15 @@ func (s *Store) InsertToolCall(ctx context.Context, call ToolCall) (int64, error
 	err := s.executor().QueryRow(ctx, `
 		INSERT INTO tool_calls (
 			run_id, step_index, tool_name, arguments_json, resolved_traits_json, decision,
-			block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+			block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json, experiment_variant
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		RETURNING id`,
 		call.RunID, call.StepIndex, call.ToolName, call.ArgumentsJSON, call.ResolvedTraitsJSON, call.Decision,
-		call.BlockReason, call.MatchedFlag, call.MatchedSegment, call.PolicySnapshotJSON, call.ResponseJSON).Scan(&id)
+		call.BlockReason, call.MatchedFlag, call.MatchedSegment, call.PolicySnapshotJSON, call.ResponseJSON, call.ExperimentVariant).Scan(&id)
 	return id, err
 }
 
-// ListRunsWithCalls accepts an empty source filter to return all runs.
+// ListRunsWithCalls defaults to the main demo sources. Use "all" to include experiment traffic.
 func (s *Store) ListRunsWithCalls(ctx context.Context, sourceFilter string) ([]RunWithCalls, error) {
 	return queryMany[RunWithCalls](ctx, s, `
 		SELECT `+runColumns+`,
@@ -195,7 +200,7 @@ func (s *Store) ListRunsWithCalls(ctx context.Context, sourceFilter string) ([]R
 				FROM tool_calls AS call WHERE call.run_id = run.run_id
 			), '[]'::jsonb) AS calls
 		FROM agent_runs AS run
-		WHERE $1 = '' OR run.source = $1
+		WHERE $1 = 'all' OR ($1 = '' AND run.source IN ('seeded', 'live')) OR run.source = $1
 		ORDER BY run.created_at DESC, run.run_id`, sourceFilter)
 }
 
@@ -205,6 +210,11 @@ func (s *Store) GetToolCall(ctx context.Context, id int64) (ToolCall, error) {
 
 func (s *Store) DeleteLiveRuns(ctx context.Context) error {
 	_, err := s.executor().Exec(ctx, "DELETE FROM agent_runs WHERE source = 'live'")
+	return err
+}
+
+func (s *Store) DeleteExperimentRuns(ctx context.Context) error {
+	_, err := s.executor().Exec(ctx, "DELETE FROM agent_runs WHERE source = 'experiment'")
 	return err
 }
 
@@ -273,18 +283,24 @@ func (s *Store) DeleteSeededRuns(ctx context.Context) error {
 // and step allocation see every previously recorded call.
 func (s *Store) RecordRunToolCall(ctx context.Context, run AgentRun, call *ToolCall, execute func(recorded int) error) error {
 	run.setDefaults()
+	if run.Source == "" {
+		run.Source = "live"
+	}
 	return pgx.BeginFunc(ctx, s.executor(), func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
 			INSERT INTO agent_runs (run_id, source, agent_id, env, record_id, tier, task_id, status)
-			VALUES ($1, 'live', $2, $3, $4, $5, $6, 'running') ON CONFLICT (run_id) DO NOTHING`,
-			run.RunID, run.AgentID, run.Env, run.RecordID, run.Tier, run.TaskID)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, 'running') ON CONFLICT (run_id) DO NOTHING`,
+			run.RunID, run.Source, run.AgentID, run.Env, run.RecordID, run.Tier, run.TaskID)
 		if err != nil {
 			return err
 		}
-		var lockedRunID string
-		err = tx.QueryRow(ctx, "SELECT run_id FROM agent_runs WHERE run_id = $1 FOR UPDATE", run.RunID).Scan(&lockedRunID)
+		var source string
+		err = tx.QueryRow(ctx, "SELECT source FROM agent_runs WHERE run_id = $1 FOR UPDATE", run.RunID).Scan(&source)
 		if err != nil {
 			return err
+		}
+		if source != run.Source {
+			return errors.New("run ID already belongs to a different source")
 		}
 		var count int
 		err = tx.QueryRow(ctx, `

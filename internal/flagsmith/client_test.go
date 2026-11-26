@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,7 +36,7 @@ func TestFetchEnvironmentDocument(t *testing.T) {
 		t.Fatal("raw environment document was not preserved")
 	}
 	if doc.ID != 17 || doc.Project.ID != 23 || doc.APIKey != "fixture-environment-key" ||
-		doc.UpdatedAt != "2026-11-25T10:00:00Z" || len(doc.Project.Segments) != 4 || len(doc.FeatureStates) != 8 {
+		doc.UpdatedAt != "2026-11-25T10:00:00Z" || len(doc.Project.Segments) != 4 || len(doc.FeatureStates) != 9 {
 		t.Fatalf("incorrect environment document: %+v", doc.Summary())
 	}
 	if summary := doc.Summary(); len(summary.Overrides) != 2 || summary.Flags[infraTool].Enabled {
@@ -233,7 +234,7 @@ func TestEnsureBaselineSchema(t *testing.T) {
 	writes := fake.writes
 	rules := fake.rules
 	fake.mu.Unlock()
-	if len(summary.Flags) != 8 || len(summary.Segments) != 4 || len(summary.Overrides) != 2 || writes == 0 {
+	if len(summary.Flags) != 9 || len(summary.Segments) != 4 || len(summary.Overrides) != 2 || writes == 0 {
 		t.Fatalf("incorrect baseline: %+v", summary)
 	}
 	for name, want := range map[string]testCondition{
@@ -252,6 +253,40 @@ func TestEnsureBaselineSchema(t *testing.T) {
 	defer fake.mu.Unlock()
 	if second.UpdatedAt != summary.UpdatedAt || fake.writes != writes {
 		t.Fatalf("second setup wrote to Management API: before %d, after %d", writes, fake.writes)
+	}
+}
+
+func TestExperimentToggleKeepsAllocations(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		versioned bool
+	}{{"versioned", true}, {"legacy", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, client := newManagementFixture(t, tc.versioned)
+			baseline, err := client.EnsureBaselineSchema(t.Context())
+			requireOK(t, err)
+			if !baselineExperimentSplit(baseline.ExperimentVariants) {
+				t.Fatalf("baseline split: %+v", baseline.ExperimentVariants)
+			}
+			off, err := client.ApplyOps(t.Context(), []PolicyOp{{Type: SetEnvironmentDefault, FeatureName: ExperimentTransferFlag}})
+			requireOK(t, err)
+			if !off.Synced || off.Summary.Flags[ExperimentTransferFlag].Enabled ||
+				!reflect.DeepEqual(off.Summary.ExperimentVariants, baseline.ExperimentVariants) ||
+				len(off.BeforeOps) != 1 || !off.BeforeOps[0].Enabled {
+				t.Fatalf("toggle off or snapshot lost the experiment configuration: %+v", off)
+			}
+			on, err := client.RevertOps(t.Context(), off.BeforeOps)
+			requireOK(t, err)
+			if !on.Synced || !on.Summary.Flags[ExperimentTransferFlag].Enabled ||
+				!reflect.DeepEqual(on.Summary.ExperimentVariants, baseline.ExperimentVariants) {
+				t.Fatalf("toggle on lost the experiment configuration: %+v", on)
+			}
+			second, err := client.EnsureBaselineSchema(t.Context())
+			requireOK(t, err)
+			if second.UpdatedAt != on.Summary.UpdatedAt {
+				t.Fatal("setup rewrote the already configured experiment")
+			}
+		})
 	}
 }
 
@@ -313,7 +348,7 @@ func TestVerifyLive(t *testing.T) {
 	policy, err := report.OfflineEvaluation.Flags[transferPolicy].ToolPolicy()
 	requireOK(t, err)
 	if report.ProjectID != 23 || report.EnvironmentID != 17 || report.EnvironmentAPIKey != "fixture-environment-key" ||
-		report.FlagCount != 8 || report.SegmentCount != 4 || report.ManagementFeatureCount != 8 ||
+		report.FlagCount != 9 || report.SegmentCount != 4 || report.ManagementFeatureCount != 9 ||
 		report.ManagementSegmentCount != 4 || policy.MaxAmount == nil || *policy.MaxAmount != 250 ||
 		!slices.Contains(report.OfflineEvaluation.MatchedSegments, vipSegment) || !report.EdgeEvaluation.Flags[transferTool].Enabled {
 		t.Fatalf("unexpected report: %+v", report)
@@ -342,6 +377,7 @@ type managementFixture struct {
 	writes    int
 	versioned bool
 	features  []Feature
+	options   map[int][]managementOption
 	segments  []Segment
 	rules     map[string]testCondition
 	states    []managementState
@@ -351,7 +387,7 @@ type managementFixture struct {
 func newManagementFixture(t *testing.T, versioned bool) (*managementFixture, *ManagementClient) {
 	t.Helper()
 	fake := &managementFixture{
-		t: t, versioned: versioned, rules: map[string]testCondition{}, links: map[int][]featureSegment{},
+		t: t, versioned: versioned, rules: map[string]testCondition{}, links: map[int][]featureSegment{}, options: map[int][]managementOption{},
 	}
 	server := httptest.NewServer(http.HandlerFunc(fake.serveHTTP))
 	t.Cleanup(server.Close)
@@ -390,9 +426,39 @@ func (f *managementFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if path == "/environment-document/" {
-			f.document(w)
+			f.write(w, f.environmentDocument())
 		} else {
-			_, _ = w.Write([]byte(`{"flags":[{"enabled":true,"feature":{"name":"tool_transfer_funds"},"feature_state_value":null}]}`))
+			var body struct {
+				Identifier string `json:"identifier"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				f.t.Error(err)
+			}
+			doc := f.environmentDocument()
+			raw, err := json.Marshal(doc)
+			if err != nil {
+				f.t.Error(err)
+				w.WriteHeader(500)
+				return
+			}
+			sdk, err := NewOfflineClient(raw)
+			if err != nil {
+				f.t.Error(err)
+				w.WriteHeader(500)
+				return
+			}
+			defer sdk.Close(r.Context())
+			eval, err := EvaluateOffline(r.Context(), sdk, body.Identifier, nil)
+			if err != nil {
+				f.t.Error(err)
+				w.WriteHeader(500)
+				return
+			}
+			states := []FeatureState{}
+			for name, flag := range eval.Flags {
+				states = append(states, FeatureState{Feature: Feature{Name: name}, Enabled: flag.Enabled, Value: flag.Value})
+			}
+			f.write(w, map[string]any{"flags": states})
 		}
 		return
 	}
@@ -406,6 +472,13 @@ func (f *managementFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case path == "/projects/23/features/":
 		f.serveFeatures(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/projects/23/features/"):
+		id := routeID(path)
+		if id < 1 || id > len(f.features) {
+			http.NotFound(w, r)
+			return
+		}
+		f.writeFeature(w, f.features[id-1])
 	case path == "/projects/23/segments/":
 		f.serveSegments(w, r)
 	case strings.HasPrefix(path, "/environments/fixture-environment-key/featurestates/"),
@@ -421,7 +494,7 @@ func (f *managementFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (f *managementFixture) document(w http.ResponseWriter) {
+func (f *managementFixture) environmentDocument() EnvironmentDocument {
 	doc := EnvironmentDocument{ID: 17, APIKey: "fixture-environment-key", Project: Project{ID: 23, Name: "Breaker"}}
 	doc.UpdatedAt = time.Date(2026, 11, 25, 0, 0, 0, f.writes, time.UTC).Format(time.RFC3339Nano)
 	doc.Project.Segments = slices.Clone(f.segments)
@@ -430,6 +503,15 @@ func (f *managementFixture) document(w http.ResponseWriter) {
 		if len(state.Value) != 0 {
 			if err := json.Unmarshal(state.Value, &edgeState.Value); err != nil {
 				f.t.Error(err)
+			}
+		}
+		for _, allocation := range state.Allocations {
+			for _, option := range f.options[state.Feature] {
+				if option.ID == allocation.OptionID {
+					edgeState.MultivariateValues = append(edgeState.MultivariateValues, multivariateValue{
+						ID: allocation.ID, Option: &multivariateOption{ID: option.ID, Value: option.Value}, Percentage: allocation.Percentage,
+					})
+				}
 			}
 		}
 		if state.FeatureSegment == 0 {
@@ -444,7 +526,7 @@ func (f *managementFixture) document(w http.ResponseWriter) {
 			}
 		}
 	}
-	f.write(w, doc)
+	return doc
 }
 
 func (f *managementFixture) serveFeatures(w http.ResponseWriter, r *http.Request) {
@@ -453,24 +535,50 @@ func (f *managementFixture) serveFeatures(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var body struct {
-		Name           string `json:"name"`
-		Type           string `json:"type"`
-		DefaultEnabled *bool  `json:"default_enabled"`
+		Name           string             `json:"name"`
+		Type           string             `json:"type"`
+		DefaultEnabled *bool              `json:"default_enabled"`
+		InitialValue   *string            `json:"initial_value"`
+		Options        []managementOption `json:"multivariate_options"`
 	}
 	f.read(r, &body)
-	if r.Method != http.MethodPost || body.Name == "" || body.Type != "STANDARD" || body.DefaultEnabled == nil || *body.DefaultEnabled {
+	expectedType := "STANDARD"
+	if body.Name == ExperimentTransferFlag {
+		expectedType = "MULTIVARIATE"
+		if body.InitialValue == nil || *body.InitialValue != experimentControl || len(body.Options) != 2 {
+			f.t.Error("experiment create must supply the baseline policy and both options")
+		}
+		for _, option := range body.Options {
+			if option.Type != "unicode" || option.DefaultPercentage != 33 {
+				f.t.Errorf("invalid experiment option: %+v", option)
+			}
+		}
+	}
+	if r.Method != http.MethodPost || body.Name == "" || body.Type != expectedType || body.DefaultEnabled == nil || *body.DefaultEnabled {
 		f.t.Errorf("invalid feature create: %+v", body)
 	}
 	id := len(f.features) + 1
-	feature := Feature{ID: id, Name: body.Name}
+	feature := Feature{ID: id, Name: body.Name, Type: body.Type}
 	f.features = append(f.features, feature)
 	// Start every state with different values so setup must update the target environment.
 	state := managementState{ID: 100 + id, Feature: id, Environment: 17, Value: json.RawMessage(`"old value"`)}
+	for i, option := range body.Options {
+		option.ID = 201 + i
+		f.options[id] = append(f.options[id], option)
+		state.Allocations = append(state.Allocations, managementAllocation{ID: 1 + i, OptionID: option.ID, Percentage: 25})
+	}
 	if f.versioned {
 		state.Version = "00000000-0000-4000-8000-000000000001"
 	}
 	f.states = append(f.states, state)
-	f.write(w, feature)
+	f.writeFeature(w, feature)
+}
+
+func (f *managementFixture) writeFeature(w http.ResponseWriter, feature Feature) {
+	f.write(w, struct {
+		Feature
+		Options []managementOption `json:"multivariate_options"`
+	}{feature, f.options[feature.ID]})
 }
 
 func (f *managementFixture) serveSegments(w http.ResponseWriter, r *http.Request) {
@@ -554,6 +662,9 @@ func (f *managementFixture) serveStates(w http.ResponseWriter, r *http.Request) 
 	for i, current := range f.states {
 		if current.ID == id && (nested && r.Method == http.MethodPut || !nested && r.Method == http.MethodPatch) {
 			current.Enabled, current.Value = body.Enabled, body.Value
+			if body.Allocations != nil {
+				current.Allocations = body.Allocations
+			}
 			f.states[i] = current
 			f.write(w, current)
 			return
@@ -570,8 +681,9 @@ func (f *managementFixture) serveVersions(w http.ResponseWriter, r *http.Request
 		return
 	}
 	type change struct {
-		Enabled *bool `json:"enabled"`
-		Value   struct {
+		Allocations []managementAllocation `json:"multivariate_feature_state_values"`
+		Enabled     *bool                  `json:"enabled"`
+		Value       struct {
 			Type  string          `json:"type"`
 			Value json.RawMessage `json:"string_value"`
 		} `json:"feature_state_value"`
@@ -621,6 +733,9 @@ func (f *managementFixture) serveVersions(w http.ResponseWriter, r *http.Request
 		for i, state := range f.states {
 			if state.Feature == featureID && state.FeatureSegment == linkID {
 				f.states[i].Enabled, f.states[i].Value = *entry.Enabled, entry.Value.Value
+				if entry.Allocations != nil {
+					f.states[i].Allocations = entry.Allocations
+				}
 				return
 			}
 		}

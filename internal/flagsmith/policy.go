@@ -8,14 +8,15 @@ import (
 )
 
 type ToolDecision struct {
-	Decision      string
-	Flag          string
-	Snapshot      any
-	Reason        string
-	BlockResponse map[string]any
+	Decision          string
+	Flag              string
+	Snapshot          any
+	Reason            string
+	BlockResponse     map[string]any
+	ExperimentVariant string `json:"experiment_variant,omitempty"`
 }
 
-func EvaluateToolPolicy(tool string, eval *EvalResult, evalErr error, hidden bool, count int, args, traits map[string]any) ToolDecision {
+func EvaluateToolPolicy(tool string, eval *EvalResult, evalErr error, hidden bool, count int, args, traits map[string]any, summary *EnvironmentSummary) ToolDecision {
 	var result ToolDecision
 	killFlag := "tool_" + tool
 	var flags map[string]FlagEval
@@ -37,31 +38,41 @@ func EvaluateToolPolicy(tool string, eval *EvalResult, evalErr error, hidden boo
 	if hasKill {
 		result.setPolicy(killFlag, kill)
 	}
-	const capFlag = "agent_guardrails"
-	if flag := flags[capFlag]; flag.Enabled && tool != "send_message" {
-		config, err := flag.AgentGuardrails()
-		if err != nil {
-			return result.invalid(capFlag, flag)
-		}
-		if config.MaxActionsPerRun > 0 && count >= config.MaxActionsPerRun {
-			result.setPolicy(capFlag, config)
-			message := "The run reached its action limit. Send a final message or escalate."
-			return result.block("BLOCKED_RATE_LIMIT", message, map[string]any{
-				"message": message, "flag": capFlag, "max_actions_per_run": config.MaxActionsPerRun,
-			})
-		}
-		if !hasKill {
-			result.setPolicy(capFlag, config)
-		}
-	}
-
+	// The kill switch wins first. A matched VIP override wins over any
+	// experiment, which in turn wins over the ordinary resolved tool policy.
 	policyFlag := "policy_" + tool
-	if flag, exists := flags[policyFlag]; exists && flag.Enabled {
-		policy, err := flag.ToolPolicy()
+	flag := flags[policyFlag]
+	var experimentCap *int
+	var policy ToolPolicyConfig
+	var snapshot any
+	var matches []string
+	if eval != nil {
+		matches = eval.MatchedSegments
+	}
+	vip := protectedVIPOverride(summary, policyFlag, matches)
+	switch {
+	case vip != nil:
+		flag = vip.FlagEval
+	case tool == "transfer_funds" && traits[ExperimentCohortTrait] == ExperimentTransferCohort && flags[ExperimentTransferFlag].Enabled:
+		policyFlag, flag = ExperimentTransferFlag, flags[ExperimentTransferFlag]
+		variant, err := flag.ExperimentPolicy()
 		if err != nil {
 			return result.invalid(policyFlag, flag)
 		}
-		result.setPolicy(policyFlag, policy)
+		result.ExperimentVariant = variant.VariantName
+		policy, snapshot, experimentCap = variant.ToolPolicyConfig, variant, variant.MaxActionsPerRun
+	}
+
+	if flag.Enabled {
+		if snapshot == nil {
+			var err error
+			policy, err = flag.ToolPolicy()
+			if err != nil {
+				return result.invalid(policyFlag, flag)
+			}
+			snapshot = policy
+		}
+		result.setPolicy(policyFlag, snapshot)
 		env, _ := traits["env"].(string)
 		env = strings.ToLower(strings.TrimSpace(env))
 		if slices.Contains(policy.BlockedEnvs, env) {
@@ -77,7 +88,48 @@ func EvaluateToolPolicy(tool string, eval *EvalResult, evalErr error, hidden boo
 			})
 		}
 	}
+
+	// Apply the stricter positive action cap after the selected tool policy.
+	const capFlag = "agent_guardrails"
+	if tool != "send_message" {
+		limit := 0
+		limitFlag := capFlag
+		if guard := flags[capFlag]; guard.Enabled {
+			config, err := guard.AgentGuardrails()
+			if err != nil {
+				return result.invalid(capFlag, guard)
+			}
+			limit = config.MaxActionsPerRun
+			if result.Flag == "" {
+				result.setPolicy(capFlag, config)
+			}
+		}
+		if experimentCap != nil && *experimentCap > 0 && (limit == 0 || *experimentCap < limit) {
+			limit, limitFlag = *experimentCap, ExperimentTransferFlag
+		}
+		if limit > 0 && count >= limit {
+			if limitFlag == capFlag {
+				result.setPolicy(capFlag, AgentGuardrailsConfig{MaxActionsPerRun: limit})
+			}
+			message := "The run reached its action limit. Send a final message or escalate."
+			return result.block("BLOCKED_RATE_LIMIT", message, map[string]any{
+				"message": message, "flag": limitFlag, "max_actions_per_run": limit,
+			})
+		}
+	}
 	return result
+}
+
+func protectedVIPOverride(summary *EnvironmentSummary, flag string, matches []string) *FeatureOverride {
+	if summary == nil || !slices.Contains(matches, vipSegment) {
+		return nil
+	}
+	for _, override := range summary.Overrides {
+		if override.FeatureName == flag && override.SegmentName == vipSegment {
+			return &override
+		}
+	}
+	return nil
 }
 
 func (d *ToolDecision) setPolicy(flag string, snapshot any) {
@@ -140,6 +192,9 @@ func (s *EnvironmentSummary) ToolHidden(tool string) bool {
 func MatchedSegment(summary *EnvironmentSummary, name string, flag FlagEval, matches []string) *string {
 	if summary == nil {
 		return nil
+	}
+	if vip := protectedVIPOverride(summary, name, matches); vip != nil {
+		return &vip.SegmentName
 	}
 	var best *FeatureOverride
 	for _, override := range summary.Overrides {

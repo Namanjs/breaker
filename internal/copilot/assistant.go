@@ -78,6 +78,9 @@ func traceContext(runs []db.RunWithCalls, incidentID *int64) ([]traceCall, *trac
 		return b.CreatedAt.Compare(a.CreatedAt)
 	})
 	for _, run := range ordered {
+		if run.Source == "experiment" {
+			continue
+		}
 		for _, call := range slices.Backward(run.Calls) {
 			isIncident := incidentID != nil && call.ID == *incidentID
 			if len(recent) == recentCallLimit && !isIncident {

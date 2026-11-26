@@ -234,7 +234,19 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 	if env == "" {
 		env = meta.Env
 	}
-	run := db.AgentRun{RunID: meta.RunID, AgentID: meta.AgentID, Env: env, TaskID: meta.TaskID, RecordID: recordID(meta, args), Tier: tier}
+	id := recordID(meta, args)
+	cohort := traits[flagsmith.ExperimentCohortTrait] == flagsmith.ExperimentTransferCohort || meta.inTransferExperiment()
+	experimentRecord := strings.HasPrefix(id, "EXP-")
+	experiment := cohort || experimentRecord
+	source := "live"
+	if experiment {
+		source = "experiment"
+	}
+	if id != "" && cohort != experimentRecord {
+		resolveErr = errors.New("the record is outside this run's traffic source")
+	}
+
+	run := db.AgentRun{Source: source, RunID: meta.RunID, AgentID: meta.AgentID, Env: env, TaskID: meta.TaskID, RecordID: id, Tier: tier}
 	call := db.ToolCall{ToolName: req.Params.Name, ArgumentsJSON: rawArgs, ResolvedTraitsJSON: rawTraits}
 	var result *sdk.CallToolResult
 	var toolErr error
@@ -247,15 +259,21 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 		g.mu.Lock()
 		hidden, summary, offline := g.hidden[call.ToolName], g.summary, g.offline
 		g.mu.Unlock()
-		result = applyPolicy(&call, eval, resolveErr, hidden, count, args, traits)
-		if eval != nil && call.MatchedFlag != nil {
-			matches := eval.MatchedSegments
-			if len(matches) == 0 && offline != nil {
+		if eval != nil && len(eval.MatchedSegments) == 0 {
+			requiresVIPCheck := experiment && call.ToolName == "transfer_funds" && eval.Flags[flagsmith.ExperimentTransferFlag].Enabled
+			if offline != nil {
 				if local, err := flagsmith.EvaluateOffline(ctx, offline, identifier, traits); err == nil {
-					matches = local.MatchedSegments
+					eval.MatchedSegments = local.MatchedSegments
+				} else if requiresVIPCheck {
+					resolveErr = err
 				}
+			} else if requiresVIPCheck {
+				resolveErr = errors.New("unable to resolve protected experiment segments")
 			}
-			call.MatchedSegment = flagsmith.MatchedSegment(summary, *call.MatchedFlag, eval.Flags[*call.MatchedFlag], matches)
+		}
+		result = applyPolicy(&call, eval, resolveErr, hidden, count, args, traits, summary)
+		if eval != nil && call.MatchedFlag != nil {
+			call.MatchedSegment = flagsmith.MatchedSegment(summary, *call.MatchedFlag, eval.Flags[*call.MatchedFlag], eval.MatchedSegments)
 		}
 		if result == nil {
 			result, toolErr = g.forward(ctx, req)
@@ -274,13 +292,18 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 	if err != nil {
 		return nil, fmt.Errorf("record MCP tool call: %w", err)
 	}
-	g.emit(Event{Type: "tool_call", ToolCall: &call})
+	if !experiment {
+		g.emit(Event{Type: "tool_call", ToolCall: &call})
+	}
 	return result, toolErr
 }
 
-func applyPolicy(call *db.ToolCall, eval *flagsmith.EvalResult, evalErr error, hidden bool, count int, args, traits map[string]any) *sdk.CallToolResult {
-	policy := flagsmith.EvaluateToolPolicy(call.ToolName, eval, evalErr, hidden, count, args, traits)
+func applyPolicy(call *db.ToolCall, eval *flagsmith.EvalResult, evalErr error, hidden bool, count int, args, traits map[string]any, summary *flagsmith.EnvironmentSummary) *sdk.CallToolResult {
+	policy := flagsmith.EvaluateToolPolicy(call.ToolName, eval, evalErr, hidden, count, args, traits, summary)
 	call.Decision = policy.Decision
+	if policy.ExperimentVariant != "" {
+		call.ExperimentVariant = &policy.ExperimentVariant
+	}
 	if policy.Flag != "" {
 		// Policy snapshots come from parsed JSON or static values.
 		raw, _ := json.Marshal(policy.Snapshot)

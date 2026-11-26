@@ -151,6 +151,40 @@ func TestStore(t *testing.T) {
 		}
 	})
 
+	t.Run("experiment source isolation after upgrading the legacy check", func(t *testing.T) {
+		_, err := store.executor().Exec(ctx, `ALTER TABLE agent_runs DROP CONSTRAINT agent_runs_source_valid;
+			ALTER TABLE agent_runs ADD CONSTRAINT agent_runs_source_check CHECK (source IN ('seeded','live'))`)
+		requireOK(t, err)
+		requireOK(t, store.Migrate(ctx))
+		requireOK(t, store.Migrate(ctx))
+
+		run := AgentRun{RunID: "experiment-1", Source: "experiment", RecordID: "EXP-3001"}
+		variant := "balanced"
+		call := ToolCall{ToolName: "transfer_funds", Decision: "ALLOWED", ExperimentVariant: &variant,
+			ArgumentsJSON: json.RawMessage("{}"), ResolvedTraitsJSON: json.RawMessage("{}"), ResponseJSON: json.RawMessage("{}")}
+		requireOK(t, store.RecordRunToolCall(ctx, run, &call, func(count int) error { return nil }))
+		got, err := store.GetToolCall(ctx, call.ID)
+		requireOK(t, err)
+		if got.ExperimentVariant == nil || *got.ExperimentVariant != variant {
+			t.Fatalf("experiment variant did not round-trip: %+v", got)
+		}
+		if err := store.UpsertAgentRun(ctx, AgentRun{RunID: run.RunID, Source: "live", Status: "running"}); err == nil {
+			t.Fatal("run ID was reused across sources")
+		}
+		for source, want := range map[string]int{"": 1, "seeded": 1, "experiment": 1, "live": 0, "all": 2, "unknown": 0} {
+			runs, err := store.ListRunsWithCalls(ctx, source)
+			requireOK(t, err)
+			if len(runs) != want || source == "experiment" && (runs[0].RunID != run.RunID ||
+				len(runs[0].Calls) != 1 || runs[0].Calls[0].ExperimentVariant == nil || *runs[0].Calls[0].ExperimentVariant != variant) {
+				t.Fatalf("source %q returned %+v, want %d runs", source, runs, want)
+			}
+		}
+		requireOK(t, store.DeleteExperimentRuns(ctx))
+		if _, err := store.GetToolCall(ctx, call.ID); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("deleted experiment tool call lookup = %v", err)
+		}
+	})
+
 	t.Run("policy deployments", func(t *testing.T) {
 		deployment := PolicyDeployment{Prompt: "Limit transfers", Summary: "Transfer guard", Rationale: "Test policy",
 			OpsJSON: json.RawMessage("[]"), BeforeSnapshotJSON: json.RawMessage("{}"),

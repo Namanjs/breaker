@@ -105,6 +105,18 @@ func TestConsoleAPI(t *testing.T) {
 	store := isolatedStore(t)
 	_, err := seed.SeedAll(t.Context(), store)
 	requireOK(t, err)
+	requireOK(t, seed.ResetExperimentRecords(t.Context(), store))
+	requireOK(t, store.UpsertAgentRun(t.Context(), db.AgentRun{
+		RunID: "experiment-isolation", Source: "experiment", RecordID: "EXP-3001", Status: "completed",
+	}))
+	variant := "control"
+	callID, err := store.InsertToolCall(t.Context(), db.ToolCall{
+		RunID: "experiment-isolation", StepIndex: 1, ToolName: "transfer_funds",
+		Decision: "ALLOWED", ExperimentVariant: &variant,
+		ArgumentsJSON: json.RawMessage(`{"amount":450}`), ResolvedTraitsJSON: json.RawMessage(`{"account_tier":"standard"}`),
+		ResponseJSON: json.RawMessage(`{}`),
+	})
+	requireOK(t, err)
 	edgeURL := mockFlagsmith(t)
 	edge := flagsmith.NewEdgeClient(edgeURL, "fixture-server")
 	llmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -139,6 +151,14 @@ func TestConsoleAPI(t *testing.T) {
 		request(t, handler, "GET", "/api/traces?source=seeded", "", 200, &runs)
 		if len(runs) != 6 || runs[0].Source != "seeded" || len(runs[0].Calls) == 0 {
 			t.Fatal("expected seeded traces with calls")
+		}
+		request(t, handler, "GET", "/api/traces", "", 200, &runs)
+		if len(runs) != 6 {
+			t.Fatalf("main trace contains experiment traffic: %+v", runs)
+		}
+		request(t, handler, "GET", "/api/traces?source=experiment", "", 200, &runs)
+		if len(runs) != 1 || runs[0].Source != "experiment" || len(runs[0].Calls) != 1 || runs[0].Calls[0].ID != callID {
+			t.Fatalf("experiment trace was not returned: %+v", runs)
 		}
 		var environment flagsmith.EnvironmentSummary
 		request(t, handler, "GET", "/api/flagsmith/state", "", 200, &environment)
@@ -177,7 +197,7 @@ func TestConsoleAPI(t *testing.T) {
 		if draft.EnvironmentSummary == nil || draft.Proposal.Ops[0].FeatureName != "policy_transfer_funds" {
 			t.Fatal("missing draft environment or proposal")
 		}
-		for _, bad := range []string{`{}`, `{"incident_call_id":-1}`, `{"incident_call_id":9999999}`, `{"prompt":"cap"}{}`} {
+		for _, bad := range []string{`{}`, `{"incident_call_id":-1}`, `{"incident_call_id":9999999}`, fmt.Sprintf(`{"incident_call_id":%d}`, callID), `{"prompt":"cap"}{}`} {
 			request(t, handler, "POST", "/api/assistant/draft", bad, 400, nil)
 		}
 	})
@@ -647,6 +667,19 @@ func newStatefulMockFlagsmith(t *testing.T) (string, func(bool), func() int) {
 				features = append(features, state.Feature)
 			}
 			writeJSON(w, 200, features)
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/23/features/109/":
+			for _, state := range doc.FeatureStates {
+				if state.Feature.Name != flagsmith.ExperimentTransferFlag {
+					continue
+				}
+				options := []map[string]any{}
+				for _, variant := range state.MultivariateValues {
+					options = append(options, map[string]any{"id": variant.Option.ID, "type": "unicode", "string_value": variant.Option.Value})
+				}
+				writeJSON(w, 200, map[string]any{"id": state.Feature.ID, "name": state.Feature.Name, "type": state.Feature.Type, "multivariate_options": options})
+				return
+			}
+			http.NotFound(w, r)
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/23/segments/":
 			writeJSON(w, 200, doc.Summary().Segments)
 		case r.Method == http.MethodGet && r.URL.Path == "/features/feature-segments/":
@@ -737,8 +770,13 @@ func newStatefulMockFlagsmith(t *testing.T) (string, func(bool), func() int) {
 			states := []map[string]any{}
 			appendState := func(state flagsmith.FeatureState, link int) {
 				if strconv.Itoa(state.Feature.ID) == r.URL.Query().Get("feature") {
+					allocations := []map[string]any{}
+					for _, variant := range state.MultivariateValues {
+						allocations = append(allocations, map[string]any{"id": variant.ID, "multivariate_feature_option": variant.Option.ID, "percentage_allocation": variant.Percentage})
+					}
 					states = append(states, map[string]any{"id": state.Feature.ID, "feature": state.Feature.ID,
-						"feature_segment": link, "enabled": state.Enabled, "feature_state_value": state.Value})
+						"feature_segment": link, "enabled": state.Enabled, "feature_state_value": state.Value,
+						"multivariate_feature_state_values": allocations})
 				}
 			}
 			for _, state := range doc.FeatureStates {
@@ -754,9 +792,9 @@ func newStatefulMockFlagsmith(t *testing.T) (string, func(bool), func() int) {
 			writeJSON(w, 200, states)
 		case r.Method == http.MethodPost && r.URL.Path == "/features/featurestates/":
 			var body struct {
-				Environment       int `json:"environment"`
-				Feature           int `json:"feature"`
-				FeatureSegment    int `json:"feature_segment"`
+				Environment       int  `json:"environment"`
+				Feature           int  `json:"feature"`
+				FeatureSegment    int  `json:"feature_segment"`
 				Enabled           bool `json:"enabled"`
 				FeatureStateValue struct {
 					Type   string  `json:"type"`

@@ -156,6 +156,28 @@ func buildCalls(run *db.RunWithCalls, resource db.OpsRecord, transfer bool, repl
 	return nil
 }
 
+// ResetExperimentRecords prepares dedicated accounts without mutating demo records.
+func ResetExperimentRecords(ctx context.Context, store *db.Store) error {
+	return store.WithSeedTransaction(ctx, func(tx *db.Store) error {
+		return resetExperimentRecords(ctx, tx)
+	})
+}
+
+func resetExperimentRecords(ctx context.Context, store *db.Store) error {
+	amounts := [...]float64{35, 75, 125, 180, 275, 400}
+	for i := range 36 {
+		id := fmt.Sprintf("EXP-%d", 3001+i)
+		record := db.OpsRecord{
+			RecordID: id, Kind: "account", OwnerName: "Experiment Finance", Tier: "standard",
+			Env: "prod", Title: "Experiment Transfer " + id, Amount: amounts[i%len(amounts)], Status: "active",
+		}
+		if err := store.UpsertRecord(ctx, record); err != nil {
+			return fmt.Errorf("reset record %s: %w", id, err)
+		}
+	}
+	return nil
+}
+
 func SeedAll(ctx context.Context, store *db.Store) (Counts, error) {
 	return seedDemo(ctx, store, false)
 }
@@ -168,6 +190,12 @@ func seedDemo(ctx context.Context, store *db.Store, reset bool) (Counts, error) 
 	var calls int
 	err := store.WithSeedTransaction(ctx, func(tx *db.Store) error {
 		if reset {
+			if err := tx.DeleteExperimentRuns(ctx); err != nil {
+				return fmt.Errorf("delete experiment runs: %w", err)
+			}
+			if err := resetExperimentRecords(ctx, tx); err != nil {
+				return err
+			}
 			if err := tx.DeleteLiveRuns(ctx); err != nil {
 				return fmt.Errorf("delete live runs: %w", err)
 			}

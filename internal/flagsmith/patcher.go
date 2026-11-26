@@ -151,7 +151,9 @@ func setPatchedState(state map[string]any, op PolicyOp) error {
 		return err
 	}
 	state["enabled"] = op.Enabled
-	state["feature_state_value"] = value
+	if op.FeatureName != ExperimentTransferFlag || value != nil {
+		state["feature_state_value"] = value
+	}
 	return nil
 }
 

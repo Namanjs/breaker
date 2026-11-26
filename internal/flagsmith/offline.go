@@ -3,6 +3,7 @@ package flagsmith
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 
 	sdk "github.com/Flagsmith/flagsmith-go-client/v5"
@@ -66,7 +67,10 @@ func validateFeatureStates(states []*features.FeatureStateModel) error {
 		}
 		for _, variant := range state.MultivariateFeatureStateValues {
 			if variant == nil || variant.MultivariateFeatureOption == nil {
-				return errors.New("offline environment has an invalid multivariate value")
+				return fmt.Errorf("offline feature %q has a multivariate allocation without an option", state.Feature.Name)
+			}
+			if variant.PercentageAllocation < 0 || variant.PercentageAllocation > 100 {
+				return fmt.Errorf("offline feature %q has an invalid multivariate percentage", state.Feature.Name)
 			}
 		}
 	}

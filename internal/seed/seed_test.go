@@ -57,6 +57,22 @@ func TestSeedAll(t *testing.T) {
 			t.Fatal("setup changed existing live activity")
 		}
 
+		requireOK(t, ResetExperimentRecords(ctx, store))
+		for i := 3001; i <= 3036; i++ {
+			_, err := store.GetRecord(ctx, fmt.Sprintf("EXP-%d", i))
+			requireOK(t, err)
+		}
+		_, err = store.ApplyTransfer(ctx, "EXP-3001", 35)
+		requireOK(t, err)
+		requireOK(t, store.UpsertAgentRun(ctx, db.AgentRun{
+			RunID: "experiment-1", RecordID: "EXP-3001", Source: "experiment", Status: "completed",
+		}))
+		order, err = store.GetRecord(ctx, "REC-2001")
+		requireOK(t, err)
+		if order.TransferredAmount != 180 {
+			t.Fatal("experiment record reset changed a demo account")
+		}
+
 		for range 2 {
 			counts, err := ResetDemo(ctx, store)
 			requireOK(t, err)
@@ -67,6 +83,13 @@ func TestSeedAll(t *testing.T) {
 			requireOK(t, err)
 			if len(runs) != 0 {
 				t.Fatal("reset left live runs")
+			}
+			runs, err = store.ListRunsWithCalls(ctx, "experiment")
+			requireOK(t, err)
+			record, err := store.GetRecord(ctx, "EXP-3001")
+			requireOK(t, err)
+			if len(runs) != 0 || record.TransferredAmount != 0 || record.Status != "active" {
+				t.Fatal("reset left experiment activity")
 			}
 			verifySeed(t, ctx, store)
 		}

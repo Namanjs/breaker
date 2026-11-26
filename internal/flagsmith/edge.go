@@ -56,8 +56,12 @@ func (e *EdgeClient) EvaluateIdentity(ctx context.Context, identifier string, tr
 		return nil, err
 	}
 	var response struct {
-		Flags           []FeatureState `json:"flags"`
-		MatchedSegments []string       `json:"matched_segments"`
+		Flags []struct {
+			Feature Feature `json:"feature"`
+			Enabled bool    `json:"enabled"`
+			Value   any     `json:"feature_state_value"`
+		} `json:"flags"`
+		MatchedSegments []string `json:"matched_segments"`
 	}
 	if err := json.Unmarshal(raw, &response); err != nil {
 		return nil, fmt.Errorf("decode Flagsmith identity evaluation: %w", err)

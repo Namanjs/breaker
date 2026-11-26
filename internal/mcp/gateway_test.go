@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -204,6 +205,79 @@ func TestGateway(t *testing.T) {
 				decodeObject(t, *call.PolicySnapshotJSON)["max_amount"] != want.cap {
 				t.Fatalf("policy trace = %+v", call)
 			}
+		}
+	})
+
+	t.Run("cohort header records variants and keeps experiment traffic isolated", func(t *testing.T) {
+		raw, err := os.ReadFile("../flagsmith/testdata/environment.json")
+		requireOK(t, err)
+		patched, err := flagsmith.PatchEnvironmentDocument(raw, []flagsmith.PolicyOp{{
+			Type: flagsmith.UpsertSegmentOverride, FeatureName: "policy_transfer_funds", SegmentName: "standard_accounts",
+			Priority: 1, Enabled: true, RemoteConfig: json.RawMessage(`{"max_amount":50,"fallback_message":"Finance review."}`),
+		}})
+		requireOK(t, err)
+		mock.document.Store(&patched)
+		requireOK(t, poller.SyncNow(ctx))
+		offline, err := flagsmith.NewOfflineClient(patched)
+		requireOK(t, err)
+		defer offline.Close(ctx)
+		tasks := make(map[string]string)
+		for i := 1; i <= 36; i++ {
+			task := fmt.Sprintf("exp-id-%02d", i)
+			eval, err := flagsmith.EvaluateOffline(ctx, offline, flagsmith.ScopedIdentity("finance-bot", task, ""), nil)
+			requireOK(t, err)
+			variant, err := eval.Flags[flagsmith.ExperimentTransferFlag].ExperimentPolicy()
+			requireOK(t, err)
+			tasks[variant.VariantName] = task
+		}
+		for i, name := range []string{"control", "strict", "balanced"} {
+			id := fmt.Sprintf("EXP-%d", 3001+i)
+			requireOK(t, store.UpsertRecord(ctx, db.OpsRecord{
+				RecordID: id, Kind: "account", Env: "prod", Tier: "standard", Amount: 100, Status: "active",
+			}))
+			if tasks[name] == "" {
+				t.Fatalf("no scoped identity for %s", name)
+			}
+			session := connectClient(t, ctx, server.URL, http.Header{
+				"X-Run-Id": {"run-experiment-" + name}, "X-Task-Id": {tasks[name]}, "X-Trait-Experiment-Cohort": {"transfer_policy"},
+			}, nil)
+			result := callTool(t, ctx, session, "transfer_funds", map[string]any{"record_id": id, "amount": 100})
+			if name == "strict" {
+				expectBlock(t, result, "BLOCKED_REMOTE_CONFIG")
+			} else if result.IsError {
+				t.Fatalf("experiment transfer should be allowed for %s: %+v", name, result)
+			}
+			result = callTool(t, ctx, session, "transfer_funds", map[string]any{"record_id": "standard-1", "amount": 35})
+			expectBlock(t, result, "BLOCKED_EVALUATION_ERROR")
+		}
+
+		runs, err := store.ListRunsWithCalls(ctx, "experiment")
+		requireOK(t, err)
+		if len(runs) != 3 {
+			t.Fatalf("expected three isolated experiment runs, got %+v", runs)
+		}
+		for _, run := range runs {
+			call := run.Calls[0]
+			name := strings.TrimPrefix(run.RunID, "run-experiment-")
+			if len(run.Calls) != 2 || call.ExperimentVariant == nil || *call.ExperimentVariant != name ||
+				decodeObject(t, call.ResolvedTraitsJSON)["experiment_cohort"] != "transfer_policy" ||
+				run.Calls[1].ExperimentVariant != nil {
+				t.Fatalf("unexpected cohort trace: %+v", run)
+			}
+		}
+		result := callTool(t, ctx, client, "transfer_funds", map[string]any{"record_id": "standard-1", "amount": 100})
+		expectBlock(t, result, "BLOCKED_REMOTE_CONFIG")
+		record, err := store.GetRecord(ctx, "standard-1")
+		requireOK(t, err)
+		if record.TransferredAmount != 400 {
+			t.Fatalf("experiment modified a main-demo record: %+v", record)
+		}
+		eventMu.Lock()
+		defer eventMu.Unlock()
+		if slices.ContainsFunc(events, func(e Event) bool {
+			return e.ToolCall != nil && strings.HasPrefix(e.ToolCall.RunID, "run-experiment-")
+		}) {
+			t.Fatal("experiment emitted a main-demo tool-call event")
 		}
 	})
 
