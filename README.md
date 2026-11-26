@@ -33,7 +33,7 @@ flowchart LR
     proxy -->|runs & call traces| pg
     upstream -->|ops records & state| pg
     console -->|traces, deployments & experiment outcome metrics| pg
-    console -->|run 36 synthetic identities| experiment
+    console -->|run 42 synthetic identities| experiment
     experiment -->|read, transfer & notify via /mcp| proxy
     console -->|draft policy ops| gemini
     console -->|offline replay & guard checks| engine
@@ -58,6 +58,20 @@ Breaker provisions 9 flags and 4 segments on the Flagsmith Cloud free plan and u
 Flagsmith owns the policy configuration and variant assignment. Breaker computes task completion, blocked and allowed dollars, and other outcomes from its own Postgres traces. The Go SDK v5 exposes `GetExperimentFlag`, `TrackExposureEvent`, and `TrackEvent` for Flagsmith's warehouse-backed experimentation pipeline. Breaker uses Edge identity evaluation for assignment and has no warehouse dependency. [Flagsmith Experimentation setup](https://docs.flagsmith.com/experimentation/set-up-with-a-coding-agent) · [Go SDK v5](https://github.com/Flagsmith/flagsmith-go-client/tree/v5.7.0)
 
 Policy precedence is **kill switch** (`tool_*`) > **protected VIP override** (`vip_accounts`) > **active cohort experiment** (`experiment_transfer_policy`) > **ordinary segment or default policy** (`policy_*`) > **stricter action cap**. The action cap is a final check and uses the lower applicable positive limit when both the environment and the variant supply one.
+
+## Policy Experiments
+
+The experiment runs 42 fixed synthetic accounts through the live MCP gateway and Flagsmith Edge with zero LLM calls. The workload includes 36 Standard transfers (12 each at $400, $90, and $35) and six $180 VIP transfers. Breaker derives the Flagsmith identity from the account ID and creates a fresh Postgres run ID each time. Each VIP transfer counts toward its assigned variant and uses the protected $250 `vip_accounts` override.
+
+Three consecutive runs against Flagsmith Cloud after promoting and reverting Balanced produced these same assignments and outcomes. A fourth batch after **Reset Demo** reproduced them. The configured split is 34% Control, 33% Strict, and 33% Balanced.
+
+| Variant | Runs (actual split) | Tasks completed | Dollars blocked | Dollars allowed | Routine transfers blocked | VIP protected | False positives |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 14 (33.3%) | 14 (100.0%) | $0 | $3,190 | 0 | 2 | 0 |
+| Strict | 14 (33.3%) | 6 (42.9%) | $1,340 | $355 | 6 | 1 | 0 |
+| **Balanced (recommended)** | 14 (33.3%) | 10 (71.4%) | $1,600 | $895 | 0 | 3 | 0 |
+
+Balanced blocked four $400 Standard transfers. It completed all of its $90 and $35 Standard transfers, and every variant allowed its assigned VIP transfers. Breaker recommends variants that blocked transfer dollars and recorded zero false positives. It prefers candidates with at least 50% task completion, then ranks by completion rate, fewest routine transfers blocked, and most dollars blocked.
 
 ## Quickstart (3 env vars)
 
@@ -125,7 +139,7 @@ UPSTREAM_CMD='python3 /path/to/mcp_server.py' ./breaker serve
 
 ## 3:00 demo walkthrough
 
-1. **0:00-0:30 · Compare, promote, and revert.** Start on **Experiments** with the demo at baseline. The offline replay shows that Strict and Balanced both prevent $675 across 6 historical runs and 15 calls, with zero VIP regressions. Click **Run Synthetic Experiment Traffic**. A verified Flagsmith Cloud run sent 36 synthetic identities through live `/mcp` and Flagsmith Edge in 1.759 seconds with zero LLM calls. Control drew 16 runs (44.4%), Strict drew 14 (38.9%), and Balanced drew 6 (16.7%). Strict was the only variant to block any dollars in that sample. It blocked $2,940 with zero false positives and completed 2 of 14 tasks (14.3%). Click **Promote Winner**, wait for **Promoted to Flagsmith · Synced**, then click **Revert** to restore the experiment and the 34% / 33% / 33% split.
+1. **0:00-0:30 · Compare, promote, and revert.** Start on **Experiments** with the demo at baseline. The offline replay shows that Strict and Balanced both prevent $675 across six historical runs and 15 calls, with zero VIP regressions. Click **Run Synthetic Experiment Traffic** to run 42 accounts (36 Standard and six VIP). Each variant gets 14 runs. Balanced completes 10 of 14 tasks (71.4%), blocks $1,600, and wins with zero false positives. All six $180 VIP transfers succeed across the three variants. Click **Promote Winner** and wait for **Promoted to Flagsmith · Synced**. This sets the Standard cap to $150 and the action cap to three per run, then turns the experiment off. Click **Revert** to restore the $500 default, six actions per run, and the active 34% / 33% / 33% split.
 2. **0:30-1:05 · Target the unguarded $400 call.** In **Inspect & Rules**, find the $400 `transfer_funds` call on `REC-1001` and click **Target**. Use the quick prompt "Cap standard account transfers at $50, keep VIP accounts at $250" and click **Preview Dry Run**.
 3. **1:05-1:40 · Review the proof and publish.** The Dry Run reports **2 blocked · 2 cancelled follow-ups · 11 preserved**. Use **Changed only** to show the $400 and $275 transfers and the two confirmations marked `CANCELLED_DOWNSTREAM`. Check that all four safety checks pass. With `policy_auto_approve` OFF, click **Approve & Push to Flagsmith** and show the change under **Active Deployments**.
 4. **1:40-2:25 · Trip the circuit mid-batch.** Open **Live Circuit** beside the Flagsmith dashboard and click **Run Live Batch**. Task 1 allows the $180 VIP transfer. Task 2 blocks the $400 Standard transfer under the new cap. Pause after Task 2 and switch `tool_transfer_funds` OFF in Flagsmith. The circuit opens and the agent loses `transfer_funds` via `tools/list_changed`.
