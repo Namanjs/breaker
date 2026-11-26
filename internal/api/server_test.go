@@ -198,7 +198,7 @@ func TestConsoleAPI(t *testing.T) {
 		requireOK(t, json.Unmarshal(stored.BeforeSnapshotJSON, &before))
 		var report flagsmith.DryRunReport
 		requireOK(t, json.Unmarshal(stored.WhatIfSummaryJSON, &report))
-		if stored.Status != "applied" || stored.Prompt != "Stop transfers" || len(before) != 1 || !before[0].Enabled ||
+		if stored.Status != "applied" || stored.ApprovalMode != "human_approved" || stored.Prompt != "Stop transfers" || len(before) != 1 || !before[0].Enabled ||
 			report.BlockedCount != 4 || applied.DryRun.BlockedCount != report.BlockedCount || !applied.Result.Synced ||
 			applied.Result.Summary.Flags["tool_transfer_funds"].Enabled {
 			t.Fatal("expected persisted snapshot and simulation, with transfer disabled")
@@ -269,6 +269,106 @@ func TestConsoleAPI(t *testing.T) {
 			t.Fatal("Flagsmith reset did not return or sync the environment")
 		}
 		assertEvent(t, events, "demo_reset", 0)
+	})
+}
+
+func TestDualApprovalAPI(t *testing.T) {
+	store := isolatedStore(t)
+	_, err := seed.SeedAll(t.Context(), store)
+	requireOK(t, err)
+	edgeURL, setAutoApprove, writeCount := newStatefulMockFlagsmith(t)
+	edge := flagsmith.NewEdgeClient(edgeURL, "fixture-server")
+
+	var llmProposal atomic.Value
+	llmProposal.Store(`{"summary":"Cap standard transfers","rationale":"Escalate larger transfers","ops":` + capOps + `}`)
+	llmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"choices": []map[string]any{{"message": llm.Message{Role: "assistant", Content: llmProposal.Load().(string)}}}})
+	}))
+	defer llmServer.Close()
+
+	broker := NewSSEBroker()
+	defer broker.Close()
+	var syncs atomic.Int32
+	server := &Server{
+		Store: store, Edge: edge, Management: flagsmith.NewManagementClient(edgeURL, "fixture-org", edge),
+		Assistant: copilot.NewRuleAssistant(llm.NewClient(llmServer.URL, "fixture-token", "", 0)),
+		Broker:    broker, Gateway: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) }),
+		Poller: syncFunc(func(context.Context) error { syncs.Add(1); return nil }),
+	}
+	handler := server.Handler()
+
+	t.Run("policy_auto_approve_off_holds_draft", func(t *testing.T) {
+		setAutoApprove(false)
+		beforeWrites := writeCount()
+		var resp draftResponse
+		request(t, handler, "POST", "/api/assistant/draft", `{"prompt":"Cap standard transfers at $50"}`, 200, &resp)
+		if resp.AutoApplied || resp.Deployment != nil || resp.ApplyResult != nil ||
+			resp.AutoApprove.FlagEnabled || !resp.AutoApprove.Eligible || resp.AutoApprove.Mode != "human_required" {
+			t.Fatalf("unexpected draft response with flag OFF: %+v", resp)
+		}
+		deployments, err := store.ListPolicyDeployments(t.Context())
+		requireOK(t, err)
+		if len(deployments) != 0 || writeCount() != beforeWrites {
+			t.Fatalf("expected zero deployments and zero Flagsmith writes, got %d deployments, %d writes", len(deployments), writeCount()-beforeWrites)
+		}
+	})
+
+	t.Run("policy_auto_approve_on_safe_cap_auto_applies_and_reverts", func(t *testing.T) {
+		setAutoApprove(true)
+		events, unsubscribe := broker.Subscribe()
+		defer unsubscribe()
+
+		var resp draftResponse
+		request(t, handler, "POST", "/api/assistant/draft", `{"prompt":"Cap standard transfers at $50"}`, 200, &resp)
+		if !resp.AutoApplied || resp.Deployment == nil || resp.ApplyResult == nil ||
+			!resp.AutoApprove.FlagEnabled || !resp.AutoApprove.Eligible || resp.AutoApprove.Mode != "autonomous_guard" ||
+			resp.Deployment.ApprovalMode != "autonomous_guard" || resp.Deployment.Status != "applied" || !resp.ApplyResult.Synced {
+			t.Fatalf("unexpected auto-apply draft response: %+v", resp)
+		}
+		id := resp.Deployment.ID
+		stored, err := store.GetPolicyDeployment(t.Context(), id)
+		requireOK(t, err)
+		if stored.ApprovalMode != "autonomous_guard" || stored.Status != "applied" {
+			t.Fatalf("stored deployment mismatch: %+v", stored)
+		}
+		assertEvent(t, events, "policy_applied", id)
+
+		var reverted struct {
+			Deployment db.PolicyDeployment   `json:"deployment"`
+			Result     flagsmith.ApplyResult `json:"revert_result"`
+		}
+		request(t, handler, "POST", fmt.Sprintf("/api/policies/%d/revert", id), "", 200, &reverted)
+		if reverted.Deployment.Status != "rolled_back" || reverted.Deployment.ApprovalMode != "autonomous_guard" || !reverted.Result.Synced {
+			t.Fatalf("unexpected revert response: %+v", reverted)
+		}
+		assertEvent(t, events, "policy_reverted", id)
+		for _, ov := range reverted.Result.Summary.Overrides {
+			if ov.FeatureName == "policy_transfer_funds" && ov.SegmentName == "standard_accounts" {
+				t.Fatalf("standard_accounts override was not reverted: %+v", ov)
+			}
+		}
+	})
+
+	t.Run("policy_auto_approve_on_reckless_vip_proposal_held", func(t *testing.T) {
+		setAutoApprove(true)
+		llmProposal.Store(`{"summary":"Disable all transfers","rationale":"Emergency global block","ops":` + killOps + `}`)
+		beforeWrites := writeCount()
+		deploymentsBefore, err := store.ListPolicyDeployments(t.Context())
+		requireOK(t, err)
+
+		var resp draftResponse
+		request(t, handler, "POST", "/api/assistant/draft", `{"prompt":"Disable transfers"}`, 200, &resp)
+		if resp.AutoApplied || resp.Deployment != nil || resp.ApplyResult != nil ||
+			!resp.AutoApprove.FlagEnabled || resp.AutoApprove.Eligible || resp.AutoApprove.Mode != "human_required" ||
+			resp.AutoApprove.ProtectedBlocked != 1 {
+			t.Fatalf("expected reckless VIP proposal to be held for human review, got %+v", resp)
+		}
+		deploymentsAfter, err := store.ListPolicyDeployments(t.Context())
+		requireOK(t, err)
+		if len(deploymentsAfter) != len(deploymentsBefore) || writeCount() != beforeWrites {
+			t.Fatalf("expected no new deployment and zero Flagsmith writes, got %d->%d deployments, %d writes",
+				len(deploymentsBefore), len(deploymentsAfter), writeCount()-beforeWrites)
+		}
 	})
 }
 
@@ -496,9 +596,16 @@ func isolatedStore(t *testing.T) *db.Store {
 
 func mockFlagsmith(t *testing.T) string {
 	t.Helper()
+	url, _, _ := newStatefulMockFlagsmith(t)
+	return url
+}
+
+func newStatefulMockFlagsmith(t *testing.T) (string, func(bool), func() int) {
+	t.Helper()
 	raw, err := os.ReadFile("../flagsmith/testdata/environment.json")
 	requireOK(t, err)
 	var mu sync.Mutex
+	var writes int
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -508,33 +615,125 @@ func mockFlagsmith(t *testing.T) string {
 			w.WriteHeader(500)
 			return
 		}
+		featureNameByID := func(id int) string {
+			for _, state := range doc.FeatureStates {
+				if state.Feature.ID == id {
+					return state.Feature.Name
+				}
+			}
+			return ""
+		}
+		segmentNameByID := func(id int) string {
+			for _, segment := range doc.Project.Segments {
+				if segment.ID == id {
+					return segment.Name
+				}
+			}
+			return ""
+		}
+		linkID := func(segmentID, featureID int) int {
+			return segmentID*1000 + featureID
+		}
+		if r.Method != http.MethodGet {
+			writes++
+		}
 		var enabled = doc.Summary().Flags["tool_transfer_funds"].Enabled
-		switch r.Method + " " + r.URL.Path {
-		case "GET /environment-document/":
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/environment-document/":
 			_, _ = w.Write(raw)
-		case "GET /projects/23/features/":
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/23/features/":
 			features := []flagsmith.Feature{}
 			for _, state := range doc.FeatureStates {
 				features = append(features, state.Feature)
 			}
 			writeJSON(w, 200, features)
-		case "GET /projects/23/segments/":
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/23/segments/":
 			writeJSON(w, 200, doc.Summary().Segments)
-		case "GET /features/feature-segments/":
+		case r.Method == http.MethodGet && r.URL.Path == "/features/feature-segments/":
 			type link struct {
-				ID      int `json:"id"`
-				Segment int `json:"segment"`
+				ID       int `json:"id"`
+				Segment  int `json:"segment"`
+				Priority int `json:"priority"`
 			}
 			links := []link{}
 			for _, segment := range doc.Project.Segments {
 				for _, state := range segment.FeatureStates {
 					if strconv.Itoa(state.Feature.ID) == r.URL.Query().Get("feature") {
-						links = append(links, link{ID: state.Feature.ID, Segment: segment.ID})
+						prio := 0
+						if state.FeatureSegment != nil {
+							prio = state.FeatureSegment.Priority
+						}
+						links = append(links, link{ID: linkID(segment.ID, state.Feature.ID), Segment: segment.ID, Priority: prio})
 					}
 				}
 			}
 			writeJSON(w, 200, links)
-		case "GET /environments/fixture-environment-key/featurestates/", "GET /features/featurestates/":
+		case r.Method == http.MethodPost && r.URL.Path == "/features/feature-segments/":
+			var body struct {
+				Feature     int `json:"feature"`
+				Segment     int `json:"segment"`
+				Environment int `json:"environment"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Feature <= 0 || body.Segment <= 0 {
+				w.WriteHeader(400)
+				return
+			}
+			writeJSON(w, 201, map[string]int{"id": linkID(body.Segment, body.Feature), "segment": body.Segment, "priority": 0})
+		case r.Method == http.MethodPost && r.URL.Path == "/features/feature-segments/update-priorities/":
+			var updates []struct {
+				ID       int `json:"id"`
+				Priority int `json:"priority"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&updates); err != nil {
+				w.WriteHeader(400)
+				return
+			}
+			for _, u := range updates {
+				segID, featID := u.ID/1000, u.ID%1000
+				featName, segName := featureNameByID(featID), segmentNameByID(segID)
+				for _, segment := range doc.Project.Segments {
+					if segment.ID != segID {
+						continue
+					}
+					for _, state := range segment.FeatureStates {
+						if state.Feature.ID != featID {
+							continue
+						}
+						var cfg json.RawMessage
+						if state.Value != nil {
+							cfg, _ = json.Marshal(state.Value)
+						}
+						raw, err = flagsmith.PatchEnvironmentDocument(raw, []flagsmith.PolicyOp{{
+							Type: flagsmith.UpsertSegmentOverride, FeatureName: featName, SegmentName: segName,
+							Priority: u.Priority, Enabled: state.Enabled, RemoteConfig: cfg,
+						}})
+						if err != nil {
+							w.WriteHeader(500)
+							return
+						}
+					}
+				}
+			}
+			writeJSON(w, 200, updates)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/features/feature-segments/"):
+			trimmed := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/features/feature-segments/"), "/")
+			id, err := strconv.Atoi(trimmed)
+			if err != nil || id <= 0 {
+				w.WriteHeader(400)
+				return
+			}
+			segName, featName := segmentNameByID(id/1000), featureNameByID(id%1000)
+			if segName != "" && featName != "" {
+				raw, err = flagsmith.PatchEnvironmentDocument(raw, []flagsmith.PolicyOp{{
+					Type: flagsmith.RemoveSegmentOverride, FeatureName: featName, SegmentName: segName,
+				}})
+				if err != nil {
+					w.WriteHeader(500)
+					return
+				}
+			}
+			w.WriteHeader(204)
+		case r.Method == http.MethodGet && (r.URL.Path == "/environments/fixture-environment-key/featurestates/" || r.URL.Path == "/features/featurestates/"):
 			states := []map[string]any{}
 			appendState := func(state flagsmith.FeatureState, link int) {
 				if strconv.Itoa(state.Feature.ID) == r.URL.Query().Get("feature") {
@@ -548,12 +747,42 @@ func mockFlagsmith(t *testing.T) string {
 			if r.URL.Path == "/features/featurestates/" {
 				for _, segment := range doc.Project.Segments {
 					for _, state := range segment.FeatureStates {
-						appendState(state, state.Feature.ID)
+						appendState(state, linkID(segment.ID, state.Feature.ID))
 					}
 				}
 			}
 			writeJSON(w, 200, states)
-		case "PUT /environments/fixture-environment-key/featurestates/103/":
+		case r.Method == http.MethodPost && r.URL.Path == "/features/featurestates/":
+			var body struct {
+				Environment       int `json:"environment"`
+				Feature           int `json:"feature"`
+				FeatureSegment    int `json:"feature_segment"`
+				Enabled           bool `json:"enabled"`
+				FeatureStateValue struct {
+					Type   string  `json:"type"`
+					String *string `json:"string_value"`
+				} `json:"feature_state_value"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(400)
+				return
+			}
+			featName := featureNameByID(body.Feature)
+			segName := segmentNameByID(body.FeatureSegment / 1000)
+			var cfg json.RawMessage
+			if body.FeatureStateValue.String != nil {
+				cfg, _ = json.Marshal(*body.FeatureStateValue.String)
+			}
+			raw, err = flagsmith.PatchEnvironmentDocument(raw, []flagsmith.PolicyOp{{
+				Type: flagsmith.UpsertSegmentOverride, FeatureName: featName, SegmentName: segName,
+				Priority: 0, Enabled: body.Enabled, RemoteConfig: cfg,
+			}})
+			if err != nil {
+				w.WriteHeader(500)
+				return
+			}
+			writeJSON(w, 201, map[string]any{"id": body.FeatureSegment})
+		case r.Method == http.MethodPut && r.URL.Path == "/environments/fixture-environment-key/featurestates/103/":
 			var update struct{ Enabled bool }
 			if err := json.NewDecoder(r.Body).Decode(&update); err != nil || update.Enabled == enabled {
 				t.Error("unexpected transfer switch write")
@@ -571,12 +800,34 @@ func mockFlagsmith(t *testing.T) string {
 			}
 			w.WriteHeader(204)
 		default:
-			t.Errorf("unexpected Flagsmith mock route: %s %s", r.Method, r.URL.Path)
+			t.Errorf("unexpected Flagsmith mock route: %s %s", r.Method, r.URL)
 			http.NotFound(w, r)
 		}
 	}))
 	t.Cleanup(mock.Close)
-	return mock.URL
+	setAutoApprove := func(enabled bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		var docMap map[string]any
+		requireOK(t, json.Unmarshal(raw, &docMap))
+		states, _ := docMap["feature_states"].([]any)
+		for _, entry := range states {
+			state, _ := entry.(map[string]any)
+			feature, _ := state["feature"].(map[string]any)
+			if feature["name"] == flagsmith.AutoApproveFlag {
+				state["enabled"] = enabled
+			}
+		}
+		updated, err := json.Marshal(docMap)
+		requireOK(t, err)
+		raw = updated
+	}
+	writeCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return writes
+	}
+	return mock.URL, setAutoApprove, writeCount
 }
 
 func requireOK(t *testing.T, err error) {

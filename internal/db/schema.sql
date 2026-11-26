@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS policy_deployments (
     before_snapshot_json JSONB NOT NULL,
     what_if_summary_json JSONB NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('applied','rolled_back')),
+    approval_mode TEXT NOT NULL DEFAULT 'human_approved' CHECK (approval_mode IN ('human_approved','autonomous_guard')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     rolled_back_at TIMESTAMPTZ
 );
+
+ALTER TABLE policy_deployments
+    ADD COLUMN IF NOT EXISTS approval_mode TEXT NOT NULL DEFAULT 'human_approved' CHECK (approval_mode IN ('human_approved','autonomous_guard'));

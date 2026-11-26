@@ -35,7 +35,7 @@ func TestFetchEnvironmentDocument(t *testing.T) {
 		t.Fatal("raw environment document was not preserved")
 	}
 	if doc.ID != 17 || doc.Project.ID != 23 || doc.APIKey != "fixture-environment-key" ||
-		doc.UpdatedAt != "2026-11-25T10:00:00Z" || len(doc.Project.Segments) != 4 || len(doc.FeatureStates) != 7 {
+		doc.UpdatedAt != "2026-11-25T10:00:00Z" || len(doc.Project.Segments) != 4 || len(doc.FeatureStates) != 8 {
 		t.Fatalf("incorrect environment document: %+v", doc.Summary())
 	}
 	if summary := doc.Summary(); len(summary.Overrides) != 2 || summary.Flags[infraTool].Enabled {
@@ -233,7 +233,7 @@ func TestEnsureBaselineSchema(t *testing.T) {
 	writes := fake.writes
 	rules := fake.rules
 	fake.mu.Unlock()
-	if len(summary.Flags) != 7 || len(summary.Segments) != 4 || len(summary.Overrides) != 2 || writes == 0 {
+	if len(summary.Flags) != 8 || len(summary.Segments) != 4 || len(summary.Overrides) != 2 || writes == 0 {
 		t.Fatalf("incorrect baseline: %+v", summary)
 	}
 	for name, want := range map[string]testCondition{
@@ -313,7 +313,7 @@ func TestVerifyLive(t *testing.T) {
 	policy, err := report.OfflineEvaluation.Flags[transferPolicy].ToolPolicy()
 	requireOK(t, err)
 	if report.ProjectID != 23 || report.EnvironmentID != 17 || report.EnvironmentAPIKey != "fixture-environment-key" ||
-		report.FlagCount != 7 || report.SegmentCount != 4 || report.ManagementFeatureCount != 7 ||
+		report.FlagCount != 8 || report.SegmentCount != 4 || report.ManagementFeatureCount != 8 ||
 		report.ManagementSegmentCount != 4 || policy.MaxAmount == nil || *policy.MaxAmount != 250 ||
 		!slices.Contains(report.OfflineEvaluation.MatchedSegments, vipSegment) || !report.EdgeEvaluation.Flags[transferTool].Enabled {
 		t.Fatalf("unexpected report: %+v", report)

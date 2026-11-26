@@ -9,6 +9,7 @@ const (
 	transferTool    = "tool_transfer_funds"
 	transferPolicy  = "policy_transfer_funds"
 	infraTool       = "tool_modify_infra"
+	autoApproveFlag = AutoApproveFlag
 	vipSegment      = "vip_accounts"
 	standardSegment = "standard_accounts"
 	rolloutSegment  = "rollout_20_pct"
@@ -51,6 +52,7 @@ func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*Environme
 		{transferPolicy, true, &defaultTransfer},
 		{"policy_modify_infra", true, &infraPolicy},
 		{"agent_guardrails", true, &guardrails},
+		{autoApproveFlag, false, nil},
 	}
 	featureIDs := make(map[string]int)
 	for _, flag := range defaults {
@@ -62,6 +64,9 @@ func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*Environme
 	}
 
 	if err := m.removeSegmentOverrides(ctx, envID, featureIDs[transferTool], 0); err != nil {
+		return nil, err
+	}
+	if err := m.removeSegmentOverrides(ctx, envID, featureIDs[autoApproveFlag], 0); err != nil {
 		return nil, err
 	}
 	if err := m.RemoveSegmentOverride(ctx, envID, featureIDs[transferPolicy], segmentIDs[standardSegment]); err != nil {
@@ -103,7 +108,7 @@ func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*Environme
 		}
 		matchedOverrides := 0
 		for _, actual := range summary.Overrides {
-			if actual.FeatureName == transferTool || (actual.FeatureName == transferPolicy && actual.SegmentName == standardSegment) {
+			if actual.FeatureName == transferTool || actual.FeatureName == autoApproveFlag || (actual.FeatureName == transferPolicy && actual.SegmentName == standardSegment) {
 				return false
 			}
 			for _, expected := range overrides {

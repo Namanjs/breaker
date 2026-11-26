@@ -123,6 +123,7 @@ func (f FlagEval) decodeConfig(out any) error {
 }
 
 const (
+	AutoApproveFlag       = "policy_auto_approve"
 	SetEnvironmentDefault = "set_environment_default"
 	UpsertSegmentOverride = "upsert_segment_override"
 	RemoveSegmentOverride = "remove_segment_override"
@@ -146,6 +147,9 @@ type PolicyProposal struct {
 func ValidateOp(op PolicyOp) error {
 	if strings.TrimSpace(op.FeatureName) == "" {
 		return errors.New("feature_name is required")
+	}
+	if strings.TrimSpace(op.FeatureName) == AutoApproveFlag {
+		return errors.New("policy_auto_approve is operator-managed and cannot be modified by policy operations")
 	}
 	switch op.Type {
 	case SetEnvironmentDefault:

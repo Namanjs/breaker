@@ -159,8 +159,18 @@ func TestStore(t *testing.T) {
 		requireOK(t, err)
 		deployments, err := store.ListPolicyDeployments(ctx)
 		requireOK(t, err)
-		if len(deployments) != 1 || deployments[0].ID != id || deployments[0].Status != "applied" {
+		if len(deployments) != 1 || deployments[0].ID != id || deployments[0].Status != "applied" || deployments[0].ApprovalMode != "human_approved" {
 			t.Fatalf("ListPolicyDeployments() = %+v", deployments)
+		}
+		autoDeployment := PolicyDeployment{Prompt: "Auto-guard standard transfers", Summary: "Standard cap", Rationale: "Zero-collateral guard",
+			OpsJSON: json.RawMessage("[]"), BeforeSnapshotJSON: json.RawMessage("{}"),
+			WhatIfSummaryJSON: json.RawMessage("{}"), Status: "applied", ApprovalMode: "autonomous_guard"}
+		autoID, err := store.InsertPolicyDeployment(ctx, autoDeployment)
+		requireOK(t, err)
+		gotAuto, err := store.GetPolicyDeployment(ctx, autoID)
+		requireOK(t, err)
+		if gotAuto.ApprovalMode != "autonomous_guard" {
+			t.Fatalf("GetPolicyDeployment(auto) approval_mode = %q, want autonomous_guard", gotAuto.ApprovalMode)
 		}
 		requireOK(t, store.MarkDeploymentRolledBack(ctx, id))
 		rolledBack, err := store.GetPolicyDeployment(ctx, id)

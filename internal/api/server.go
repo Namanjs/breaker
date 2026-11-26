@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -122,6 +123,16 @@ func (s *Server) deployments(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, deployments)
 }
 
+type draftResponse struct {
+	Proposal           flagsmith.PolicyProposal        `json:"proposal"`
+	DryRun             *flagsmith.DryRunReport         `json:"dry_run"`
+	EnvironmentSummary *flagsmith.EnvironmentSummary   `json:"environment"`
+	AutoApprove        flagsmith.AutoApproveAssessment `json:"auto_approve"`
+	AutoApplied        bool                            `json:"auto_applied"`
+	Deployment         *db.PolicyDeployment            `json:"deployment,omitempty"`
+	ApplyResult        *flagsmith.ApplyResult          `json:"apply_result,omitempty"`
+}
+
 func (s *Server) draft(w http.ResponseWriter, r *http.Request) {
 	var input copilot.DraftRequest
 	if !readJSON(w, r, &input, false) {
@@ -149,7 +160,35 @@ func (s *Server) draft(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		fail(w, http.StatusBadGateway, "unable to draft a valid policy")
 	default:
-		writeJSON(w, http.StatusOK, result)
+		assessment := flagsmith.EvaluateAutoApproveGuard(doc, result.DryRun, result.Proposal.Ops, input.IncidentCallID)
+		resp := draftResponse{
+			Proposal:           result.Proposal,
+			DryRun:             result.DryRun,
+			EnvironmentSummary: result.EnvironmentSummary,
+			AutoApprove:        assessment,
+			AutoApplied:        false,
+		}
+		if assessment.FlagEnabled && assessment.Eligible {
+			if s.Management == nil {
+				resp.AutoApprove.Mode = "human_required"
+				resp.AutoApprove.Reasons = append(resp.AutoApprove.Reasons, "FLAGSMITH_ORG_API_KEY is not configured; cannot auto-apply")
+			} else {
+				prompt := strings.TrimSpace(input.Prompt)
+				if prompt == "" && input.IncidentCallID != nil {
+					prompt = fmt.Sprintf("Auto-guard incident call #%d", *input.IncidentCallID)
+				}
+				s.mutations.Lock()
+				deployment, applyResult, ok := s.applyAndPersist(w, r, prompt, result.Proposal, result.DryRun, "autonomous_guard")
+				s.mutations.Unlock()
+				if !ok {
+					return
+				}
+				resp.AutoApplied = true
+				resp.Deployment = deployment
+				resp.ApplyResult = applyResult
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
 	}
 }
 
@@ -217,52 +256,64 @@ func (s *Server) apply(w http.ResponseWriter, r *http.Request) {
 	if report == nil {
 		return
 	}
-	opsJSON, err := json.Marshal(input.Ops)
+	deployment, result, ok := s.applyAndPersist(w, r, input.Prompt, input.PolicyProposal, report, "human_approved")
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deployment": *deployment, "apply_result": result, "dry_run": report})
+}
+
+func (s *Server) applyAndPersist(
+	w http.ResponseWriter, r *http.Request, prompt string,
+	proposal flagsmith.PolicyProposal, report *flagsmith.DryRunReport, approvalMode string,
+) (*db.PolicyDeployment, *flagsmith.ApplyResult, bool) {
+	opsJSON, err := json.Marshal(proposal.Ops)
 	if err != nil {
 		fail(w, http.StatusBadRequest, "cannot encode policy operations")
-		return
+		return nil, nil, false
 	}
 	reportJSON, err := json.Marshal(report)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "cannot encode dry-run report")
-		return
+		return nil, nil, false
 	}
 	if r.Context().Err() != nil {
-		return
+		return nil, nil, false
 	}
 	// Finish tracking the write even if the browser disconnects.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
 	defer cancel()
-	result, err := s.Management.ApplyOps(ctx, input.Ops)
+	result, err := s.Management.ApplyOps(ctx, proposal.Ops)
 	if err != nil {
 		if result != nil {
 			s.undoApply(w, r, result.BeforeOps, http.StatusBadGateway, "Flagsmith apply failed")
 		} else {
 			fail(w, http.StatusBadGateway, "Flagsmith apply failed")
 		}
-		return
+		return nil, nil, false
 	}
 	before, err := json.Marshal(result.BeforeOps)
 	if err != nil {
 		s.undoApply(w, r, result.BeforeOps, http.StatusInternalServerError, "cannot encode policy snapshot")
-		return
+		return nil, nil, false
 	}
 	deployment := db.PolicyDeployment{
-		Prompt: input.Prompt, Summary: input.Summary, Rationale: input.Rationale,
-		OpsJSON: opsJSON, BeforeSnapshotJSON: before, WhatIfSummaryJSON: reportJSON, Status: "applied",
+		Prompt: prompt, Summary: proposal.Summary, Rationale: proposal.Rationale,
+		OpsJSON: opsJSON, BeforeSnapshotJSON: before, WhatIfSummaryJSON: reportJSON,
+		Status: "applied", ApprovalMode: approvalMode,
 	}
 	id, err := s.Store.InsertPolicyDeployment(ctx, deployment)
 	if err != nil {
 		s.undoApply(w, r, result.BeforeOps, http.StatusInternalServerError, "could not record deployment")
-		return
+		return nil, nil, false
 	}
 	s.syncAndPublish(ctx, "policy_applied", id, result)
 	deployment, err = s.Store.GetPolicyDeployment(ctx, id)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "policy applied but could not load deployment "+strconv.FormatInt(id, 10))
-		return
+		return nil, nil, false
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"deployment": deployment, "apply_result": result, "dry_run": report})
+	return &deployment, result, true
 }
 
 func (s *Server) undoApply(w http.ResponseWriter, r *http.Request, ops []flagsmith.PolicyOp, status int, message string) {
@@ -272,7 +323,9 @@ func (s *Server) undoApply(w http.ResponseWriter, r *http.Request, ops []flagsmi
 		fail(w, status, message+" and Flagsmith recovery failed")
 		return
 	}
-	_ = s.Poller.SyncNow(ctx)
+	if s.Poller != nil {
+		_ = s.Poller.SyncNow(ctx)
+	}
 	fail(w, status, message+"; previous policy restored")
 }
 
@@ -333,10 +386,14 @@ func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) syncAndPublish(ctx context.Context, event string, id int64, result *flagsmith.ApplyResult) {
-	if err := s.Poller.SyncNow(ctx); err != nil {
-		result.Synced = false
+	if s.Poller != nil {
+		if err := s.Poller.SyncNow(ctx); err != nil {
+			result.Synced = false
+		}
 	}
-	s.Broker.Publish(mcp.Event{Type: event, DeploymentID: id})
+	if s.Broker != nil {
+		s.Broker.Publish(mcp.Event{Type: event, DeploymentID: id})
+	}
 }
 
 func (s *Server) demoStatus(w http.ResponseWriter, _ *http.Request) {

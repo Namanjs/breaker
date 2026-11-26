@@ -98,6 +98,12 @@
       "enabled": true,
       "feature": {"id": 107, "name": "policy_modify_infra", "type": "STANDARD"},
       "feature_state_value": "{\"blocked_envs\":[\"prod\"],\"fallback_message\":\"Production infrastructure changes require human SRE approval. Escalate to on-call.\"}"
+    },
+    {
+      "django_id": 108,
+      "enabled": false,
+      "feature": {"id": 108, "name": "policy_auto_approve", "type": "STANDARD"},
+      "feature_state_value": null
     }
   ],
   "identity_overrides": []

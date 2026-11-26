@@ -66,6 +66,7 @@ type PolicyDeployment struct {
 	BeforeSnapshotJSON json.RawMessage `json:"before_snapshot_json"`
 	WhatIfSummaryJSON  json.RawMessage `json:"what_if_summary_json"`
 	Status             string          `json:"status"`
+	ApprovalMode       string          `json:"approval_mode"`
 	CreatedAt          time.Time       `json:"created_at"`
 	RolledBackAt       *time.Time      `json:"rolled_back_at"`
 }
@@ -75,7 +76,7 @@ const runColumns = "run_id, source, agent_id, env, record_id, tier, task_id, req
 const callColumns = `id, run_id, step_index, tool_name, arguments_json, resolved_traits_json, decision,
 	block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json, created_at`
 const deploymentColumns = `id, prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
-	status, created_at, rolled_back_at`
+	status, approval_mode, created_at, rolled_back_at`
 
 func (s *Store) UpsertRecord(ctx context.Context, record OpsRecord) error {
 	return s.insertRecord(ctx, record, `DO UPDATE SET
@@ -213,13 +214,17 @@ func (s *Store) DeletePolicyDeployments(ctx context.Context) error {
 }
 
 func (s *Store) InsertPolicyDeployment(ctx context.Context, deployment PolicyDeployment) (int64, error) {
+	approvalMode := deployment.ApprovalMode
+	if approvalMode == "" {
+		approvalMode = "human_approved"
+	}
 	var id int64
 	err := s.executor().QueryRow(ctx, `
 		INSERT INTO policy_deployments (
-			prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json, status, rolled_back_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json, status, approval_mode, rolled_back_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		RETURNING id`, deployment.Prompt, deployment.Summary, deployment.Rationale, deployment.OpsJSON,
-		deployment.BeforeSnapshotJSON, deployment.WhatIfSummaryJSON, deployment.Status, deployment.RolledBackAt).Scan(&id)
+		deployment.BeforeSnapshotJSON, deployment.WhatIfSummaryJSON, deployment.Status, approvalMode, deployment.RolledBackAt).Scan(&id)
 	return id, err
 }
 

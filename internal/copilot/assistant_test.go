@@ -32,6 +32,9 @@ func TestDraft(t *testing.T) {
 		{name: "repairs_invalid_guardrails_config",
 			first:      `{"summary":"Limit actions","rationale":"Control run budget","ops":[{"type":"set_environment_default","feature_name":"agent_guardrails","enabled":true,"remote_config":{"max_actions_per_run":-1}}]}`,
 			validation: "operation 1: agent guardrails require a non-negative max_actions_per_run"},
+		{name: "repairs_self_escalation_on_auto_approve",
+			first:      `{"summary":"Enable auto approve","rationale":"Self escalate","ops":[{"type":"set_environment_default","feature_name":"policy_auto_approve","enabled":true}]}`,
+			validation: "operation 1: policy_auto_approve is operator-managed and cannot be modified by policy operations"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, err := os.ReadFile("../flagsmith/testdata/environment.json")
