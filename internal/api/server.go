@@ -19,6 +19,7 @@ import (
 	"github.com/Namanjs/breaker/internal/mcp"
 	"github.com/Namanjs/breaker/internal/runner"
 	"github.com/Namanjs/breaker/internal/seed"
+	webui "github.com/Namanjs/breaker/web"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -58,7 +59,30 @@ func (s *Server) Handler() http.Handler {
 		return r.Stop(), nil
 	}))
 	mux.HandleFunc("POST /api/demo/reset", s.reset)
-	return cors(mux)
+	console := webui.Handler()
+	return cors(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, pattern := mux.Handler(r); pattern != "" {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		switch {
+		case r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/"):
+			// Preserve ServeMux's 405 for known routes called with the wrong method.
+			probe := *r
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				probe.Method = method
+				if _, pattern := mux.Handler(&probe); pattern != "" {
+					mux.ServeHTTP(w, r)
+					return
+				}
+			}
+			fail(w, http.StatusNotFound, "API route not found")
+		case strings.HasPrefix(r.URL.Path, "/mcp/") || r.URL.Path == "/healthz":
+			mux.ServeHTTP(w, r)
+		default:
+			console.ServeHTTP(w, r)
+		}
+	}))
 }
 
 func (s *Server) state(w http.ResponseWriter, r *http.Request) {

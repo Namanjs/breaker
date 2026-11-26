@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +32,73 @@ import (
 
 const capOps = `[{"type":"upsert_segment_override","feature_name":"policy_issue_refund","segment_name":"standard_customers","priority":1,"enabled":true,"remote_config":{"max_refund_amount":50,"fallback_message":"Escalate to billing for human approval."}}]`
 const killOps = `[{"type":"set_environment_default","feature_name":"tool_issue_refund","enabled":false}]`
+
+func TestEmbeddedConsole(t *testing.T) {
+	broker := NewSSEBroker()
+	defer broker.Close()
+	handler := (&Server{
+		Broker: broker,
+		Gateway: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+		}),
+	}).Handler()
+
+	get := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec
+	}
+
+	root := get("/")
+	body := root.Body.String()
+	switch root.Code {
+	case http.StatusOK:
+		if !strings.Contains(body, "Breaker — Console") || !strings.HasPrefix(root.Header().Get("Content-Type"), "text/html") {
+			t.Fatal("expected the embedded console HTML")
+		}
+		assets := regexp.MustCompile(`(?:src|href)="(/assets/[^"]+)"`).FindAllStringSubmatch(body, -1)
+		if len(assets) < 2 {
+			t.Fatal("expected bundled JS and CSS in the console HTML")
+		}
+		for _, match := range assets {
+			rec := get(match[1])
+			if rec.Code != http.StatusOK || rec.Body.Len() == 0 || strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") {
+				t.Fatalf("embedded asset %s returned %d (%s)", match[1], rec.Code, rec.Header().Get("Content-Type"))
+			}
+		}
+	case http.StatusServiceUnavailable:
+		if !strings.HasPrefix(root.Header().Get("Content-Type"), "text/plain") ||
+			!strings.Contains(body, "npm --prefix web run build") {
+			t.Fatal("expected a plain-text frontend build command")
+		}
+	default:
+		t.Fatalf("console returned %d", root.Code)
+	}
+
+	if rec := get("/console/example"); rec.Code != root.Code || rec.Body.String() != body {
+		t.Fatal("expected browser routes to use the console fallback")
+	}
+	if rec := get("/assets/missing.js"); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing asset returned %d", rec.Code)
+	}
+	for _, path := range []string{"/api", "/api/does-not-exist"} {
+		var result map[string]string
+		rec := get(path)
+		if rec.Code != http.StatusNotFound || rec.Header().Get("Content-Type") != "application/json" ||
+			json.Unmarshal(rec.Body.Bytes(), &result) != nil || result["error"] == "" {
+			t.Fatalf("%s returned %d (%s)", path, rec.Code, rec.Header().Get("Content-Type"))
+		}
+	}
+	if rec := get("/api/demo/reset"); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("known API route with unsupported method returned %d", rec.Code)
+	}
+	if rec := get("/mcp"); rec.Code != http.StatusAccepted {
+		t.Fatalf("MCP route returned %d", rec.Code)
+	}
+	if rec := get("/mcp/missing"); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown MCP path returned %d", rec.Code)
+	}
+}
 
 func TestConsoleAPI(t *testing.T) {
 	store := isolatedStore(t)
