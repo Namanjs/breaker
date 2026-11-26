@@ -30,6 +30,7 @@ type ToolVisibilityChange struct {
 }
 
 type Event struct {
+	DeploymentID      int64                  `json:"deployment_id,omitempty"`
 	Type              string                 `json:"type"`
 	ToolCall          *db.ToolCall           `json:"tool_call,omitempty"`
 	UpdatedAt         string                 `json:"updated_at,omitempty"`

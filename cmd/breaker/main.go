@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -15,9 +14,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Namanjs/breaker/internal/api"
 	"github.com/Namanjs/breaker/internal/config"
+	"github.com/Namanjs/breaker/internal/copilot"
 	"github.com/Namanjs/breaker/internal/db"
 	"github.com/Namanjs/breaker/internal/flagsmith"
+	"github.com/Namanjs/breaker/internal/llm"
 	"github.com/Namanjs/breaker/internal/mcp"
 	"github.com/Namanjs/breaker/internal/seed"
 )
@@ -164,7 +166,9 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 	if strings.TrimSpace(cfg.UpstreamCmd) == "" {
 		resolver = mcp.CompositeTraitResolver{resolver, mcp.OrderTraitResolver{Store: store}}
 	}
-	gateway, err := mcp.NewGateway(startup, cfg, store, edge, resolver, nil)
+	broker := api.NewSSEBroker()
+	defer broker.Close()
+	gateway, err := mcp.NewGateway(startup, cfg, store, edge, resolver, broker.Publish)
 	if err != nil {
 		return err
 	}
@@ -176,32 +180,18 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 		return fmt.Errorf("initial Flagsmith sync: %w", err)
 	}
 
-	mux := http.NewServeMux()
-	mux.Handle("/mcp", gateway.HTTPHandler())
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, map[string]string{"status": "ok"})
-	})
-	mux.HandleFunc("GET /api/flagsmith/state", func(w http.ResponseWriter, r *http.Request) {
-		_, doc, err := edge.FetchEnvironmentDocument(r.Context())
-		if err != nil {
-			slog.Warn("fetch Flagsmith state", "error", err)
-			http.Error(w, "Flagsmith state unavailable", http.StatusBadGateway)
-			return
-		}
-		writeJSON(w, doc.Summary())
-	})
-	mux.HandleFunc("GET /api/traces", func(w http.ResponseWriter, r *http.Request) {
-		runs, err := store.ListRunsWithCalls(r.Context(), r.URL.Query().Get("source"))
-		if err != nil {
-			slog.Error("list traces", "error", err)
-			http.Error(w, "traces unavailable", http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, runs)
-	})
+	console := &api.Server{
+		Store: store, Edge: edge, Gateway: gateway.HTTPHandler(), Poller: poller, Broker: broker,
+	}
+	if cfg.FlagsmithOrgAPIKey != "" {
+		console.Management = flagsmith.NewManagementClient(cfg.FlagsmithAPIURL, cfg.FlagsmithOrgAPIKey, edge)
+	}
+	if cfg.CopilotLLMAPIKey != "" {
+		console.Assistant = copilot.NewRuleAssistant(llm.NewClient(cfg.CopilotLLMBaseURL, cfg.CopilotLLMAPIKey, cfg.CopilotLLMModel))
+	}
 
 	server := &http.Server{
-		Addr: fmt.Sprintf("127.0.0.1:%d", cfg.Port), Handler: mux, ReadHeaderTimeout: 5 * time.Second,
+		Addr: fmt.Sprintf("127.0.0.1:%d", cfg.Port), Handler: console.Handler(), ReadHeaderTimeout: 5 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 	serverDone := make(chan error, 1)
@@ -216,12 +206,5 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 			return errors.Join(err, server.Close())
 		}
 		return nil
-	}
-}
-
-func writeJSON(w http.ResponseWriter, value any) {
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(value); err != nil {
-		slog.Warn("write HTTP response", "error", err)
 	}
 }

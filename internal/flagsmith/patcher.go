@@ -153,3 +153,32 @@ func setPatchedState(state map[string]any, op PolicyOp) error {
 	state["feature_state_value"] = value
 	return nil
 }
+
+// ValidatePolicyConfigs checks the configuration of proposed writes. Reverts
+// use the original snapshot, which may contain older policy values.
+func ValidatePolicyConfigs(ops []PolicyOp) error {
+	for i, op := range ops {
+		if op.Type == RemoveSegmentOverride {
+			continue
+		}
+		if op.FeatureName != refundPolicy && op.FeatureName != "agent_guardrails" {
+			continue
+		}
+		value, err := RemoteConfigString(op.RemoteConfig)
+		if err == nil {
+			if value == nil {
+				return fmt.Errorf("operation %d: %s requires remote_config", i+1, op.FeatureName)
+			}
+			flag := FlagEval{StringValue: *value}
+			if op.FeatureName == refundPolicy {
+				_, err = flag.RefundPolicy()
+			} else {
+				_, err = flag.AgentGuardrails()
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("operation %d: %w", i+1, err)
+		}
+	}
+	return nil
+}

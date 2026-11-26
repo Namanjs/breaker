@@ -1,0 +1,407 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Namanjs/breaker/internal/copilot"
+	"github.com/Namanjs/breaker/internal/db"
+	"github.com/Namanjs/breaker/internal/flagsmith"
+	"github.com/Namanjs/breaker/internal/llm"
+	"github.com/Namanjs/breaker/internal/mcp"
+	"github.com/Namanjs/breaker/internal/seed"
+	"github.com/jackc/pgx/v5"
+)
+
+type Server struct {
+	Store      *db.Store
+	Edge       *flagsmith.EdgeClient
+	Management *flagsmith.ManagementClient
+	Assistant  *copilot.RuleAssistant
+	Broker     *SSEBroker
+	Gateway    http.Handler
+	Poller     interface{ SyncNow(context.Context) error }
+
+	mutations sync.Mutex
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", s.Gateway)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.Handle("GET /api/events", s.Broker)
+	mux.HandleFunc("GET /api/flagsmith/state", s.state)
+	mux.HandleFunc("GET /api/traces", s.traces)
+	mux.HandleFunc("GET /api/orders", s.orders)
+	mux.HandleFunc("GET /api/deployments", s.deployments)
+	mux.HandleFunc("POST /api/assistant/draft", s.draft)
+	mux.HandleFunc("POST /api/dry-run", s.dryRun)
+	mux.HandleFunc("POST /api/policies/apply", s.apply)
+	mux.HandleFunc("POST /api/policies/{id}/revert", s.revert)
+	mux.HandleFunc("POST /api/demo/reset", s.reset)
+	return cors(mux)
+}
+
+func (s *Server) state(w http.ResponseWriter, r *http.Request) {
+	_, doc, err := s.Edge.FetchEnvironmentDocument(r.Context())
+	if err != nil {
+		fail(w, http.StatusBadGateway, "Flagsmith state unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, doc.Summary())
+}
+
+func (s *Server) traces(w http.ResponseWriter, r *http.Request) {
+	runs, err := s.Store.ListRunsWithCalls(r.Context(), r.URL.Query().Get("source"))
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "traces unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, runs)
+}
+
+func (s *Server) orders(w http.ResponseWriter, r *http.Request) {
+	orders, err := s.Store.ListOrders(r.Context())
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "orders unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, orders)
+}
+
+func (s *Server) deployments(w http.ResponseWriter, r *http.Request) {
+	deployments, err := s.Store.ListPolicyDeployments(r.Context())
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "deployments unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, deployments)
+}
+
+func (s *Server) draft(w http.ResponseWriter, r *http.Request) {
+	var input copilot.DraftRequest
+	if !readJSON(w, r, &input, false) {
+		return
+	}
+	if err := input.Validate(); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if s.Assistant == nil {
+		fail(w, http.StatusServiceUnavailable, llm.ErrMissingKey.Error())
+		return
+	}
+
+	raw, doc, runs := s.replayInputs(w, r.Context())
+	if doc == nil {
+		return
+	}
+	result, err := s.Assistant.Draft(r.Context(), input, raw, doc, runs)
+	switch {
+	case errors.Is(err, copilot.ErrInvalidDraft):
+		fail(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, llm.ErrMissingKey):
+		fail(w, http.StatusServiceUnavailable, err.Error())
+	case err != nil:
+		fail(w, http.StatusBadGateway, "unable to draft a valid policy")
+	default:
+		writeJSON(w, http.StatusOK, result)
+	}
+}
+
+func (s *Server) replayInputs(w http.ResponseWriter, ctx context.Context) ([]byte, *flagsmith.EnvironmentDocument, []db.RunWithCalls) {
+	raw, doc, err := s.Edge.FetchEnvironmentDocument(ctx)
+	if err != nil {
+		fail(w, http.StatusBadGateway, "Flagsmith state unavailable")
+		return nil, nil, nil
+	}
+	runs, err := s.Store.ListRunsWithCalls(ctx, "")
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "traces unavailable")
+		return nil, nil, nil
+	}
+	return raw, doc, runs
+}
+
+func (s *Server) simulate(w http.ResponseWriter, ctx context.Context, ops []flagsmith.PolicyOp) *flagsmith.DryRunReport {
+	raw, doc, runs := s.replayInputs(w, ctx)
+	if doc == nil {
+		return nil
+	}
+	if err := flagsmith.ValidateProposalOps(doc, ops); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return nil
+	}
+	if err := flagsmith.ValidatePolicyConfigs(ops); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return nil
+	}
+	report, err := flagsmith.Simulate(ctx, raw, runs, ops)
+	if err != nil {
+		fail(w, http.StatusBadGateway, "dry-run simulation failed")
+		return nil
+	}
+	return report
+}
+
+func (s *Server) dryRun(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Ops []flagsmith.PolicyOp `json:"ops"`
+	}
+	if readJSON(w, r, &input, false) {
+		if report := s.simulate(w, r.Context(), input.Ops); report != nil {
+			writeJSON(w, http.StatusOK, report)
+		}
+	}
+}
+
+func (s *Server) apply(w http.ResponseWriter, r *http.Request) {
+	if !s.requireManagement(w) {
+		return
+	}
+	var input struct {
+		Prompt string `json:"prompt"`
+		flagsmith.PolicyProposal
+	}
+	if !readJSON(w, r, &input, false) {
+		return
+	}
+	s.mutations.Lock()
+	defer s.mutations.Unlock()
+
+	report := s.simulate(w, r.Context(), input.Ops)
+	if report == nil {
+		return
+	}
+	opsJSON, err := json.Marshal(input.Ops)
+	if err != nil {
+		fail(w, http.StatusBadRequest, "cannot encode policy operations")
+		return
+	}
+	reportJSON, err := json.Marshal(report)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "cannot encode dry-run report")
+		return
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	// Finish tracking the write even if the browser disconnects.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
+	defer cancel()
+	result, err := s.Management.ApplyOps(ctx, input.Ops)
+	if err != nil {
+		if result != nil {
+			s.undoApply(w, r, result.BeforeOps, http.StatusBadGateway, "Flagsmith apply failed")
+		} else {
+			fail(w, http.StatusBadGateway, "Flagsmith apply failed")
+		}
+		return
+	}
+	before, err := json.Marshal(result.BeforeOps)
+	if err != nil {
+		s.undoApply(w, r, result.BeforeOps, http.StatusInternalServerError, "cannot encode policy snapshot")
+		return
+	}
+	deployment := db.PolicyDeployment{
+		Prompt: input.Prompt, Summary: input.Summary, Rationale: input.Rationale,
+		OpsJSON: opsJSON, BeforeSnapshotJSON: before, WhatIfSummaryJSON: reportJSON, Status: "applied",
+	}
+	id, err := s.Store.InsertPolicyDeployment(ctx, deployment)
+	if err != nil {
+		s.undoApply(w, r, result.BeforeOps, http.StatusInternalServerError, "could not record deployment")
+		return
+	}
+	s.syncAndPublish(ctx, "policy_applied", id, result)
+	deployment, err = s.Store.GetPolicyDeployment(ctx, id)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "policy applied but could not load deployment "+strconv.FormatInt(id, 10))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deployment": deployment, "apply_result": result, "dry_run": report})
+}
+
+func (s *Server) undoApply(w http.ResponseWriter, r *http.Request, ops []flagsmith.PolicyOp, status int, message string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+	defer cancel()
+	if _, err := s.Management.RevertOps(ctx, ops); err != nil {
+		fail(w, status, message+" and Flagsmith recovery failed")
+		return
+	}
+	_ = s.Poller.SyncNow(ctx)
+	fail(w, status, message+"; previous policy restored")
+}
+
+func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
+	if !s.requireManagement(w) {
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id < 1 {
+		fail(w, http.StatusBadRequest, "deployment id must be a positive integer")
+		return
+	}
+	s.mutations.Lock()
+	defer s.mutations.Unlock()
+
+	deployment, err := s.Store.GetPolicyDeployment(r.Context(), id)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		fail(w, http.StatusNotFound, "deployment not found")
+		return
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "deployment unavailable")
+		return
+	case deployment.Status == "rolled_back":
+		fail(w, http.StatusConflict, "deployment already rolled back")
+		return
+	}
+	var before []flagsmith.PolicyOp
+	if err := json.Unmarshal(deployment.BeforeSnapshotJSON, &before); err != nil {
+		fail(w, http.StatusInternalServerError, "cannot decode deployment snapshot")
+		return
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
+	defer cancel()
+	result, err := s.Management.RevertOps(ctx, before)
+	if err != nil {
+		if result != nil {
+			s.undoApply(w, r, result.BeforeOps, http.StatusBadGateway, "Flagsmith revert failed")
+		} else {
+			fail(w, http.StatusBadGateway, "Flagsmith revert failed")
+		}
+		return
+	}
+	if err := s.Store.MarkDeploymentRolledBack(ctx, id); err != nil {
+		s.undoApply(w, r, result.BeforeOps, http.StatusInternalServerError, "could not record the revert")
+		return
+	}
+	s.syncAndPublish(ctx, "policy_reverted", id, result)
+	deployment, err = s.Store.GetPolicyDeployment(ctx, id)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "policy reverted but could not load deployment")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deployment": deployment, "revert_result": result})
+}
+
+func (s *Server) syncAndPublish(ctx context.Context, event string, id int64, result *flagsmith.ApplyResult) {
+	if err := s.Poller.SyncNow(ctx); err != nil {
+		result.Synced = false
+	}
+	s.Broker.Publish(mcp.Event{Type: event, DeploymentID: id})
+}
+
+func (s *Server) reset(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		ResetFlagsmith bool `json:"reset_flagsmith"`
+	}
+	if !readJSON(w, r, &input, true) || (input.ResetFlagsmith && !s.requireManagement(w)) {
+		return
+	}
+	s.mutations.Lock()
+	defer s.mutations.Unlock()
+
+	ctx := r.Context()
+	counts, err := seed.ResetDemo(ctx, s.Store)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "database reset failed")
+		return
+	}
+	result := struct {
+		Database  seed.Counts                   `json:"database"`
+		Flagsmith *flagsmith.EnvironmentSummary `json:"flagsmith,omitempty"`
+	}{Database: counts}
+	if input.ResetFlagsmith {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		defer cancel()
+		result.Flagsmith, err = s.Management.EnsureBaselineSchema(ctx)
+		if err != nil {
+			s.Broker.Publish(mcp.Event{Type: "demo_reset"})
+			fail(w, http.StatusBadGateway, "database reset succeeded, but Flagsmith reset failed")
+			return
+		}
+		if err := s.Poller.SyncNow(ctx); err != nil {
+			s.Broker.Publish(mcp.Event{Type: "demo_reset"})
+			fail(w, http.StatusBadGateway, "database and Flagsmith reset succeeded, but gateway sync failed")
+			return
+		}
+	}
+	s.Broker.Publish(mcp.Event{Type: "demo_reset"})
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) requireManagement(w http.ResponseWriter) bool {
+	if s.Management != nil {
+		return true
+	}
+	fail(w, http.StatusServiceUnavailable, "configure FLAGSMITH_ORG_API_KEY to manage policies")
+	return false
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, dest any, optional bool) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	var body json.RawMessage
+	err := decoder.Decode(&body)
+	if optional && errors.Is(err, io.EOF) {
+		return true
+	}
+	if err == nil && len(body) > 0 && body[0] == '{' {
+		var extra json.RawMessage
+		if errors.Is(decoder.Decode(&extra), io.EOF) {
+			fields := json.NewDecoder(bytes.NewReader(body))
+			fields.DisallowUnknownFields()
+			if fields.Decode(dest) == nil {
+				return true
+			}
+		}
+	}
+	fail(w, http.StatusBadRequest, "expected a valid JSON object")
+	return false
+}
+
+func fail(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Origin")
+		switch origin := r.Header.Get("Origin"); {
+		case origin == "http://localhost:5173" || origin == "http://127.0.0.1:5173":
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, MCP-Protocol-Version, MCP-Session-Id, Last-Event-ID")
+		case origin == "" || origin == "http://"+r.Host || origin == "https://"+r.Host:
+		default:
+			if strings.HasPrefix(r.URL.Path, "/api/") && r.Method != http.MethodGet {
+				fail(w, http.StatusForbidden, "origin is not allowed")
+				return
+			}
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
