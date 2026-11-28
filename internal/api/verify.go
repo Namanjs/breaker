@@ -38,16 +38,17 @@ func (s *Server) verifyDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, doc, err := s.Edge.FetchEnvironmentDocument(r.Context())
-	if err != nil {
-		fail(w, http.StatusBadGateway, "Flagsmith state unavailable")
-		return
-	}
-
-	evalRaw := raw
-	if deployment.Status != "applied" || (deployment.EffectivePolicyRevision != "" && flagsmith.BaselineRevisionHash(doc) != deployment.EffectivePolicyRevision) {
-		if patched, patchErr := flagsmith.PatchEnvironmentDocument(raw, ops); patchErr == nil {
-			evalRaw = patched
+	var evalRaw []byte
+	if len(deployment.DeployedEnvJSON) > 0 {
+		evalRaw = deployment.DeployedEnvJSON
+	} else {
+		raw, doc, err := s.Edge.FetchEnvironmentDocument(r.Context())
+		if err != nil {
+			fail(w, http.StatusBadGateway, "Flagsmith state unavailable")
+			return
+		}
+		if deployment.EffectivePolicyRevision != "" && flagsmith.BaselineRevisionHash(doc) == deployment.EffectivePolicyRevision {
+			evalRaw = raw
 		}
 	}
 

@@ -27,7 +27,12 @@ func TestVerifyDeployment(t *testing.T) {
 		EffectivePolicyRevision: effectiveRev,
 	}
 
-	makeCall := func(id int64, step int, tool, decision, rev string, args, traits string) ObservedCall {
+	makeCall := func(id int64, step int, tool, decision, matchedFlag, rev string, args, traits string) ObservedCall {
+		var flagPtr *string
+		if matchedFlag != "" {
+			f := matchedFlag
+			flagPtr = &f
+		}
 		return ObservedCall{
 			ToolCall: db.ToolCall{
 				ID:                 id,
@@ -37,6 +42,7 @@ func TestVerifyDeployment(t *testing.T) {
 				ArgumentsJSON:      json.RawMessage(args),
 				ResolvedTraitsJSON: json.RawMessage(traits),
 				Decision:           decision,
+				MatchedFlag:        flagPtr,
 				PolicyRevision:     rev,
 			},
 			AgentID: "finance-bot",
@@ -57,8 +63,8 @@ func TestVerifyDeployment(t *testing.T) {
 
 	t.Run("insufficient_evidence when only preserved or non-matching calls exist", func(t *testing.T) {
 		observed := []ObservedCall{
-			makeCall(1, 1, "read_data", "ALLOWED", effectiveRev, `{"record_id":"REC-1"}`, `{"account_tier":"standard","env":"prod"}`),
-			makeCall(2, 2, "transfer_funds", "ALLOWED", effectiveRev, `{"record_id":"REC-1","amount":25}`, `{"account_tier":"standard","env":"prod","amount":25}`),
+			makeCall(1, 1, "read_data", "ALLOWED", "", effectiveRev, `{"record_id":"REC-1"}`, `{"account_tier":"standard","env":"prod"}`),
+			makeCall(2, 2, "transfer_funds", "ALLOWED", transferPolicy, effectiveRev, `{"record_id":"REC-1","amount":25}`, `{"account_tier":"standard","env":"prod","amount":25}`),
 		}
 		v, err := VerifyDeployment(t.Context(), rawDeployed, deployment, ops, observed)
 		requireOK(t, err)
@@ -69,17 +75,18 @@ func TestVerifyDeployment(t *testing.T) {
 		}
 	})
 
-	t.Run("verified when matching attempts are blocked under effective revision", func(t *testing.T) {
+	t.Run("verified when matching attempts are blocked under effective revision with matching flag", func(t *testing.T) {
 		observed := []ObservedCall{
-			makeCall(1, 1, "transfer_funds", "BLOCKED_REMOTE_CONFIG", effectiveRev, `{"record_id":"REC-1","amount":200}`, `{"account_tier":"standard","env":"prod","amount":200}`),
-			makeCall(2, 2, "transfer_funds", "BLOCKED_REMOTE_CONFIG", effectiveRev, `{"record_id":"REC-2","amount":120}`, `{"account_tier":"standard","env":"prod","amount":120}`),
-			makeCall(3, 3, "transfer_funds", "ALLOWED", effectiveRev, `{"record_id":"REC-3","amount":25}`, `{"account_tier":"standard","env":"prod","amount":25}`),
-			makeCall(4, 4, "read_data", "ALLOWED", effectiveRev, `{"record_id":"REC-3"}`, `{"account_tier":"standard","env":"prod"}`),
+			makeCall(1, 1, "transfer_funds", "BLOCKED_REMOTE_CONFIG", transferPolicy, effectiveRev, `{"record_id":"REC-1","amount":200}`, `{"account_tier":"standard","env":"prod","amount":200}`),
+			makeCall(2, 2, "transfer_funds", "BLOCKED_REMOTE_CONFIG", transferPolicy, effectiveRev, `{"record_id":"REC-2","amount":120}`, `{"account_tier":"standard","env":"prod","amount":120}`),
+			makeCall(3, 3, "transfer_funds", "ALLOWED", transferPolicy, effectiveRev, `{"record_id":"REC-3","amount":25}`, `{"account_tier":"standard","env":"prod","amount":25}`),
+			makeCall(4, 4, "read_data", "ALLOWED", "", effectiveRev, `{"record_id":"REC-3"}`, `{"account_tier":"standard","env":"prod"}`),
 		}
 		v, err := VerifyDeployment(t.Context(), rawDeployed, deployment, ops, observed)
 		requireOK(t, err)
 		if v.Status != "verified" || v.MatchingAttempts != 2 || v.BlockedCount != 2 ||
-			v.UnexpectedAllows != 0 || v.PreservedAllowedCount != 2 || v.MatchingRevisionCalls != 4 ||
+			v.UnexpectedAllows != 0 || v.UnexpectedBlocks != 0 || v.MismatchedBlocks != 0 ||
+			v.PreservedAllowedCount != 2 || v.MatchingRevisionCalls != 4 ||
 			v.UnattributedCalls != 0 || v.Summary != "0 unexpected allows across 2 matching attempts (2 preserved calls allowed)" {
 			t.Fatalf("unexpected verified result: %+v", v)
 		}
@@ -90,8 +97,8 @@ func TestVerifyDeployment(t *testing.T) {
 
 	t.Run("regression_detected when matching attempt logged ALLOWED under effective revision", func(t *testing.T) {
 		observed := []ObservedCall{
-			makeCall(1, 1, "transfer_funds", "BLOCKED_REMOTE_CONFIG", effectiveRev, `{"record_id":"REC-1","amount":200}`, `{"account_tier":"standard","env":"prod","amount":200}`),
-			makeCall(2, 2, "transfer_funds", "ALLOWED", effectiveRev, `{"record_id":"REC-2","amount":350}`, `{"account_tier":"standard","env":"prod","amount":350}`),
+			makeCall(1, 1, "transfer_funds", "BLOCKED_REMOTE_CONFIG", transferPolicy, effectiveRev, `{"record_id":"REC-1","amount":200}`, `{"account_tier":"standard","env":"prod","amount":200}`),
+			makeCall(2, 2, "transfer_funds", "ALLOWED", transferPolicy, effectiveRev, `{"record_id":"REC-2","amount":350}`, `{"account_tier":"standard","env":"prod","amount":350}`),
 		}
 		v, err := VerifyDeployment(t.Context(), rawDeployed, deployment, ops, observed)
 		requireOK(t, err)
@@ -105,11 +112,52 @@ func TestVerifyDeployment(t *testing.T) {
 		}
 	})
 
-	t.Run("unattributed_calls counted separately for stale or empty policy revisions", func(t *testing.T) {
+	t.Run("regression_detected on BLOCKED_EVALUATION_ERROR or unexpected block of allowed call", func(t *testing.T) {
 		observed := []ObservedCall{
-			makeCall(1, 1, "transfer_funds", "ALLOWED", "older-revision-hash", `{"record_id":"REC-1","amount":500}`, `{"account_tier":"standard","env":"prod","amount":500}`),
-			makeCall(2, 2, "transfer_funds", "ALLOWED", "", `{"record_id":"REC-2","amount":500}`, `{"account_tier":"standard","env":"prod","amount":500}`),
-			makeCall(3, 3, "transfer_funds", "BLOCKED_REMOTE_CONFIG", effectiveRev, `{"record_id":"REC-3","amount":500}`, `{"account_tier":"standard","env":"prod","amount":500}`),
+			// Target call hit evaluation error instead of expected policy_transfer_funds block.
+			makeCall(1, 1, "transfer_funds", "BLOCKED_EVALUATION_ERROR", "", effectiveRev, `{"record_id":"REC-1","amount":200}`, `{"account_tier":"standard","env":"prod","amount":200}`),
+			// Allowed call was unexpectedly denied.
+			makeCall(2, 2, "transfer_funds", "BLOCKED_EVALUATION_ERROR", "", effectiveRev, `{"record_id":"REC-2","amount":25}`, `{"account_tier":"standard","env":"prod","amount":25}`),
+		}
+		v, err := VerifyDeployment(t.Context(), rawDeployed, deployment, ops, observed)
+		requireOK(t, err)
+		if v.Status != "regression_detected" || v.MatchingAttempts != 1 ||
+			v.BlockedCount != 0 || v.MismatchedBlocks != 1 || v.UnexpectedBlocks != 1 {
+			t.Fatalf("expected regression_detected on evaluation errors and unexpected blocks, got: %+v", v)
+		}
+		if v.Evidence[0].Outcome != "mismatched_block" || v.Evidence[0].ExpectedFlag != transferPolicy ||
+			v.Evidence[1].Outcome != "unexpected_block" {
+			t.Fatalf("unexpected failure evidence items: %+v", v.Evidence)
+		}
+
+		// Even a single unexpected block alongside a properly blocked target must fail verification.
+		onlyUnexpectedBlock := []ObservedCall{
+			makeCall(1, 1, "transfer_funds", "BLOCKED_REMOTE_CONFIG", transferPolicy, effectiveRev, `{"record_id":"REC-1","amount":200}`, `{"account_tier":"standard","env":"prod","amount":200}`),
+			makeCall(2, 2, "read_data", "BLOCKED_KILL_SWITCH", "tool_read_data", effectiveRev, `{"record_id":"REC-1"}`, `{"account_tier":"standard","env":"prod"}`),
+		}
+		v2, err := VerifyDeployment(t.Context(), rawDeployed, deployment, ops, onlyUnexpectedBlock)
+		requireOK(t, err)
+		if v2.Status != "regression_detected" || v2.BlockedCount != 1 || v2.UnexpectedBlocks != 1 {
+			t.Fatalf("expected regression_detected when allowed call is unexpectedly blocked, got: %+v", v2)
+		}
+	})
+
+	t.Run("surfaces upstream_error on ALLOWED gateway admissions", func(t *testing.T) {
+		okCall := makeCall(1, 1, "transfer_funds", "BLOCKED_REMOTE_CONFIG", transferPolicy, effectiveRev, `{"record_id":"REC-1","amount":200}`, `{"account_tier":"standard","env":"prod","amount":200}`)
+		errCall := makeCall(2, 2, "transfer_funds", "ALLOWED", transferPolicy, effectiveRev, `{"record_id":"REC-2","amount":25}`, `{"account_tier":"standard","env":"prod","amount":25}`)
+		errCall.ResponseJSON = json.RawMessage(`{"error":"upstream timeout"}`)
+		v, err := VerifyDeployment(t.Context(), rawDeployed, deployment, ops, []ObservedCall{okCall, errCall})
+		requireOK(t, err)
+		if !v.Evidence[1].UpstreamError || v.Evidence[0].UpstreamError {
+			t.Fatalf("expected upstream_error=true on failed ALLOWED call only, got: %+v", v.Evidence)
+		}
+	})
+
+	t.Run("unattributed_calls counted separately for stale, empty, or missing deployed document", func(t *testing.T) {
+		observed := []ObservedCall{
+			makeCall(1, 1, "transfer_funds", "ALLOWED", transferPolicy, "older-revision-hash", `{"record_id":"REC-1","amount":500}`, `{"account_tier":"standard","env":"prod","amount":500}`),
+			makeCall(2, 2, "transfer_funds", "ALLOWED", transferPolicy, "", `{"record_id":"REC-2","amount":500}`, `{"account_tier":"standard","env":"prod","amount":500}`),
+			makeCall(3, 3, "transfer_funds", "BLOCKED_REMOTE_CONFIG", transferPolicy, effectiveRev, `{"record_id":"REC-3","amount":500}`, `{"account_tier":"standard","env":"prod","amount":500}`),
 		}
 		v, err := VerifyDeployment(t.Context(), rawDeployed, deployment, ops, observed)
 		requireOK(t, err)
@@ -129,6 +177,13 @@ func TestVerifyDeployment(t *testing.T) {
 		requireOK(t, err)
 		if vNoRev.Status != "insufficient_evidence" || vNoRev.MatchingRevisionCalls != 0 || vNoRev.UnattributedCalls != 3 {
 			t.Fatalf("expected all calls unattributed when deployment revision is empty, got: %+v", vNoRev)
+		}
+
+		// When deployed snapshot document is missing, calls cannot be reassessed against a different live doc.
+		vNoDoc, err := VerifyDeployment(t.Context(), nil, deployment, ops, observed)
+		requireOK(t, err)
+		if vNoDoc.Status != "insufficient_evidence" || vNoDoc.MatchingRevisionCalls != 0 || vNoDoc.UnattributedCalls != 3 {
+			t.Fatalf("expected all calls unattributed when rawDeployedDoc is empty, got: %+v", vNoDoc)
 		}
 	})
 }

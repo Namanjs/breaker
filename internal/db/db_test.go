@@ -371,6 +371,20 @@ func TestStore(t *testing.T) {
 			t.Fatalf("ListRecentRunsWithCalls(2) = %+v", recent2)
 		}
 
+		// SQL-level call cap trims total calls across runs without aggregating unbounded calls.
+		boundedCalls, err := store.ListRecentRunsWithCallsBounded(ctx, "", 10, 2)
+		requireOK(t, err)
+		totalCalls := 0
+		for _, r := range boundedCalls {
+			totalCalls += len(r.Calls)
+		}
+		if totalCalls != 2 || len(boundedCalls) != 3 ||
+			boundedCalls[0].RunID != "freeze-run-3" || len(boundedCalls[0].Calls) != 1 ||
+			boundedCalls[1].RunID != "freeze-run-2" || len(boundedCalls[1].Calls) != 1 ||
+			boundedCalls[2].RunID != "freeze-run-1" || len(boundedCalls[2].Calls) != 0 {
+			t.Fatalf("ListRecentRunsWithCallsBounded(maxCalls=2) = %+v (totalCalls=%d)", boundedCalls, totalCalls)
+		}
+
 		frozen, err := store.ListRunsByCallIDs(ctx, frozenIDs)
 		requireOK(t, err)
 		if len(frozen) != 2 ||
@@ -407,11 +421,11 @@ func TestStore(t *testing.T) {
 		if dep.EffectivePolicyRevision != "rev-initial" {
 			t.Fatalf("effective_policy_revision = %q, want rev-initial", dep.EffectivePolicyRevision)
 		}
-		requireOK(t, store.UpdateDeploymentEffectiveRevision(ctx, depID, "rev-synced"))
+		requireOK(t, store.UpdateDeploymentEffectiveState(ctx, depID, "rev-synced", json.RawMessage(`{"id":17,"api_key":"k"}`)))
 		dep, err = store.GetPolicyDeployment(ctx, depID)
 		requireOK(t, err)
-		if dep.EffectivePolicyRevision != "rev-synced" {
-			t.Fatalf("updated effective_policy_revision = %q, want rev-synced", dep.EffectivePolicyRevision)
+		if dep.EffectivePolicyRevision != "rev-synced" || len(dep.DeployedEnvJSON) == 0 {
+			t.Fatalf("updated effective state mismatch: rev=%q, deployed_env_json=%s", dep.EffectivePolicyRevision, dep.DeployedEnvJSON)
 		}
 		if err := store.UpdateDeploymentEffectiveRevision(ctx, 9999999, "rev-x"); !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatalf("missing deployment update returned %v, want pgx.ErrNoRows", err)

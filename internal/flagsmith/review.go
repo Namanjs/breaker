@@ -81,6 +81,9 @@ func TraceFingerprint(runs []db.RunWithCalls) string {
 
 	entries := make([]canonicalRun, 0, len(ordered))
 	for _, run := range ordered {
+		if len(run.Calls) == 0 {
+			continue
+		}
 		calls := slices.Clone(run.Calls)
 		slices.SortStableFunc(calls, func(a, b db.ToolCall) int {
 			return cmp.Or(cmp.Compare(a.StepIndex, b.StepIndex), cmp.Compare(a.ID, b.ID))

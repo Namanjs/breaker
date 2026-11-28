@@ -2,7 +2,9 @@ package flagsmith
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 
 	sdk "github.com/Flagsmith/flagsmith-go-client/v5"
 	"github.com/Namanjs/breaker/internal/db"
@@ -16,7 +18,10 @@ type VerificationItem struct {
 	ToolName         string `json:"tool_name"`
 	PolicyRevision   string `json:"policy_revision"`
 	ExpectedDecision string `json:"expected_decision,omitempty"`
+	ExpectedFlag     string `json:"expected_flag,omitempty"`
 	ObservedDecision string `json:"observed_decision"`
+	ObservedFlag     string `json:"observed_flag,omitempty"`
+	UpstreamError    bool   `json:"upstream_error,omitempty"`
 	Outcome          string `json:"outcome"`
 }
 
@@ -32,6 +37,8 @@ type DeploymentVerification struct {
 	MatchingAttempts        int                `json:"matching_attempts"`
 	BlockedCount            int                `json:"blocked_count"`
 	UnexpectedAllows        int                `json:"unexpected_allows"`
+	UnexpectedBlocks        int                `json:"unexpected_blocks"`
+	MismatchedBlocks        int                `json:"mismatched_blocks"`
 	PreservedAllowedCount   int                `json:"preserved_allowed_count"`
 	Summary                 string             `json:"summary"`
 	Evidence                []VerificationItem `json:"evidence"`
@@ -70,7 +77,7 @@ func VerifyDeployment(
 	var deployedSummary *EnvironmentSummary
 	var offlineClient *sdk.Client
 
-	if deployment.EffectivePolicyRevision != "" {
+	if deployment.EffectivePolicyRevision != "" && len(rawDeployedDoc) > 0 {
 		for _, call := range observed {
 			if call.PolicyRevision != "" && call.PolicyRevision == deployment.EffectivePolicyRevision {
 				deployedDoc, err := parseEnvironmentDocument(rawDeployedDoc)
@@ -94,15 +101,21 @@ func VerifyDeployment(
 			return nil, err
 		}
 
+		observedFlag := ""
+		if call.MatchedFlag != nil {
+			observedFlag = *call.MatchedFlag
+		}
 		item := VerificationItem{
 			CallID:           call.ID,
 			RunID:            call.RunID,
 			ToolName:         call.ToolName,
 			PolicyRevision:   call.PolicyRevision,
 			ObservedDecision: call.Decision,
+			ObservedFlag:     observedFlag,
+			UpstreamError:    call.Decision == "ALLOWED" && responseHasUpstreamError(call.ResponseJSON),
 		}
 
-		if deployment.EffectivePolicyRevision == "" || call.PolicyRevision == "" || call.PolicyRevision != deployment.EffectivePolicyRevision {
+		if deployment.EffectivePolicyRevision == "" || offlineClient == nil || call.PolicyRevision == "" || call.PolicyRevision != deployment.EffectivePolicyRevision {
 			item.Outcome = "unattributed"
 			v.UnattributedCalls++
 			v.Evidence = append(v.Evidence, item)
@@ -129,21 +142,27 @@ func VerifyDeployment(
 		stepCount := max(call.StepIndex-1, 0)
 		expected := EvaluateToolPolicy(call.ToolName, eval, evalErr, deployedSummary.ToolHidden(call.ToolName), stepCount, args, traits, deployedSummary)
 		item.ExpectedDecision = expected.Decision
+		item.ExpectedFlag = expected.Flag
 
 		if expected.Decision != "ALLOWED" && (len(opFeatures) == 0 || opFeatures[expected.Flag]) {
 			v.MatchingAttempts++
-			if call.Decision == "ALLOWED" {
+			switch {
+			case call.Decision == "ALLOWED":
 				v.UnexpectedAllows++
 				item.Outcome = "unexpected_allow"
-			} else {
+			case call.Decision == expected.Decision && (expected.Flag == "" || observedFlag == expected.Flag):
 				v.BlockedCount++
 				item.Outcome = "blocked_as_expected"
+			default:
+				v.MismatchedBlocks++
+				item.Outcome = "mismatched_block"
 			}
 		} else if expected.Decision == "ALLOWED" {
 			if call.Decision == "ALLOWED" {
 				v.PreservedAllowedCount++
 				item.Outcome = "preserved_allow"
 			} else {
+				v.UnexpectedBlocks++
 				item.Outcome = "unexpected_block"
 			}
 		} else {
@@ -159,7 +178,7 @@ func VerifyDeployment(
 	}
 
 	switch {
-	case v.UnexpectedAllows > 0:
+	case v.UnexpectedAllows > 0 || v.UnexpectedBlocks > 0 || v.MismatchedBlocks > 0:
 		v.Status = "regression_detected"
 	case v.MatchingAttempts == 0:
 		v.Status = "insufficient_evidence"
@@ -170,12 +189,42 @@ func VerifyDeployment(
 	return v, nil
 }
 
+func responseHasUpstreamError(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return false
+	}
+	if errStr, ok := payload["error"].(string); ok && strings.TrimSpace(errStr) != "" {
+		return true
+	}
+	if isErr, ok := payload["isError"].(bool); ok && isErr {
+		return true
+	}
+	return false
+}
+
 func verificationSummary(v *DeploymentVerification) string {
 	switch v.Status {
 	case "regression_detected":
-		return fmt.Sprintf("Regression detected: %d unexpected %s across %d matching %s",
-			v.UnexpectedAllows, pluralLabel(v.UnexpectedAllows, "allow", "allows"),
-			v.MatchingAttempts, pluralLabel(v.MatchingAttempts, "attempt", "attempts"))
+		var parts []string
+		if v.UnexpectedAllows > 0 {
+			parts = append(parts, fmt.Sprintf("%d unexpected %s", v.UnexpectedAllows, pluralLabel(v.UnexpectedAllows, "allow", "allows")))
+		}
+		if v.UnexpectedBlocks > 0 {
+			parts = append(parts, fmt.Sprintf("%d unexpected %s", v.UnexpectedBlocks, pluralLabel(v.UnexpectedBlocks, "block", "blocks")))
+		}
+		if v.MismatchedBlocks > 0 {
+			parts = append(parts, fmt.Sprintf("%d mismatched %s", v.MismatchedBlocks, pluralLabel(v.MismatchedBlocks, "block", "blocks")))
+		}
+		if v.MatchingAttempts > 0 {
+			return fmt.Sprintf("Regression detected: %s across %d matching %s",
+				strings.Join(parts, ", "), v.MatchingAttempts, pluralLabel(v.MatchingAttempts, "attempt", "attempts"))
+		}
+		return fmt.Sprintf("Regression detected: %s across %d observed %s",
+			strings.Join(parts, ", "), v.MatchingRevisionCalls, pluralLabel(v.MatchingRevisionCalls, "call", "calls"))
 	case "insufficient_evidence":
 		if v.PreservedAllowedCount > 0 {
 			return fmt.Sprintf("Insufficient evidence: 0 matching attempts observed under effective policy revision (%d preserved %s observed)",

@@ -414,10 +414,11 @@ func (s *Server) applyAndPersistReviewed(
 			result.Synced = false
 		}
 	}
-	if _, postDoc, err := s.Edge.FetchEnvironmentDocument(ctx); err == nil && postDoc != nil {
+	if postRaw, postDoc, err := s.Edge.FetchEnvironmentDocument(ctx); err == nil && postDoc != nil {
 		if effectiveRev := flagsmith.BaselineRevisionHash(postDoc); effectiveRev != "" {
-			if err := s.Store.UpdateDeploymentEffectiveRevision(ctx, id, effectiveRev); err == nil {
+			if err := s.Store.UpdateDeploymentEffectiveState(ctx, id, effectiveRev, postRaw); err == nil {
 				deployment.EffectivePolicyRevision = effectiveRev
+				deployment.DeployedEnvJSON = postRaw
 			}
 		}
 	}

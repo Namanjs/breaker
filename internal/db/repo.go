@@ -82,6 +82,7 @@ type PolicyDeployment struct {
 	ReviewID                *int64          `json:"review_id,omitempty"`
 	ApprovedBy              string          `json:"approved_by"`
 	EffectivePolicyRevision string          `json:"effective_policy_revision"`
+	DeployedEnvJSON         json.RawMessage `json:"-"`
 	CreatedAt               time.Time       `json:"created_at"`
 	RolledBackAt            *time.Time      `json:"rolled_back_at"`
 }
@@ -116,7 +117,7 @@ const callColumns = `id, run_id, step_index, tool_name, arguments_json, resolved
 	block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json,
 	dependency_kind, depends_on_step, policy_revision, created_at`
 const deploymentColumns = `id, prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
-	status, approval_mode, review_id, approved_by, effective_policy_revision, created_at, rolled_back_at`
+	status, approval_mode, review_id, approved_by, effective_policy_revision, deployed_env_json, created_at, rolled_back_at`
 const reviewColumns = `id, prompt, summary, rationale, ops_json, baseline_env_revision, trace_fingerprint,
 	reviewed_call_ids, report_json, report_hash, status, reviewed_by, superseded_by_review_id, deployment_id, created_at, decided_at`
 
@@ -244,21 +245,48 @@ func (s *Store) ListRunsWithCalls(ctx context.Context, sourceFilter string) ([]R
 }
 
 // ListRecentRunsWithCalls lists up to maxRuns recent runs with their calls,
-// defaulting to the seeded and live sources.
+// enforcing MaxReplayCalls directly in SQL so unbounded call lists are never
+// aggregated into JSONB before Go receives them.
 func (s *Store) ListRecentRunsWithCalls(ctx context.Context, sourceFilter string, maxRuns int) ([]RunWithCalls, error) {
+	return s.ListRecentRunsWithCallsBounded(ctx, sourceFilter, maxRuns, MaxReplayCalls)
+}
+
+// ListRecentRunsWithCallsBounded lists up to maxRuns recent runs and at most
+// maxCalls total tool calls across those runs, enforced in SQL.
+func (s *Store) ListRecentRunsWithCallsBounded(ctx context.Context, sourceFilter string, maxRuns, maxCalls int) ([]RunWithCalls, error) {
 	if maxRuns <= 0 {
 		maxRuns = MaxReplayRuns
 	}
+	if maxCalls <= 0 {
+		maxCalls = MaxReplayCalls
+	}
 	runs, err := queryMany[RunWithCalls](ctx, s, `
-		SELECT `+runColumns+`,
-			COALESCE((
-				SELECT jsonb_agg(to_jsonb(call) ORDER BY call.step_index, call.id)
-				FROM tool_calls AS call WHERE call.run_id = run.run_id
-			), '[]'::jsonb) AS calls
-		FROM agent_runs AS run
-		WHERE $1 = 'all' OR ($1 = '' AND run.source IN ('seeded', 'live')) OR run.source = $1
-		ORDER BY run.created_at DESC, run.run_id
-		LIMIT $2`, sourceFilter, maxRuns)
+		WITH recent_runs AS (
+			SELECT `+runColumns+`
+			FROM agent_runs AS run
+			WHERE $1 = 'all' OR ($1 = '' AND run.source IN ('seeded', 'live')) OR run.source = $1
+			ORDER BY run.created_at DESC, run.run_id
+			LIMIT $2
+		),
+		bounded_calls AS (
+			SELECT call.*,
+				ROW_NUMBER() OVER (ORDER BY r.created_at DESC, r.run_id, call.step_index, call.id) AS rn
+			FROM tool_calls AS call
+			JOIN recent_runs AS r ON r.run_id = call.run_id
+		),
+		grouped_calls AS (
+			SELECT run_id,
+				jsonb_agg(to_jsonb(bc) - 'rn' ORDER BY bc.step_index, bc.id) AS calls
+			FROM bounded_calls AS bc
+			WHERE bc.rn <= $3
+			GROUP BY run_id
+		)
+		SELECT r.run_id, r.source, r.agent_id, r.env, r.record_id, r.tier, r.task_id,
+			r.request_message, r.final_reply, r.status, r.created_at,
+			COALESCE(gc.calls, '[]'::jsonb) AS calls
+		FROM recent_runs AS r
+		LEFT JOIN grouped_calls AS gc ON gc.run_id = r.run_id
+		ORDER BY r.created_at DESC, r.run_id`, sourceFilter, maxRuns, maxCalls)
 	if err == nil && runs == nil {
 		runs = []RunWithCalls{}
 	}
@@ -336,15 +364,19 @@ func (s *Store) InsertPolicyDeployment(ctx context.Context, deployment PolicyDep
 	if approvalMode == "" {
 		approvalMode = "human_approved"
 	}
+	var deployedEnv any
+	if len(deployment.DeployedEnvJSON) > 0 {
+		deployedEnv = deployment.DeployedEnvJSON
+	}
 	var id int64
 	err := s.executor().QueryRow(ctx, `
 		INSERT INTO policy_deployments (
 			prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
-			status, approval_mode, review_id, approved_by, effective_policy_revision, rolled_back_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+			status, approval_mode, review_id, approved_by, effective_policy_revision, deployed_env_json, rolled_back_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING id`, deployment.Prompt, deployment.Summary, deployment.Rationale, deployment.OpsJSON,
 		deployment.BeforeSnapshotJSON, deployment.WhatIfSummaryJSON, deployment.Status, approvalMode,
-		deployment.ReviewID, deployment.ApprovedBy, deployment.EffectivePolicyRevision, deployment.RolledBackAt).Scan(&id)
+		deployment.ReviewID, deployment.ApprovedBy, deployment.EffectivePolicyRevision, deployedEnv, deployment.RolledBackAt).Scan(&id)
 	return id, err
 }
 
@@ -450,10 +482,19 @@ func (s *Store) GetPolicyDeployment(ctx context.Context, id int64) (PolicyDeploy
 }
 
 func (s *Store) UpdateDeploymentEffectiveRevision(ctx context.Context, deploymentID int64, revision string) error {
+	return s.UpdateDeploymentEffectiveState(ctx, deploymentID, revision, nil)
+}
+
+func (s *Store) UpdateDeploymentEffectiveState(ctx context.Context, deploymentID int64, revision string, deployedEnvJSON json.RawMessage) error {
+	var envParam any
+	if len(deployedEnvJSON) > 0 {
+		envParam = deployedEnvJSON
+	}
 	result, err := s.executor().Exec(ctx, `
 		UPDATE policy_deployments
-		SET effective_policy_revision = $2
-		WHERE id = $1`, deploymentID, revision)
+		SET effective_policy_revision = $2,
+		    deployed_env_json = COALESCE($3, deployed_env_json)
+		WHERE id = $1`, deploymentID, revision, envParam)
 	if err == nil && result.RowsAffected() == 0 {
 		return pgx.ErrNoRows
 	}

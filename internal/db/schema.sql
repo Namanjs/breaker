@@ -128,4 +128,5 @@ CREATE INDEX IF NOT EXISTS idx_policy_reviews_created ON policy_reviews(created_
 ALTER TABLE policy_deployments
     ADD COLUMN IF NOT EXISTS review_id BIGINT NULL REFERENCES policy_reviews(id),
     ADD COLUMN IF NOT EXISTS approved_by TEXT NOT NULL DEFAULT '',
-    ADD COLUMN IF NOT EXISTS effective_policy_revision TEXT NOT NULL DEFAULT '';
+    ADD COLUMN IF NOT EXISTS effective_policy_revision TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS deployed_env_json JSONB NULL;

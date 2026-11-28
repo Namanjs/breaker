@@ -40,6 +40,8 @@ func TestMain(m *testing.M) {
 				run = runMultiBetaUpstream
 			case "multi-dup":
 				run = runMultiDupUpstream
+			case "precision":
+				run = runPrecisionUpstream
 			}
 		}
 		if err := run(); err != nil {
@@ -120,6 +122,17 @@ func runMultiDupUpstream() error {
 	sdk.AddTool(server, &sdk.Tool{Name: "alpha_ping", Description: "Duplicate tool name."},
 		func(_ context.Context, _ *sdk.CallToolRequest, _ struct{}) (*sdk.CallToolResult, map[string]string, error) {
 			return nil, map[string]string{"upstream": "dup"}, nil
+		})
+	return server.Run(context.Background(), &sdk.StdioTransport{})
+}
+
+func runPrecisionUpstream() error {
+	server := sdk.NewServer(&sdk.Implementation{Name: "precision-upstream"}, nil)
+	sdk.AddTool(server, &sdk.Tool{Name: "ledger_check", Description: "Inspect an exact 64-bit account ID."},
+		func(_ context.Context, _ *sdk.CallToolRequest, args struct {
+			AccountID int64 `json:"account_id"`
+		}) (*sdk.CallToolResult, map[string]string, error) {
+			return nil, map[string]string{"account_id": strconv.FormatInt(args.AccountID, 10)}, nil
 		})
 	return server.Run(context.Background(), &sdk.StdioTransport{})
 }
@@ -756,6 +769,69 @@ func TestTrustBoundaryAndDependencyHeaders(t *testing.T) {
 	})
 }
 
+func TestGatewayLargeIntegerPrecisionAndRevisionSkew(t *testing.T) {
+	store := isolatedStore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+
+	makeDoc := func(version string, allowedVal string) []byte {
+		return []byte(fmt.Sprintf(`{
+			"id":17,"api_key":"fixture-environment-key","updated_at":%q,
+			"project":{"id":23,"organisation":{"id":1},"segments":[]},
+			"feature_states":[
+				{"django_id":111,"enabled":true,"feature":{"id":111,"name":"tool_ledger_check","type":"STANDARD"},"feature_state_value":null},
+				{"django_id":112,"enabled":true,"feature":{"id":112,"name":"policy_ledger_check","type":"STANDARD"},
+				 "feature_state_value":"{\"arg_rules\":[{\"field\":\"account_id\",\"allowed_values\":[%s]}],\"fallback_message\":\"Account ID not allowlisted.\"}"}
+			]
+		}`, version, allowedVal))
+	}
+
+	mock := newEdgeMock(t)
+	v1 := makeDoc("v1", "9007199254740992")
+	mock.document.Store(&v1)
+	edge := flagsmith.NewEdgeClient(mock.URL, "test-server-key")
+
+	cfg := config.Config{
+		UpstreamCmd: strconv.Quote(os.Args[0]) + ` store-mcp "precision"`,
+	}
+	gateway, err := NewGateway(ctx, cfg, store, edge, HeaderAndArgResolver{}, nil)
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, gateway.Close()) })
+	poller := NewPoller(gateway, 50*time.Millisecond)
+	t.Cleanup(poller.Close)
+	requireOK(t, poller.SyncNow(ctx))
+
+	server := httptest.NewServer(gateway.HTTPHandler())
+	t.Cleanup(server.Close)
+	client := connectClient(t, ctx, server.URL, http.Header{"X-Run-Id": {"run-precision"}}, nil)
+
+	// 1. Exact integer 2^53 (9007199254740992) is ALLOWED; 2^53+1 (9007199254740993) is BLOCKED.
+	allowed := callTool(t, ctx, client, "ledger_check", map[string]any{"account_id": json.Number("9007199254740992")})
+	if allowed.IsError || resultObject(t, allowed)["account_id"] != "9007199254740992" {
+		t.Fatalf("expected 9007199254740992 allowed, got %+v", allowed)
+	}
+	blocked := callTool(t, ctx, client, "ledger_check", map[string]any{"account_id": json.Number("9007199254740993")})
+	expectBlock(t, blocked, "BLOCKED_REMOTE_CONFIG")
+
+	run := traceRun(t, ctx, store, "run-precision")
+	if len(run.Calls) != 2 || run.Calls[0].PolicyRevision == "" || run.Calls[1].PolicyRevision == "" {
+		t.Fatalf("expected synchronized calls to carry policy revision, got %+v", run.Calls)
+	}
+
+	// 2. Simulate Edge/poller revision skew: /identities/ serves v2 while gateway poller still holds v1.
+	// Gateway must NOT stamp v1's PolicyRevision onto a decision evaluated under v2!
+	v2 := makeDoc("v2", "9007199254740993")
+	mock.identitiesDoc.Store(&v2)
+	skewed := callTool(t, ctx, client, "ledger_check", map[string]any{"account_id": json.Number("9007199254740993")})
+	if skewed.IsError {
+		t.Fatalf("expected v2 Edge evaluation to allow 9007199254740993, got %+v", skewed)
+	}
+	run = traceRun(t, ctx, store, "run-precision")
+	if len(run.Calls) != 3 || run.Calls[2].PolicyRevision != "" {
+		t.Fatalf("expected skewed call to remain unattributed (empty PolicyRevision), got %+v", run.Calls[2])
+	}
+}
+
 func isolatedStore(t *testing.T) *db.Store {
 	t.Helper()
 	dsn := os.Getenv("DATABASE_URL")
@@ -798,10 +874,11 @@ func isolatedStore(t *testing.T) *db.Store {
 
 type edgeMock struct {
 	*httptest.Server
-	document     atomic.Pointer[[]byte]
-	fetches      atomic.Int64
-	lastIdentity atomic.Pointer[string]
-	lastTraits   atomic.Pointer[map[string]any]
+	document      atomic.Pointer[[]byte]
+	identitiesDoc atomic.Pointer[[]byte]
+	fetches       atomic.Int64
+	lastIdentity  atomic.Pointer[string]
+	lastTraits    atomic.Pointer[map[string]any]
 }
 
 func newEdgeMock(t *testing.T) *edgeMock {
@@ -819,6 +896,9 @@ func newEdgeMock(t *testing.T) *edgeMock {
 			mock.fetches.Add(1)
 			_, _ = w.Write(raw)
 		case r.Method == http.MethodPost && r.URL.Path == "/identities/":
+			if override := mock.identitiesDoc.Load(); override != nil {
+				raw = *override
+			}
 			var identity flagsmithSDK.IdentityTraits
 			if err := json.NewDecoder(r.Body).Decode(&identity); err != nil {
 				t.Error(err)

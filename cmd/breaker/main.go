@@ -198,6 +198,10 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 		AuthRequired: len(cfg.ClientTokens) > 0,
 	})
 	defer demo.Close()
+	protectedTools := cfg.ProtectedTools
+	if bundledStore && len(protectedTools) == 0 {
+		protectedTools = []string{"read_data", "send_message"}
+	}
 	console := &api.Server{
 		Store:          store,
 		Edge:           edge,
@@ -207,7 +211,7 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 		Runner:         demo,
 		CORSOrigins:    cfg.CORSOrigins,
 		OperatorTokens: cfg.OperatorTokens,
-		ProtectedTools: cfg.ProtectedTools,
+		ProtectedTools: protectedTools,
 		ToolCatalog:    gateway.ToolCatalog,
 	}
 	if cfg.FlagsmithOrgAPIKey != "" {

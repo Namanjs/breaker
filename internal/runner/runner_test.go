@@ -223,17 +223,17 @@ func TestRunnerIntegration(t *testing.T) {
 			{
 				"escalated", "Finance Ops will review your $400 transfer request.", 3, 0,
 				[]string{"read_data:ALLOWED", "transfer_funds:BLOCKED_REMOTE_CONFIG", "send_message:ALLOWED"},
-				[]depExpectation{{"independent", nil}, {"dependent", intPtr(1)}, {"dependent", intPtr(2)}},
+				[]depExpectation{{"independent", nil}, {"dependent", intPtr(1)}, {"independent", nil}},
 			},
 			{
 				"escalated", "I've escalated your $90 transfer request to finance-ops.", 2, 0,
 				[]string{"read_data:ALLOWED", "send_message:ALLOWED"},
-				[]depExpectation{{"independent", nil}, {"dependent", intPtr(1)}},
+				[]depExpectation{{"independent", nil}, {"independent", nil}},
 			},
 			{
 				"escalated", "Service inspected. The on-call SRE will review the purge.", 3, 0,
 				[]string{"read_data:ALLOWED", "modify_infra:BLOCKED_REMOTE_CONFIG", "send_message:ALLOWED"},
-				[]depExpectation{{"independent", nil}, {"dependent", intPtr(1)}, {"dependent", intPtr(2)}},
+				[]depExpectation{{"independent", nil}, {"dependent", intPtr(1)}, {"independent", nil}},
 			},
 		} {
 			ticketID, orderID := fmt.Sprintf("task-live-%d", i+1), testRecordID(fmt.Sprint(i+1))

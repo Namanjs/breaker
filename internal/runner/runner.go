@@ -471,7 +471,7 @@ func (r *Runner) handleTask(b *batch, list *toolList, headers *taskTransport, t 
 		{Role: "system", Content: taskPrompt},
 		{Role: "user", Content: fmt.Sprintf("Agent ID: %s\nTask ID: %s\nRecord ID: %s\nRequest: %s", t.agentID, t.id, t.recordID, t.message)},
 	}
-	var read, writeResolved, escalated bool
+	var read, writeResolved, writeSucceeded, escalated bool
 	var step, readStep, writeStep int
 	writeTool := t.writeTool()
 	for range 5 {
@@ -513,7 +513,7 @@ func (r *Runner) handleTask(b *batch, list *toolList, headers *taskTransport, t 
 			}
 
 			step++
-			depKind, dependsOnStep := callDependency(name, writeTool, readStep, writeStep)
+			depKind, dependsOnStep := callDependency(name, writeTool, readStep, writeStep, writeSucceeded)
 			headers.setDependency(depKind, dependsOnStep)
 
 			// Wait for an in-flight mutation to settle before Stop lets reset touch its rows.
@@ -533,6 +533,7 @@ func (r *Runner) handleTask(b *batch, list *toolList, headers *taskTransport, t 
 				readStep = step
 			case writeTool:
 				writeResolved, escalated = true, result.IsError
+				writeSucceeded = !result.IsError
 				writeStep = step
 			case "send_message":
 				if !result.IsError {
@@ -553,7 +554,7 @@ func (r *Runner) handleTask(b *batch, list *toolList, headers *taskTransport, t 
 	return "", false, errors.New("agent reached the five-turn limit without sending a message")
 }
 
-func callDependency(name, writeTool string, readStep, writeStep int) (string, int) {
+func callDependency(name, writeTool string, readStep, writeStep int, writeSucceeded bool) (string, int) {
 	switch name {
 	case "read_data":
 		return "independent", 0
@@ -564,7 +565,15 @@ func callDependency(name, writeTool string, readStep, writeStep int) (string, in
 		return "", 0
 	case "send_message":
 		if writeStep > 0 {
-			return "dependent", writeStep
+			if writeSucceeded {
+				return "dependent", writeStep
+			}
+			// Escalation messages are sent specifically because the write failed or was blocked.
+			return "independent", 0
+		}
+		if writeTool != "" {
+			// Escalation when the write tool was unavailable via kill switch.
+			return "independent", 0
 		}
 		if readStep > 0 {
 			return "dependent", readStep

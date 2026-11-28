@@ -1053,6 +1053,28 @@ func TestPolicyReviewsAndDriftSafety(t *testing.T) {
 	// Re-approving an already-approved review returns 409 Conflict.
 	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", fresh1.ID), `{"reviewed_by":"other@ops"}`, 409, nil)
 
+	// 4a. Empty live run (0 tool calls) must NOT cause 409 REVIEW_DRIFTED loop on approval.
+	requireOK(t, store.UpsertAgentRun(t.Context(), db.AgentRun{
+		RunID: "live-empty-run", Source: "live", AgentID: "finance-bot", Env: "prod",
+		RecordID: "REC-2002", Tier: "standard", TaskID: "task-empty-1", Status: "stopped",
+	}))
+	var emptyRunReview struct {
+		Review db.PolicyReview `json:"review"`
+	}
+	request(t, handler, "POST", "/api/reviews",
+		`{"prompt":"Empty run approval check","summary":"Pause transfers","rationale":"Ensure empty run does not drift","ops":`+killOps+`}`,
+		200, &emptyRunReview)
+	var emptyRunApproved struct {
+		Review     db.PolicyReview     `json:"review"`
+		Deployment db.PolicyDeployment `json:"deployment"`
+	}
+	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", emptyRunReview.Review.ID), `{"reviewed_by":"naman@ops"}`, 200, &emptyRunApproved)
+	if emptyRunApproved.Review.Status != "approved" {
+		t.Fatalf("expected approval with empty live run to succeed, got %+v", emptyRunApproved)
+	}
+	// Revert the kill switch so subsequent steps start from the previous baseline.
+	request(t, handler, "POST", fmt.Sprintf("/api/policies/%d/revert", emptyRunApproved.Deployment.ID), "", 200, nil)
+
 	// 4b. Vanishing/mutating an underlying frozen call STILL triggers 409 REVIEW_DRIFTED.
 	var vanishCreate struct {
 		Review db.PolicyReview `json:"review"`
@@ -1247,8 +1269,10 @@ func TestDeploymentVerificationAPI(t *testing.T) {
 		ResponseJSON:       json.RawMessage(`{}`), DependencyKind: "independent", PolicyRevision: "stale-rev",
 	})
 	requireOK(t, err)
+	policyFlag := "policy_transfer_funds"
 	_, err = store.InsertToolCall(t.Context(), db.ToolCall{
 		RunID: "live-verify-1", StepIndex: 2, ToolName: "transfer_funds", Decision: "BLOCKED_REMOTE_CONFIG",
+		MatchedFlag:        &policyFlag,
 		ArgumentsJSON:      json.RawMessage(`{"record_id":"REC-2002","amount":400}`),
 		ResolvedTraitsJSON: json.RawMessage(`{"agent_id":"finance-bot","env":"prod","account_tier":"standard","amount":400}`),
 		ResponseJSON:       json.RawMessage(`{}`), DependencyKind: "independent", PolicyRevision: dep.EffectivePolicyRevision,
@@ -1268,6 +1292,23 @@ func TestDeploymentVerificationAPI(t *testing.T) {
 		postVerify.MatchingRevisionCalls != 2 || postVerify.MatchingAttempts != 1 ||
 		postVerify.BlockedCount != 1 || postVerify.UnexpectedAllows != 0 || postVerify.PreservedAllowedCount != 1 {
 		t.Fatalf("unexpected post-traffic verification: %+v", postVerify)
+	}
+
+	// Mutating an unrelated live flag later must NOT alter verification of the older deployment
+	// because /verify evaluates against the persisted DeployedEnvJSON snapshot.
+	var killCreate struct {
+		Review db.PolicyReview `json:"review"`
+	}
+	request(t, handler, "POST", "/api/reviews",
+		`{"prompt":"Pause transfers later","summary":"Kill switch","rationale":"Mutate live env","ops":`+killOps+`}`,
+		200, &killCreate)
+	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", killCreate.Review.ID), `{"reviewed_by":"sre@ops"}`, 200, nil)
+
+	var afterLaterDeploy flagsmith.DeploymentVerification
+	request(t, handler, "GET", fmt.Sprintf("/api/deployments/%d/verify", dep.ID), "", 200, &afterLaterDeploy)
+	if afterLaterDeploy.Status != "verified" || afterLaterDeploy.BlockedCount != 1 ||
+		afterLaterDeploy.MismatchedBlocks != 0 || afterLaterDeploy.UnexpectedBlocks != 0 {
+		t.Fatalf("later live Flagsmith change corrupted older deployment verification: %+v", afterLaterDeploy)
 	}
 
 	// Regression check + rolled_back evaluation.

@@ -308,7 +308,6 @@ func boundReplayRuns(runs []db.RunWithCalls, maxCalls int) []db.RunWithCalls {
 	remaining := maxCalls
 	for _, run := range runs {
 		if len(run.Calls) == 0 {
-			bounded = append(bounded, run)
 			continue
 		}
 		if remaining == 0 {

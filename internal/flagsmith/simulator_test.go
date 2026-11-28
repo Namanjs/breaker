@@ -718,6 +718,29 @@ func TestArgRulesLiveAndSimulate(t *testing.T) {
 			t.Fatalf("expected string '42' not to match number 42, got %+v", got)
 		}
 	})
+
+	t.Run("exact precision for integers above 2^53 in Simulate and EvaluateToolPolicy", func(t *testing.T) {
+		const tool = "approve_ledger"
+		const policyFlag = "policy_" + tool
+		policyRaw := json.RawMessage(`{"arg_rules":[{"field":"account_id","allowed_values":[9007199254740992]}],"fallback_message":"Exact account_id mismatch."}`)
+		raw := withExtraFeatures(t, readFixture(t), "tool_"+tool, policyFlag)
+		runs := []db.RunWithCalls{{
+			AgentRun: db.AgentRun{RunID: "big-int-run", AgentID: "ops-bot", Env: "prod", Tier: "standard"},
+			Calls: []db.ToolCall{
+				{ID: 1, StepIndex: 1, ToolName: tool, ArgumentsJSON: json.RawMessage(`{"account_id":9007199254740992}`), DependencyKind: "independent"},
+				{ID: 2, StepIndex: 2, ToolName: tool, ArgumentsJSON: json.RawMessage(`{"account_id":9007199254740993}`), DependencyKind: "independent"},
+			},
+		}}
+		ops := []PolicyOp{{Type: SetEnvironmentDefault, FeatureName: policyFlag, Enabled: true, RemoteConfig: policyRaw}}
+		report, err := Simulate(t.Context(), raw, runs, ops)
+		requireOK(t, err)
+		if report.Items[0].PolicyDecision != "ALLOWED" {
+			t.Fatalf("expected exact 2^53 integer 9007199254740992 to be ALLOWED, got %+v", report.Items[0])
+		}
+		if report.Items[1].PolicyDecision != "BLOCKED_REMOTE_CONFIG" {
+			t.Fatalf("expected 9007199254740993 (2^53+1) to be BLOCKED_REMOTE_CONFIG without float64 rounding collision, got %+v", report.Items[1])
+		}
+	})
 }
 
 func withExtraFeatures(t *testing.T, raw []byte, names ...string) []byte {

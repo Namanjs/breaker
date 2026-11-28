@@ -498,7 +498,9 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 	if len(rawArgs) == 0 {
 		rawArgs = json.RawMessage("{}")
 	} else if resolveErr == nil {
-		resolveErr = json.Unmarshal(rawArgs, &args)
+		decoder := json.NewDecoder(bytes.NewReader(rawArgs))
+		decoder.UseNumber()
+		resolveErr = decoder.Decode(&args)
 	}
 	var traits map[string]any
 	if resolveErr == nil {
@@ -543,11 +545,20 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 		g.mu.Lock()
 		hidden, summary, offline, policyRevision := g.hidden[call.ToolName], g.summary, g.offline, g.policyRevision
 		g.mu.Unlock()
-		call.PolicyRevision = policyRevision
-		if eval != nil && len(eval.MatchedSegments) == 0 && offline != nil {
+		if eval != nil && offline != nil {
 			if local, err := flagsmith.EvaluateOffline(ctx, offline, identifier, traits); err == nil {
-				eval.MatchedSegments = local.MatchedSegments
+				if len(eval.MatchedSegments) == 0 {
+					eval.MatchedSegments = local.MatchedSegments
+				}
+				if policyRevision != "" && evalMatchesRevision(call.ToolName, eval, local) {
+					call.PolicyRevision = policyRevision
+				}
 			}
+		} else if resolveErr != nil && policyRevision != "" {
+			// Attribute evaluation errors to the synced gateway revision so
+			// post-deploy verification flags them as regressions rather than
+			// silently dropping them as unattributed.
+			call.PolicyRevision = policyRevision
 		}
 		// Admission decision happens here; once result == nil, forward executes to completion.
 		result = applyPolicy(&call, eval, resolveErr, hidden, count, args, traits, summary)
@@ -573,6 +584,23 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 	}
 	g.emit(Event{Type: "tool_call", ToolCall: &call})
 	return result, toolErr
+}
+
+func evalMatchesRevision(toolName string, edgeEval, localEval *flagsmith.EvalResult) bool {
+	if edgeEval == nil || localEval == nil {
+		return false
+	}
+	for _, flagName := range []string{"tool_" + toolName, "policy_" + toolName, "agent_guardrails"} {
+		edgeFlag, edgeOK := edgeEval.Flags[flagName]
+		localFlag, localOK := localEval.Flags[flagName]
+		if edgeOK != localOK {
+			return false
+		}
+		if edgeOK && (edgeFlag.Enabled != localFlag.Enabled || edgeFlag.StringValue != localFlag.StringValue) {
+			return false
+		}
+	}
+	return true
 }
 
 func applyPolicy(call *db.ToolCall, eval *flagsmith.EvalResult, evalErr error, hidden bool, count int, args, traits map[string]any, summary *flagsmith.EnvironmentSummary) *sdk.CallToolResult {

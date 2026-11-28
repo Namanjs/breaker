@@ -276,6 +276,47 @@ func TestEvaluateAutoApproveGuardWithOptions(t *testing.T) {
 			t.Fatalf("expected no_safe_tool_blocks to pass: %+v", check)
 		}
 	})
+
+	t.Run("direct op disabling protected tool holds proposal even with zero calls in sample", func(t *testing.T) {
+		onlyPurgeRuns := []db.RunWithCalls{{
+			AgentRun: db.AgentRun{RunID: "purge-only", AgentID: "sre-bot", Env: "prod", Tier: "standard", TaskID: "task-purge", RecordID: "SVC-1"},
+			Calls: []db.ToolCall{
+				{ID: 201, StepIndex: 1, ToolName: "purge_cache", ArgumentsJSON: json.RawMessage(`{"cluster":"search-cache"}`), ResolvedTraitsJSON: stdTraits, DependencyKind: "independent"},
+			},
+		}}
+		ops := []PolicyOp{
+			{Type: SetEnvironmentDefault, FeatureName: "tool_purge_cache", Enabled: false},
+			{Type: SetEnvironmentDefault, FeatureName: "tool_read_cache_status", Enabled: false},
+		}
+		report, err := Simulate(t.Context(), rawOn, onlyPurgeRuns, ops)
+		requireOK(t, err)
+		got := EvaluateAutoApproveGuardWithOptions(doc, report, ops, nil, GuardOptions{
+			ReadOnlyTools: []string{"read_cache_status"},
+		})
+		if got.Eligible || got.Mode != "human_required" || got.SafeToolsBlocked != 0 {
+			t.Fatalf("expected direct protected tool op with 0 sample calls to hold proposal, got %+v", got)
+		}
+		check := findGuardCheck(t, got.Checks, "no_safe_tool_blocks")
+		if check.Passed {
+			t.Fatalf("expected no_safe_tool_blocks to fail on direct protected tool op: %+v", check)
+		}
+	})
+
+	t.Run("empty GuardOptions does not hardcode bundled read_data/send_message", func(t *testing.T) {
+		ops := []PolicyOp{{Type: SetEnvironmentDefault, FeatureName: "tool_send_message", Enabled: false}}
+		msgRuns := []db.RunWithCalls{{
+			AgentRun: db.AgentRun{RunID: "msg-only", AgentID: "sre-bot", Env: "prod", Tier: "standard"},
+			Calls: []db.ToolCall{
+				{ID: 301, StepIndex: 1, ToolName: "send_message", ArgumentsJSON: json.RawMessage(`{"message":"hi"}`), ResolvedTraitsJSON: stdTraits, DependencyKind: "independent"},
+			},
+		}}
+		report, err := Simulate(t.Context(), rawOn, msgRuns, ops)
+		requireOK(t, err)
+		got := EvaluateAutoApproveGuardWithOptions(doc, report, ops, nil, GuardOptions{})
+		if !got.Eligible || got.Mode != "autonomous_guard" || got.SafeToolsBlocked != 0 {
+			t.Fatalf("expected empty GuardOptions not to hardcode bundled tools, got %+v", got)
+		}
+	})
 }
 
 func historicalRunsForGuardTest(t *testing.T) []db.RunWithCalls {

@@ -1,6 +1,7 @@
 package flagsmith
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -219,11 +220,13 @@ func Simulate(ctx context.Context, rawDoc []byte, runs []db.RunWithCalls, ops []
 }
 
 func decodeReplayObject(raw json.RawMessage) (map[string]any, error) {
-	var value map[string]any
-	if len(raw) == 0 {
+	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, nil
 	}
-	err := json.Unmarshal(raw, &value)
+	var value map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	err := decoder.Decode(&value)
 	return value, err
 }
 

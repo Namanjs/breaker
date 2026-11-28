@@ -55,10 +55,6 @@ func EvaluateAutoApproveGuardWithOptions(doc *EnvironmentDocument, report *DryRu
 			}
 		}
 	}
-	if len(protectedToolSet) == 0 {
-		protectedToolSet["read_data"] = struct{}{}
-		protectedToolSet["send_message"] = struct{}{}
-	}
 
 	protectedTiers := make([]string, 0, len(opts.ProtectedTiers))
 	for _, tier := range opts.ProtectedTiers {
@@ -71,10 +67,14 @@ func EvaluateAutoApproveGuardWithOptions(doc *EnvironmentDocument, report *DryRu
 	}
 
 	noSelfEscalation := true
+	directProtectedTools := make(map[string]struct{})
 	for _, op := range ops {
-		if strings.TrimSpace(op.FeatureName) == AutoApproveFlag {
+		feature := strings.TrimSpace(op.FeatureName)
+		if feature == AutoApproveFlag {
 			noSelfEscalation = false
-			break
+		}
+		if toolName, ok := protectedToolTarget(op, protectedToolSet); ok {
+			directProtectedTools[toolName] = struct{}{}
 		}
 	}
 
@@ -109,8 +109,8 @@ func EvaluateAutoApproveGuardWithOptions(doc *EnvironmentDocument, report *DryRu
 		},
 		{
 			Name:   "no_safe_tool_blocks",
-			Passed: report != nil && safeToolsBlocked == 0,
-			Detail: safeToolDetail(report != nil, safeToolsBlocked, blockedSafeTools),
+			Passed: report != nil && safeToolsBlocked == 0 && len(directProtectedTools) == 0,
+			Detail: safeToolDetail(report != nil, safeToolsBlocked, blockedSafeTools, directProtectedTools),
 		},
 		{
 			Name:   "no_vip_regressions",
@@ -170,19 +170,50 @@ func selfEscalationDetail(passed bool) string {
 	return "Proposal targets operator-managed flag policy_auto_approve"
 }
 
-func safeToolDetail(hasReport bool, count int, blockedTools map[string]struct{}) string {
+func protectedToolTarget(op PolicyOp, protected map[string]struct{}) (string, bool) {
+	if len(protected) == 0 {
+		return "", false
+	}
+	feature := strings.TrimSpace(op.FeatureName)
+	if tool, ok := strings.CutPrefix(feature, "tool_"); ok {
+		if _, isProtected := protected[tool]; isProtected {
+			if op.Type == RemoveSegmentOverride || !op.Enabled {
+				return tool, true
+			}
+		}
+	}
+	if tool, ok := strings.CutPrefix(feature, "policy_"); ok {
+		if _, isProtected := protected[tool]; isProtected {
+			if op.Type != RemoveSegmentOverride && op.Enabled {
+				return tool, true
+			}
+		}
+	}
+	return "", false
+}
+
+func safeToolDetail(hasReport bool, count int, blockedTools, directTools map[string]struct{}) string {
+	if count > 0 {
+		names := make([]string, 0, len(blockedTools))
+		for name := range blockedTools {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		return fmt.Sprintf("Would block %d protected tool %s (%s); held for human review", count, pluralCall(count), strings.Join(names, ", "))
+	}
+	if len(directTools) > 0 {
+		names := make([]string, 0, len(directTools))
+		for name := range directTools {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		return fmt.Sprintf("Proposal directly modifies protected %s (%s); held for human review",
+			pluralLabel(len(names), "tool", "tools"), strings.Join(names, ", "))
+	}
 	if !hasReport {
 		return "Dry-run report unavailable to verify safe tools"
 	}
-	if count == 0 {
-		return "Zero protected tool calls blocked"
-	}
-	names := make([]string, 0, len(blockedTools))
-	for name := range blockedTools {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return fmt.Sprintf("Would block %d protected tool %s (%s); held for human review", count, pluralCall(count), strings.Join(names, ", "))
+	return "Zero protected tool calls blocked"
 }
 
 func vipRegressionDetail(hasReport bool, count int, protectedTiers []string) string {
