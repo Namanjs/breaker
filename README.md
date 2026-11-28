@@ -182,7 +182,8 @@ Breaker persists an immutable `policy_reviews` record whenever a preview is crea
 | `GET /api/reviews` | List policy reviews ordered newest-first. |
 | `POST /api/reviews` | Simulate `ops` against current Flagsmith state and bounded recent traces, then persist a `pending` review and return `{review, dry_run}`. |
 | `GET /api/reviews/{id}` | Fetch a single policy review by ID. |
-| `POST /api/reviews/{id}/approve` | Re-fetch Flagsmith and the review's frozen `reviewed_call_ids`, recompute `baseline_env_revision`, `trace_fingerprint`, and `report_hash`, and publish if unchanged. |
+| `POST /api/reviews/{id}/approve` | Re-fetch Flagsmith and the review's frozen `reviewed_call_ids`, persist a `'publishing'` attempt with baseline and intended post-publish snapshots, and publish if unchanged. |
+| `POST /api/deployments/{id}/reconcile` | Reconcile an interrupted `'publishing'` deployment against live Flagsmith state using a timestamp-free full-policy fingerprint (`reconciled_applied`, `PUBLISH_AMBIGUOUS`, `RECONCILE_CONFLICT`, or explicit `{"abort":true}` when still at baseline). |
 
 ### Drift detection & pre-publish concurrency safety
 

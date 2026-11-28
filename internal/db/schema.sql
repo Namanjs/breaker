@@ -93,11 +93,18 @@ CREATE TABLE IF NOT EXISTS policy_deployments (
     ops_json JSONB NOT NULL,
     before_snapshot_json JSONB NOT NULL,
     what_if_summary_json JSONB NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('applied','rolled_back')),
+    status TEXT NOT NULL CHECK (status IN ('publishing','applied','rolled_back','failed')),
     approval_mode TEXT NOT NULL DEFAULT 'human_approved' CHECK (approval_mode IN ('human_approved','autonomous_guard')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     rolled_back_at TIMESTAMPTZ
 );
+
+DO $$
+BEGIN
+    ALTER TABLE policy_deployments DROP CONSTRAINT IF EXISTS policy_deployments_status_check;
+    ALTER TABLE policy_deployments ADD CONSTRAINT policy_deployments_status_check
+        CHECK (status IN ('publishing','applied','rolled_back','failed'));
+END $$;
 
 ALTER TABLE policy_deployments
     ADD COLUMN IF NOT EXISTS approval_mode TEXT NOT NULL DEFAULT 'human_approved' CHECK (approval_mode IN ('human_approved','autonomous_guard'));
@@ -113,7 +120,7 @@ CREATE TABLE IF NOT EXISTS policy_reviews (
     reviewed_call_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
     report_json JSONB NOT NULL,
     report_hash TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'superseded', 'rejected')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'publishing', 'approved', 'superseded', 'rejected')),
     proposed_by TEXT NOT NULL DEFAULT '',
     author_authenticated BOOLEAN NOT NULL DEFAULT FALSE,
     reviewed_by TEXT,
@@ -122,6 +129,13 @@ CREATE TABLE IF NOT EXISTS policy_reviews (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     decided_at TIMESTAMPTZ NULL
 );
+
+DO $$
+BEGIN
+    ALTER TABLE policy_reviews DROP CONSTRAINT IF EXISTS policy_reviews_status_check;
+    ALTER TABLE policy_reviews ADD CONSTRAINT policy_reviews_status_check
+        CHECK (status IN ('pending', 'publishing', 'approved', 'superseded', 'rejected'));
+END $$;
 
 ALTER TABLE policy_reviews
     ADD COLUMN IF NOT EXISTS reviewed_call_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -136,4 +150,6 @@ ALTER TABLE policy_deployments
     ADD COLUMN IF NOT EXISTS approved_by TEXT NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS effective_policy_revision TEXT NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS deployed_env_json JSONB NULL,
+    ADD COLUMN IF NOT EXISTS baseline_env_json JSONB NULL,
+    ADD COLUMN IF NOT EXISTS expected_env_json JSONB NULL,
     ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ NULL;

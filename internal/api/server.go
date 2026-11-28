@@ -53,6 +53,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/records", s.records)
 	mux.HandleFunc("GET /api/deployments", s.deployments)
 	mux.HandleFunc("GET /api/deployments/{id}/verify", s.verifyDeployment)
+	mux.HandleFunc("POST /api/deployments/{id}/reconcile", s.reconcileDeployment)
 	mux.HandleFunc("GET /api/reviews", s.listReviews)
 	mux.HandleFunc("POST /api/reviews", s.createReview)
 	mux.HandleFunc("GET /api/reviews/{id}", s.getReview)
@@ -341,6 +342,9 @@ func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
 		return
 	case deployment.Status == "rolled_back":
 		fail(w, http.StatusConflict, "deployment already rolled back")
+		return
+	case deployment.Status != "applied":
+		fail(w, http.StatusConflict, fmt.Sprintf("deployment status %q cannot be rolled back", deployment.Status))
 		return
 	}
 	overlaps, err := s.Store.HasNewerAppliedPolicyOverlap(r.Context(), id)

@@ -50,6 +50,116 @@ func BaselineRevisionHash(doc *EnvironmentDocument) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// PolicyStateFingerprint computes a timestamp-free SHA-256 fingerprint over all
+// evaluation-relevant policy state in doc (flags, values, segments, segment
+// rules, segment overrides, and priorities). Used for reconciliation where
+// updated_at changes on publish.
+func PolicyStateFingerprint(doc *EnvironmentDocument) string {
+	if doc == nil {
+		return ""
+	}
+	type canonicalFeatureState struct {
+		FeatureName string          `json:"feature_name"`
+		Enabled     bool            `json:"enabled"`
+		Priority    int             `json:"priority,omitempty"`
+		Value       json.RawMessage `json:"value"`
+	}
+	type canonicalSegment struct {
+		ID            int                     `json:"id"`
+		Name          string                  `json:"name"`
+		Rules         json.RawMessage         `json:"rules"`
+		FeatureStates []canonicalFeatureState `json:"feature_states"`
+	}
+
+	normState := func(fs FeatureState, includePriority bool) canonicalFeatureState {
+		priority := 0
+		if includePriority {
+			priority = statePriority(fs)
+		}
+		return canonicalFeatureState{
+			FeatureName: fs.Feature.Name,
+			Enabled:     fs.Enabled,
+			Priority:    priority,
+			Value:       canonicalFlagValue(fs.Value),
+		}
+	}
+
+	envStates := make([]canonicalFeatureState, 0, len(doc.FeatureStates))
+	for _, fs := range doc.FeatureStates {
+		envStates = append(envStates, normState(fs, false))
+	}
+	slices.SortStableFunc(envStates, func(a, b canonicalFeatureState) int {
+		return cmp.Compare(a.FeatureName, b.FeatureName)
+	})
+
+	segments := make([]canonicalSegment, 0, len(doc.Project.Segments))
+	for _, seg := range doc.Project.Segments {
+		segStates := make([]canonicalFeatureState, 0, len(seg.FeatureStates))
+		for _, fs := range seg.FeatureStates {
+			segStates = append(segStates, normState(fs, true))
+		}
+		slices.SortStableFunc(segStates, func(a, b canonicalFeatureState) int {
+			return cmp.Or(cmp.Compare(a.FeatureName, b.FeatureName), cmp.Compare(a.Priority, b.Priority))
+		})
+		segments = append(segments, canonicalSegment{
+			ID:            seg.ID,
+			Name:          seg.Name,
+			Rules:         canonicalRawJSONOrNull(seg.Rules),
+			FeatureStates: segStates,
+		})
+	}
+	slices.SortStableFunc(segments, func(a, b canonicalSegment) int {
+		return cmp.Or(cmp.Compare(a.ID, b.ID), cmp.Compare(a.Name, b.Name))
+	})
+
+	payload := struct {
+		ProjectID     int                     `json:"project_id"`
+		EnvironmentID int                     `json:"environment_id"`
+		FeatureStates []canonicalFeatureState `json:"feature_states"`
+		Segments      []canonicalSegment      `json:"segments"`
+	}{
+		ProjectID:     doc.Project.ID,
+		EnvironmentID: doc.ID,
+		FeatureStates: envStates,
+		Segments:      segments,
+	}
+	raw, _ := json.Marshal(payload)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// PolicyStateFingerprintFromRaw parses a raw Flagsmith environment document and
+// returns its timestamp-free PolicyStateFingerprint.
+func PolicyStateFingerprintFromRaw(raw []byte) (string, error) {
+	doc, err := parseEnvironmentDocument(raw)
+	if err != nil {
+		return "", err
+	}
+	return PolicyStateFingerprint(doc), nil
+}
+
+func canonicalFlagValue(value any) json.RawMessage {
+	if value == nil {
+		return json.RawMessage("null")
+	}
+	if str, ok := value.(string); ok {
+		trimmed := bytes.TrimSpace([]byte(str))
+		if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') && json.Valid(trimmed) {
+			if norm := canonicalRawJSON(trimmed); norm != nil {
+				out, _ := json.Marshal(string(norm))
+				return out
+			}
+		}
+		out, _ := json.Marshal(str)
+		return out
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return json.RawMessage("null")
+	}
+	return canonicalRawJSONOrNull(raw)
+}
+
 // TraceFingerprint computes a deterministic SHA-256 fingerprint over the
 // ordered runs and calls included in dry-run replay.
 func TraceFingerprint(runs []db.RunWithCalls) string {

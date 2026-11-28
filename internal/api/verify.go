@@ -30,6 +30,9 @@ func (s *Server) verifyDeployment(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		fail(w, http.StatusInternalServerError, "deployment unavailable")
 		return
+	case deployment.Status == "publishing" || deployment.Status == "failed":
+		fail(w, http.StatusConflict, "deployment is "+deployment.Status+" and cannot be verified")
+		return
 	}
 
 	var ops []flagsmith.PolicyOp

@@ -207,3 +207,28 @@ func TestVerifyDeployment(t *testing.T) {
 		}
 	})
 }
+
+func TestPolicyStateFingerprintIgnoresTimestampAndCoversSegmentRules(t *testing.T) {
+	raw1 := readFixture(t)
+	doc1, err := parseEnvironmentDocument(raw1)
+	requireOK(t, err)
+
+	// Changing updated_at must NOT change PolicyStateFingerprint.
+	doc2, err := parseEnvironmentDocument(raw1)
+	requireOK(t, err)
+	doc2.UpdatedAt = "2099-01-01T00:00:00Z"
+	if PolicyStateFingerprint(doc1) != PolicyStateFingerprint(doc2) {
+		t.Fatal("PolicyStateFingerprint changed when only updated_at changed")
+	}
+
+	// Changing a segment's rules MUST change PolicyStateFingerprint.
+	doc3, err := parseEnvironmentDocument(raw1)
+	requireOK(t, err)
+	if len(doc3.Project.Segments) == 0 {
+		t.Fatal("fixture expected at least one segment")
+	}
+	doc3.Project.Segments[0].Rules = json.RawMessage(`[{"type":"ALL","conditions":[{"operator":"EQUAL","property":"account_tier","value":"changed"}]}]`)
+	if PolicyStateFingerprint(doc1) == PolicyStateFingerprint(doc3) {
+		t.Fatal("PolicyStateFingerprint failed to detect segment rule change")
+	}
+}

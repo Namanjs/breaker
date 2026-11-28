@@ -84,6 +84,8 @@ type PolicyDeployment struct {
 	ApprovedBy              string          `json:"approved_by"`
 	EffectivePolicyRevision string          `json:"effective_policy_revision"`
 	DeployedEnvJSON         json.RawMessage `json:"-"`
+	BaselineEnvJSON         json.RawMessage `json:"-"`
+	ExpectedEnvJSON         json.RawMessage `json:"-"`
 	PublishedAt             *time.Time      `json:"published_at,omitempty"`
 	CreatedAt               time.Time       `json:"created_at"`
 	RolledBackAt            *time.Time      `json:"rolled_back_at"`
@@ -121,7 +123,7 @@ const callColumns = `id, run_id, step_index, tool_name, arguments_json, resolved
 	block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json,
 	dependency_kind, depends_on_step, policy_revision, created_at`
 const deploymentColumns = `id, prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
-	status, approval_mode, review_id, proposed_by, approved_by, effective_policy_revision, deployed_env_json, published_at, created_at, rolled_back_at`
+	status, approval_mode, review_id, proposed_by, approved_by, effective_policy_revision, deployed_env_json, baseline_env_json, expected_env_json, published_at, created_at, rolled_back_at`
 const reviewColumns = `id, prompt, summary, rationale, ops_json, baseline_env_revision, trace_fingerprint,
 	reviewed_call_ids, report_json, report_hash, status, proposed_by, author_authenticated, reviewed_by, superseded_by_review_id, deployment_id, created_at, decided_at`
 
@@ -368,19 +370,27 @@ func (s *Store) InsertPolicyDeployment(ctx context.Context, deployment PolicyDep
 	if approvalMode == "" {
 		approvalMode = "human_approved"
 	}
-	var deployedEnv any
+	var deployedEnv, baselineEnv, expectedEnv any
 	if len(deployment.DeployedEnvJSON) > 0 {
 		deployedEnv = deployment.DeployedEnvJSON
+	}
+	if len(deployment.BaselineEnvJSON) > 0 {
+		baselineEnv = deployment.BaselineEnvJSON
+	}
+	if len(deployment.ExpectedEnvJSON) > 0 {
+		expectedEnv = deployment.ExpectedEnvJSON
 	}
 	var id int64
 	err := s.executor().QueryRow(ctx, `
 		INSERT INTO policy_deployments (
 			prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
-			status, approval_mode, review_id, proposed_by, approved_by, effective_policy_revision, deployed_env_json, published_at, rolled_back_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+			status, approval_mode, review_id, proposed_by, approved_by, effective_policy_revision,
+			deployed_env_json, baseline_env_json, expected_env_json, published_at, rolled_back_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 		RETURNING id`, deployment.Prompt, deployment.Summary, deployment.Rationale, deployment.OpsJSON,
 		deployment.BeforeSnapshotJSON, deployment.WhatIfSummaryJSON, deployment.Status, approvalMode,
-		deployment.ReviewID, deployment.ProposedBy, deployment.ApprovedBy, deployment.EffectivePolicyRevision, deployedEnv, deployment.PublishedAt, deployment.RolledBackAt).Scan(&id)
+		deployment.ReviewID, deployment.ProposedBy, deployment.ApprovedBy, deployment.EffectivePolicyRevision,
+		deployedEnv, baselineEnv, expectedEnv, deployment.PublishedAt, deployment.RolledBackAt).Scan(&id)
 	return id, err
 }
 
@@ -416,6 +426,84 @@ func (s *Store) ListPolicyReviews(ctx context.Context) ([]PolicyReview, error) {
 		reviews = []PolicyReview{}
 	}
 	return reviews, err
+}
+
+func (s *Store) MarkPolicyReviewPublishing(ctx context.Context, reviewID, deploymentID int64, reviewedBy string) error {
+	var reviewer *string
+	if reviewedBy != "" {
+		reviewer = &reviewedBy
+	}
+	result, err := s.executor().Exec(ctx, `
+		UPDATE policy_reviews
+		SET status = 'publishing', deployment_id = $2, reviewed_by = $3
+		WHERE id = $1 AND status = 'pending'`, reviewID, deploymentID, reviewer)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return s.reviewTransitionError(ctx, reviewID)
+	}
+	return nil
+}
+
+func (s *Store) FinalizePublishingDeployment(
+	ctx context.Context,
+	deploymentID, reviewID int64,
+	beforeSnapshot, deployedEnv []byte,
+	effectiveRev, reviewedBy string,
+	publishedAt time.Time,
+) error {
+	var deployedArg any
+	if len(deployedEnv) > 0 {
+		deployedArg = deployedEnv
+	}
+	res, err := s.executor().Exec(ctx, `
+		UPDATE policy_deployments
+		SET status = 'applied',
+		    before_snapshot_json = CASE WHEN $2::jsonb IS NOT NULL THEN $2::jsonb ELSE before_snapshot_json END,
+		    deployed_env_json = $3,
+		    effective_policy_revision = $4,
+		    published_at = $5
+		WHERE id = $1 AND status = 'publishing'`, deploymentID, beforeSnapshot, deployedArg, effectiveRev, publishedAt)
+	if err != nil {
+		return err
+	}
+	if res.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	var reviewer *string
+	if reviewedBy != "" {
+		reviewer = &reviewedBy
+	}
+	revRes, err := s.executor().Exec(ctx, `
+		UPDATE policy_reviews
+		SET status = 'approved', deployment_id = $2, reviewed_by = $3, decided_at = NOW()
+		WHERE id = $1 AND status IN ('publishing', 'pending')`, reviewID, deploymentID, reviewer)
+	if err != nil {
+		return err
+	}
+	if revRes.RowsAffected() == 0 {
+		return s.reviewTransitionError(ctx, reviewID)
+	}
+	return nil
+}
+
+func (s *Store) AbortPublishingDeployment(ctx context.Context, deploymentID, reviewID int64) error {
+	if _, err := s.executor().Exec(ctx, `
+		UPDATE policy_deployments
+		SET status = 'failed'
+		WHERE id = $1 AND status = 'publishing'`, deploymentID); err != nil {
+		return err
+	}
+	if reviewID > 0 {
+		if _, err := s.executor().Exec(ctx, `
+			UPDATE policy_reviews
+			SET status = 'pending', deployment_id = NULL, reviewed_by = NULL
+			WHERE id = $1 AND status = 'publishing'`, reviewID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) MarkPolicyReviewApproved(ctx context.Context, reviewID, deploymentID int64, reviewedBy string) error {
@@ -485,20 +573,38 @@ func (s *Store) GetPolicyDeployment(ctx context.Context, id int64) (PolicyDeploy
 	return queryOne[PolicyDeployment](ctx, s, "SELECT "+deploymentColumns+" FROM policy_deployments WHERE id = $1", id)
 }
 
-// HasNewerAppliedPolicyOverlap checks exact flag and segment pairs.
+// HasNewerAppliedPolicyOverlap checks exact flag and segment pairs against newer
+// applied or in-flight publishing deployments.
 func (s *Store) HasNewerAppliedPolicyOverlap(ctx context.Context, id int64) (bool, error) {
 	var overlaps bool
 	err := s.executor().QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1
 			FROM policy_deployments original
-			JOIN policy_deployments newer ON newer.id > original.id AND newer.status = 'applied'
+			JOIN policy_deployments newer ON newer.id > original.id AND newer.status IN ('applied', 'publishing')
 			CROSS JOIN LATERAL jsonb_array_elements(original.ops_json) AS target(op)
 			CROSS JOIN LATERAL jsonb_array_elements(newer.ops_json) AS changed(op)
 			WHERE original.id = $1
 			  AND target.op->>'feature_name' = changed.op->>'feature_name'
 			  AND COALESCE(target.op->>'segment_name', '') = COALESCE(changed.op->>'segment_name', '')
 		)`, id).Scan(&overlaps)
+	return overlaps, err
+}
+
+// HasPublishingPolicyOverlap checks whether an unresolved publishing attempt
+// already targets any flag and segment pair in opsJSON.
+func (s *Store) HasPublishingPolicyOverlap(ctx context.Context, opsJSON json.RawMessage) (bool, error) {
+	var overlaps bool
+	err := s.executor().QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM policy_deployments active
+			CROSS JOIN LATERAL jsonb_array_elements(active.ops_json) AS existing(op)
+			CROSS JOIN LATERAL jsonb_array_elements($1::jsonb) AS candidate(op)
+			WHERE active.status = 'publishing'
+			  AND existing.op->>'feature_name' = candidate.op->>'feature_name'
+			  AND COALESCE(existing.op->>'segment_name', '') = COALESCE(candidate.op->>'segment_name', '')
+		)`, opsJSON).Scan(&overlaps)
 	return overlaps, err
 }
 

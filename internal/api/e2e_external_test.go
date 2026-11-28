@@ -1299,3 +1299,155 @@ func TestExternalDemoTwoPersonCLI(t *testing.T) {
 		t.Fatalf("demo verify executed upstream tool calls after drift: before=%d after=%d", infraCountBeforeDrift, got)
 	}
 }
+
+func TestPublishingAttemptRecoveryAndReconcile(t *testing.T) {
+	store := isolatedStore(t)
+	mock := newExternalMockFlagsmith(t)
+	edge := flagsmith.NewEdgeClient(mock.URL(), "fixture-server")
+	broker := NewSSEBroker()
+	t.Cleanup(broker.Close)
+	handler := (&Server{
+		Store:      store,
+		Edge:       edge,
+		Management: flagsmith.NewManagementClient(mock.URL(), "fixture-org", edge),
+		Gateway:    http.NotFoundHandler(),
+		Broker:     broker,
+		OperatorTokens: []config.OperatorCredential{
+			{Token: "alice-author-tok", OperatorID: "alice@ops", Role: config.OperatorRoleAuthor},
+			{Token: "bob-approver-tok", OperatorID: "bob@ops", Role: config.OperatorRoleApprover},
+		},
+	}).Handler()
+
+	doAuth := func(method, path, token, body string, wantCode int, dest any) {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if res.Code != wantCode {
+			t.Fatalf("%s %s returned %d, want %d: %s", method, path, res.Code, wantCode, res.Body.String())
+		}
+		if dest != nil {
+			requireOK(t, json.Unmarshal(res.Body.Bytes(), dest))
+		}
+	}
+
+	const opsJSON = `[{"type":"set_environment_default","feature_name":"policy_purge_cache","enabled":true,"remote_config":{"blocked_envs":["prod"],"fallback_message":"Escalate prod purges."}}]`
+
+	// Create two pending reviews targeting policy_purge_cache.
+	var created1, created2 struct{ Review db.PolicyReview }
+	doAuth(http.MethodPost, "/api/reviews", "alice-author-tok", `{"prompt":"Block prod purge 1","summary":"Block prod","rationale":"Recovery drill","ops":`+opsJSON+`}`, http.StatusOK, &created1)
+	doAuth(http.MethodPost, "/api/reviews", "alice-author-tok", `{"prompt":"Block prod purge 2","summary":"Block prod 2","rationale":"Overlap check","ops":`+opsJSON+`}`, http.StatusOK, &created2)
+
+	// Simulate an interrupted publish attempt persisted before contacting Flagsmith.
+	rawBaseline, docBaseline, err := edge.FetchEnvironmentDocument(t.Context())
+	requireOK(t, err)
+	var ops []flagsmith.PolicyOp
+	requireOK(t, json.Unmarshal([]byte(opsJSON), &ops))
+	beforeOps, err := flagsmith.CaptureBeforeSnapshot(docBaseline, ops)
+	requireOK(t, err)
+	beforeJSON, err := json.Marshal(beforeOps)
+	requireOK(t, err)
+	expectedRaw, err := flagsmith.PatchEnvironmentDocument(rawBaseline, ops)
+	requireOK(t, err)
+
+	depID, err := store.InsertPolicyDeployment(t.Context(), db.PolicyDeployment{
+		Prompt: "Block prod purge 1", Summary: "Block prod", Rationale: "Recovery drill",
+		OpsJSON: json.RawMessage(opsJSON), BeforeSnapshotJSON: beforeJSON,
+		WhatIfSummaryJSON: created1.Review.ReportJSON, Status: "publishing",
+		ApprovalMode: "human_approved", ReviewID: &created1.Review.ID,
+		ProposedBy: "alice@ops", ApprovedBy: "bob@ops",
+		BaselineEnvJSON: rawBaseline, ExpectedEnvJSON: expectedRaw,
+	})
+	requireOK(t, err)
+	requireOK(t, store.MarkPolicyReviewPublishing(t.Context(), created1.Review.ID, depID, "bob@ops"))
+
+	// While publishing is unresolved: overlapping new publish, verify, and revert must all return 409.
+	doAuth(http.MethodPost, fmt.Sprintf("/api/reviews/%d/approve", created2.Review.ID), "bob-approver-tok", `{}`, http.StatusConflict, nil)
+	doAuth(http.MethodGet, fmt.Sprintf("/api/deployments/%d/verify", depID), "bob-approver-tok", "", http.StatusConflict, nil)
+	doAuth(http.MethodPost, fmt.Sprintf("/api/policies/%d/revert", depID), "bob-approver-tok", "", http.StatusConflict, nil)
+	// Author cannot reconcile.
+	doAuth(http.MethodPost, fmt.Sprintf("/api/deployments/%d/reconcile", depID), "alice-author-tok", `{}`, http.StatusForbidden, nil)
+
+	// Case 1: Ambiguous timeout — Flagsmith still matches baseline -> reconcile returns 409 PUBLISH_AMBIGUOUS and keeps publishing.
+	var ambig struct{ Code string }
+	doAuth(http.MethodPost, fmt.Sprintf("/api/deployments/%d/reconcile", depID), "bob-approver-tok", `{}`, http.StatusConflict, &ambig)
+	if ambig.Code != "PUBLISH_AMBIGUOUS" {
+		t.Fatalf("expected PUBLISH_AMBIGUOUS, got %+v", ambig)
+	}
+	stillPublishing, err := store.GetPolicyDeployment(t.Context(), depID)
+	requireOK(t, err)
+	if stillPublishing.Status != "publishing" {
+		t.Fatalf("ambiguous reconcile changed status to %q", stillPublishing.Status)
+	}
+
+	// Case 2: Partial/conflicting state in Flagsmith -> reconcile returns 409 RECONCILE_CONFLICT with zero remote writes.
+	valOther := `{"blocked_envs":["staging"],"fallback_message":"Different policy."}`
+	mock.setFlag(t, "policy_purge_cache", true, &valOther)
+	writesBefore := mock.writeCount()
+	var conflict struct{ Code string }
+	doAuth(http.MethodPost, fmt.Sprintf("/api/deployments/%d/reconcile", depID), "bob-approver-tok", `{}`, http.StatusConflict, &conflict)
+	if conflict.Code != "RECONCILE_CONFLICT" || mock.writeCount() != writesBefore {
+		t.Fatalf("expected RECONCILE_CONFLICT with 0 writes, got %+v writes=%d", conflict, mock.writeCount()-writesBefore)
+	}
+
+	// Case 3: Remote write actually landed with exact intended policy (even with a newer updated_at) -> reconcile finalizes to applied + approved.
+	valExpected := `{"blocked_envs":["prod"],"fallback_message":"Escalate prod purges."}`
+	mock.setFlag(t, "policy_purge_cache", true, &valExpected)
+	var reconciled struct {
+		Outcome    string              `json:"outcome"`
+		Deployment db.PolicyDeployment `json:"deployment"`
+		Review     db.PolicyReview     `json:"review"`
+	}
+	doAuth(http.MethodPost, fmt.Sprintf("/api/deployments/%d/reconcile", depID), "bob-approver-tok", `{}`, http.StatusOK, &reconciled)
+	if reconciled.Outcome != "reconciled_applied" ||
+		reconciled.Deployment.Status != "applied" ||
+		reconciled.Deployment.PublishedAt == nil ||
+		reconciled.Deployment.EffectivePolicyRevision == "" ||
+		reconciled.Deployment.ProposedBy != "alice@ops" ||
+		reconciled.Deployment.ApprovedBy != "bob@ops" ||
+		reconciled.Review.Status != "approved" {
+		t.Fatalf("unexpected reconciled response: %+v", reconciled)
+	}
+
+	// Rollback works cleanly after reconciliation because before_snapshot_json was saved pre-publish.
+	doAuth(http.MethodPost, fmt.Sprintf("/api/policies/%d/revert", depID), "bob-approver-tok", "", http.StatusOK, nil)
+	if mock.flagState(t, "policy_purge_cache").Enabled {
+		t.Fatal("reconciled deployment rollback did not restore baseline flag state")
+	}
+
+	// Case 4: Explicit abort when Flagsmith still matches baseline marks attempt failed and restores review to pending.
+	rawAfterRevert, docAfterRevert, err := edge.FetchEnvironmentDocument(t.Context())
+	requireOK(t, err)
+	beforeOps2, err := flagsmith.CaptureBeforeSnapshot(docAfterRevert, ops)
+	requireOK(t, err)
+	beforeJSON2, err := json.Marshal(beforeOps2)
+	requireOK(t, err)
+	expectedRaw2, err := flagsmith.PatchEnvironmentDocument(rawAfterRevert, ops)
+	requireOK(t, err)
+	depID2, err := store.InsertPolicyDeployment(t.Context(), db.PolicyDeployment{
+		Prompt: "Block prod purge 2", Summary: "Block prod 2", Rationale: "Abort test",
+		OpsJSON: json.RawMessage(opsJSON), BeforeSnapshotJSON: beforeJSON2,
+		WhatIfSummaryJSON: created2.Review.ReportJSON, Status: "publishing",
+		ApprovalMode: "human_approved", ReviewID: &created2.Review.ID,
+		ProposedBy: "alice@ops", ApprovedBy: "bob@ops",
+		BaselineEnvJSON: rawAfterRevert, ExpectedEnvJSON: expectedRaw2,
+	})
+	requireOK(t, err)
+	requireOK(t, store.MarkPolicyReviewPublishing(t.Context(), created2.Review.ID, depID2, "bob@ops"))
+
+	var aborted struct {
+		Outcome    string              `json:"outcome"`
+		Deployment db.PolicyDeployment `json:"deployment"`
+		Review     db.PolicyReview     `json:"review"`
+	}
+	doAuth(http.MethodPost, fmt.Sprintf("/api/deployments/%d/reconcile", depID2), "bob-approver-tok", `{"abort":true}`, http.StatusOK, &aborted)
+	if aborted.Outcome != "aborted_not_applied" || aborted.Deployment.Status != "failed" || aborted.Review.Status != "pending" {
+		t.Fatalf("unexpected abort response: %+v", aborted)
+	}
+}

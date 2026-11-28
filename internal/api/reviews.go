@@ -222,7 +222,7 @@ func (s *Server) verifyAndApproveReview(
 	}
 
 	deployment, result, approvedReview, drifted, ok := s.applyAndPersistReviewed(
-		w, r, prompt, proposal, freshReport, freshBaseline, review.ID, review.ProposedBy, reviewedBy,
+		w, r, prompt, proposal, freshReport, raw, doc, freshBaseline, review.ID, review.ProposedBy, reviewedBy,
 	)
 	if drifted {
 		s.supersedeWithCurrentTraces(w, r.Context(), review, prompt, summary, rationale, ops)
@@ -391,6 +391,7 @@ func (s *Server) supersedeAndRespondDrift(
 func (s *Server) applyAndPersistReviewed(
 	w http.ResponseWriter, r *http.Request, prompt string,
 	proposal flagsmith.PolicyProposal, report *flagsmith.DryRunReport,
+	baselineRaw []byte, baselineDoc *flagsmith.EnvironmentDocument,
 	expectedBaselineRev string, reviewID int64, proposedBy, approvedBy string,
 ) (*db.PolicyDeployment, *flagsmith.ApplyResult, *db.PolicyReview, bool, bool) {
 	opsJSON, err := json.Marshal(proposal.Ops)
@@ -398,9 +399,33 @@ func (s *Server) applyAndPersistReviewed(
 		fail(w, http.StatusBadRequest, "cannot encode policy operations")
 		return nil, nil, nil, false, false
 	}
+	overlaps, err := s.Store.HasPublishingPolicyOverlap(r.Context(), opsJSON)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "could not check in-flight publish attempts")
+		return nil, nil, nil, false, false
+	}
+	if overlaps {
+		fail(w, http.StatusConflict, "an unresolved publish attempt already targets the same policy; reconcile it before publishing again")
+		return nil, nil, nil, false, false
+	}
 	reportJSON, err := json.Marshal(report)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "cannot encode dry-run report")
+		return nil, nil, nil, false, false
+	}
+	beforeOps, err := flagsmith.CaptureBeforeSnapshot(baselineDoc, proposal.Ops)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return nil, nil, nil, false, false
+	}
+	beforeJSON, err := json.Marshal(beforeOps)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "cannot encode baseline snapshot")
+		return nil, nil, nil, false, false
+	}
+	expectedEnvJSON, err := flagsmith.PatchEnvironmentDocument(baselineRaw, proposal.Ops)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "cannot compute intended post-publish state")
 		return nil, nil, nil, false, false
 	}
 	if r.Context().Err() != nil {
@@ -409,42 +434,66 @@ func (s *Server) applyAndPersistReviewed(
 	// Finish tracking the write even if the browser disconnects.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
 	defer cancel()
-	result, err := s.Management.ApplyOpsWithBaselineCheck(ctx, proposal.Ops, expectedBaselineRev)
-	if err != nil {
-		if errors.Is(err, flagsmith.ErrBaselineDrifted) {
-			return nil, nil, nil, true, false
-		}
-		if result != nil {
-			s.undoApply(w, r, result.BeforeOps, http.StatusBadGateway, "Flagsmith apply failed")
-		} else {
-			fail(w, http.StatusBadGateway, "Flagsmith apply failed")
-		}
-		return nil, nil, nil, false, false
-	}
-	before, err := json.Marshal(result.BeforeOps)
-	if err != nil {
-		s.undoApply(w, r, result.BeforeOps, http.StatusInternalServerError, "cannot encode policy snapshot")
-		return nil, nil, nil, false, false
-	}
-	publishedAt := time.Now().UTC()
-	deploymentInput := db.PolicyDeployment{
-		Prompt: prompt, Summary: proposal.Summary, Rationale: proposal.Rationale,
-		OpsJSON: opsJSON, BeforeSnapshotJSON: before, WhatIfSummaryJSON: reportJSON,
-		Status: "applied", ApprovalMode: "human_approved", ReviewID: &reviewID,
-		ProposedBy: strings.TrimSpace(proposedBy), ApprovedBy: approvedBy,
-		EffectivePolicyRevision: result.PolicyRevision, DeployedEnvJSON: result.DeployedEnvJSON,
-		PublishedAt: &publishedAt,
-	}
-	var deployment db.PolicyDeployment
-	var approvedReview *db.PolicyReview
-	var id int64
+
+	// Phase 1: Persist durable publish attempt before contacting Flagsmith.
+	var deploymentID int64
 	err = s.Store.WithTx(ctx, func(tx *db.Store) error {
 		var err error
-		id, err = tx.InsertPolicyDeployment(ctx, deploymentInput)
+		deploymentID, err = tx.InsertPolicyDeployment(ctx, db.PolicyDeployment{
+			Prompt: prompt, Summary: proposal.Summary, Rationale: proposal.Rationale,
+			OpsJSON: opsJSON, BeforeSnapshotJSON: beforeJSON, WhatIfSummaryJSON: reportJSON,
+			Status: "publishing", ApprovalMode: "human_approved", ReviewID: &reviewID,
+			ProposedBy: strings.TrimSpace(proposedBy), ApprovedBy: approvedBy,
+			BaselineEnvJSON: baselineRaw, ExpectedEnvJSON: expectedEnvJSON,
+		})
 		if err != nil {
 			return err
 		}
-		if err := tx.MarkPolicyReviewApproved(ctx, reviewID, id, approvedBy); err != nil {
+		return tx.MarkPolicyReviewPublishing(ctx, reviewID, deploymentID, approvedBy)
+	})
+	if err != nil {
+		if errors.Is(err, db.ErrReviewNotPending) {
+			fail(w, http.StatusConflict, "review is no longer pending")
+			return nil, nil, nil, false, false
+		}
+		fail(w, http.StatusInternalServerError, "could not record publish attempt")
+		return nil, nil, nil, false, false
+	}
+
+	// Phase 2: Publish remotely to Flagsmith.
+	result, err := s.Management.ApplyOpsWithBaselineCheck(ctx, proposal.Ops, expectedBaselineRev)
+	if err != nil {
+		if errors.Is(err, flagsmith.ErrBaselineDrifted) {
+			_ = s.Store.WithTx(ctx, func(tx *db.Store) error {
+				return tx.AbortPublishingDeployment(ctx, deploymentID, reviewID)
+			})
+			return nil, nil, nil, true, false
+		}
+		// Keep the publishing attempt intact for reconciliation so an in-flight or
+		// timed-out remote write is never lost or blindly overwritten.
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":         "Flagsmith publish did not confirm; reconcile the deployment before retrying",
+			"code":          "PUBLISH_INCOMPLETE",
+			"deployment_id": deploymentID,
+			"review_id":     reviewID,
+		})
+		return nil, nil, nil, false, false
+	}
+
+	beforeFinal := beforeJSON
+	if len(result.BeforeOps) > 0 {
+		if encoded, encErr := json.Marshal(result.BeforeOps); encErr == nil {
+			beforeFinal = encoded
+		}
+	}
+
+	// Phase 3: Finalize the persisted publish attempt as applied.
+	publishedAt := time.Now().UTC()
+	var deployment db.PolicyDeployment
+	var approvedReview *db.PolicyReview
+	err = s.Store.WithTx(ctx, func(tx *db.Store) error {
+		if err := tx.FinalizePublishingDeployment(ctx, deploymentID, reviewID, beforeFinal,
+			result.DeployedEnvJSON, result.PolicyRevision, approvedBy, publishedAt); err != nil {
 			return err
 		}
 		rev, err := tx.GetPolicyReview(ctx, reviewID)
@@ -452,11 +501,16 @@ func (s *Server) applyAndPersistReviewed(
 			return err
 		}
 		approvedReview = &rev
-		deployment, err = tx.GetPolicyDeployment(ctx, id)
+		deployment, err = tx.GetPolicyDeployment(ctx, deploymentID)
 		return err
 	})
 	if err != nil {
-		s.undoApply(w, r, result.BeforeOps, http.StatusInternalServerError, "could not record deployment")
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"error":         "Flagsmith updated but deployment finalization failed; reconcile the deployment",
+			"code":          "PUBLISH_FINALIZE_FAILED",
+			"deployment_id": deploymentID,
+			"review_id":     reviewID,
+		})
 		return nil, nil, nil, false, false
 	}
 	if s.Poller != nil {
@@ -465,7 +519,167 @@ func (s *Server) applyAndPersistReviewed(
 		}
 	}
 	if s.Broker != nil {
-		s.Broker.Publish(mcp.Event{Type: "policy_applied", DeploymentID: id})
+		s.Broker.Publish(mcp.Event{Type: "policy_applied", DeploymentID: deploymentID})
 	}
 	return &deployment, result, approvedReview, false, true
+}
+
+func (s *Server) reconcileDeployment(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOperatorRole(w, r, config.OperatorRoleApprover) {
+		return
+	}
+	if !s.requireManagement(w) {
+		return
+	}
+	if s.Store == nil {
+		fail(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id < 1 {
+		fail(w, http.StatusBadRequest, "deployment id must be a positive integer")
+		return
+	}
+	var input struct {
+		Abort bool `json:"abort"`
+	}
+	if !readJSON(w, r, &input, true) {
+		return
+	}
+
+	s.mutations.Lock()
+	defer s.mutations.Unlock()
+
+	deployment, err := s.Store.GetPolicyDeployment(r.Context(), id)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		fail(w, http.StatusNotFound, "deployment not found")
+		return
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "deployment unavailable")
+		return
+	case deployment.Status != "publishing":
+		fail(w, http.StatusConflict, fmt.Sprintf("deployment %d is %s and does not need reconciliation", deployment.ID, deployment.Status))
+		return
+	}
+	if len(deployment.BaselineEnvJSON) == 0 || len(deployment.ExpectedEnvJSON) == 0 {
+		fail(w, http.StatusConflict, "deployment is missing baseline or expected state snapshots for reconciliation")
+		return
+	}
+	baselineFP, err := flagsmith.PolicyStateFingerprintFromRaw(deployment.BaselineEnvJSON)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "cannot parse deployment baseline snapshot")
+		return
+	}
+	expectedFP, err := flagsmith.PolicyStateFingerprintFromRaw(deployment.ExpectedEnvJSON)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "cannot parse deployment expected snapshot")
+		return
+	}
+
+	liveRaw, liveDoc, err := s.Edge.FetchEnvironmentDocument(r.Context())
+	if err != nil {
+		fail(w, http.StatusBadGateway, "Flagsmith state unavailable")
+		return
+	}
+	liveFP := flagsmith.PolicyStateFingerprint(liveDoc)
+
+	var reviewID int64
+	if deployment.ReviewID != nil {
+		reviewID = *deployment.ReviewID
+	}
+
+	switch {
+	case liveFP == expectedFP:
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+		defer cancel()
+		publishedAt := time.Now().UTC()
+		effectiveRev := flagsmith.BaselineRevisionHash(liveDoc)
+		var updatedDeployment db.PolicyDeployment
+		var updatedReview *db.PolicyReview
+		err := s.Store.WithTx(ctx, func(tx *db.Store) error {
+			if err := tx.FinalizePublishingDeployment(ctx, deployment.ID, reviewID, nil,
+				liveRaw, effectiveRev, deployment.ApprovedBy, publishedAt); err != nil {
+				return err
+			}
+			var err error
+			updatedDeployment, err = tx.GetPolicyDeployment(ctx, deployment.ID)
+			if err != nil {
+				return err
+			}
+			if reviewID > 0 {
+				rev, err := tx.GetPolicyReview(ctx, reviewID)
+				if err != nil {
+					return err
+				}
+				updatedReview = &rev
+			}
+			return nil
+		})
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "could not finalize reconciled deployment")
+			return
+		}
+		if s.Poller != nil {
+			_ = s.Poller.SyncNow(ctx)
+		}
+		if s.Broker != nil {
+			s.Broker.Publish(mcp.Event{Type: "policy_applied", DeploymentID: deployment.ID})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"outcome":    "reconciled_applied",
+			"deployment": updatedDeployment,
+			"review":     updatedReview,
+		})
+
+	case liveFP == baselineFP:
+		if !input.Abort {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":         "Flagsmith still matches the baseline; the publish may still be propagating. Retry reconcile or pass {\"abort\":true} once confirmed not applied",
+				"code":          "PUBLISH_AMBIGUOUS",
+				"deployment_id": deployment.ID,
+				"review_id":     deployment.ReviewID,
+			})
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+		defer cancel()
+		var abortedDeployment db.PolicyDeployment
+		var restoredReview *db.PolicyReview
+		err := s.Store.WithTx(ctx, func(tx *db.Store) error {
+			if err := tx.AbortPublishingDeployment(ctx, deployment.ID, reviewID); err != nil {
+				return err
+			}
+			var err error
+			abortedDeployment, err = tx.GetPolicyDeployment(ctx, deployment.ID)
+			if err != nil {
+				return err
+			}
+			if reviewID > 0 {
+				rev, err := tx.GetPolicyReview(ctx, reviewID)
+				if err != nil {
+					return err
+				}
+				restoredReview = &rev
+			}
+			return nil
+		})
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "could not abort publishing deployment")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"outcome":    "aborted_not_applied",
+			"deployment": abortedDeployment,
+			"review":     restoredReview,
+		})
+
+	default:
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":         "Flagsmith state matches neither the baseline nor the reviewed target; inspect Flagsmith before taking further action",
+			"code":          "RECONCILE_CONFLICT",
+			"deployment_id": deployment.ID,
+			"review_id":     deployment.ReviewID,
+		})
+	}
 }
