@@ -41,21 +41,30 @@ func (s *Server) verifyDeployment(w http.ResponseWriter, r *http.Request) {
 	var evalRaw []byte
 	if len(deployment.DeployedEnvJSON) > 0 {
 		evalRaw = deployment.DeployedEnvJSON
-	} else {
+	} else if deployment.EffectivePolicyRevision != "" {
 		raw, doc, err := s.Edge.FetchEnvironmentDocument(r.Context())
 		if err != nil {
 			fail(w, http.StatusBadGateway, "Flagsmith state unavailable")
 			return
 		}
-		if deployment.EffectivePolicyRevision != "" && flagsmith.BaselineRevisionHash(doc) == deployment.EffectivePolicyRevision {
+		if flagsmith.BaselineRevisionHash(doc) == deployment.EffectivePolicyRevision {
 			evalRaw = raw
 		}
 	}
 
-	observed, err := s.Store.ListLiveCallsSince(r.Context(), deployment.CreatedAt, db.MaxReplayCalls)
-	if err != nil {
-		fail(w, http.StatusInternalServerError, "post-deployment calls unavailable")
-		return
+	var observed []db.ObservedCall
+	truncated := false
+	if deployment.EffectivePolicyRevision != "" {
+		observed, err = s.Store.ListLiveCallsByRevisionSince(r.Context(), deployment.CreatedAt,
+			deployment.EffectivePolicyRevision, db.MaxReplayCalls+1)
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "post-deployment calls unavailable")
+			return
+		}
+		if len(observed) > db.MaxReplayCalls {
+			truncated = true
+			observed = observed[:db.MaxReplayCalls]
+		}
 	}
 
 	verification, err := flagsmith.VerifyDeployment(r.Context(), evalRaw, deployment, ops, observed)
@@ -63,5 +72,6 @@ func (s *Server) verifyDeployment(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "deployment verification failed")
 		return
 	}
+	verification.Truncated = truncated
 	writeJSON(w, http.StatusOK, verification)
 }

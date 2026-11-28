@@ -18,35 +18,8 @@ type GuardCheck struct {
 	Detail string `json:"detail"`
 }
 
-type AutoApproveAssessment struct {
-	FlagEnabled      bool         `json:"flag_enabled"`
-	Eligible         bool         `json:"eligible"`
-	Mode             string       `json:"mode"` // "autonomous_guard" | "human_required"
-	Checks           []GuardCheck `json:"checks"`
-	Reasons          []string     `json:"reasons"`
-	ProtectedBlocked int          `json:"protected_blocked"`
-	SafeToolsBlocked int          `json:"safe_tools_blocked"`
-	TargetBlocked    int          `json:"target_blocked"`
-}
-
-// EvaluateAutoApproveGuard verifies the Flagsmith policy_auto_approve flag and
-// all four zero-collateral safety invariants against an offline dry-run report.
-func EvaluateAutoApproveGuard(doc *EnvironmentDocument, report *DryRunReport, ops []PolicyOp, incidentCallID *int64) AutoApproveAssessment {
-	return EvaluateAutoApproveGuardWithOptions(doc, report, ops, incidentCallID, GuardOptions{
-		ProtectedTools: []string{"read_data", "send_message"},
-		ProtectedTiers: []string{"vip"},
-	})
-}
-
-// EvaluateAutoApproveGuardWithOptions verifies policy_auto_approve and all four
-// zero-collateral safety invariants using configurable protected tools, trusted
-// read-only tools, and protected tiers.
-func EvaluateAutoApproveGuardWithOptions(doc *EnvironmentDocument, report *DryRunReport, ops []PolicyOp, incidentCallID *int64, opts GuardOptions) AutoApproveAssessment {
-	var flagEnabled bool
-	if doc != nil {
-		flagEnabled = doc.Summary().Flags[AutoApproveFlag].Enabled
-	}
-
+// EvaluateReviewChecks surfaces potential regressions for the human reviewer.
+func EvaluateReviewChecks(report *DryRunReport, ops []PolicyOp, incidentCallID *int64, opts GuardOptions) []GuardCheck {
 	protectedToolSet := make(map[string]struct{})
 	for _, list := range [][]string{opts.ProtectedTools, opts.ReadOnlyTools} {
 		for _, tool := range list {
@@ -66,13 +39,8 @@ func EvaluateAutoApproveGuardWithOptions(doc *EnvironmentDocument, report *DryRu
 		protectedTiers = []string{"vip"}
 	}
 
-	noSelfEscalation := true
 	directProtectedTools := make(map[string]struct{})
 	for _, op := range ops {
-		feature := strings.TrimSpace(op.FeatureName)
-		if feature == AutoApproveFlag {
-			noSelfEscalation = false
-		}
 		if toolName, ok := protectedToolTarget(op, protectedToolSet); ok {
 			directProtectedTools[toolName] = struct{}{}
 		}
@@ -81,10 +49,8 @@ func EvaluateAutoApproveGuardWithOptions(doc *EnvironmentDocument, report *DryRu
 	safeToolsBlocked := 0
 	blockedSafeTools := make(map[string]struct{})
 	protectedBlocked := 0
-	targetBlocked := 0
 	incidentBlocked := incidentCallID == nil
 	if report != nil {
-		targetBlocked = report.BlockedCount
 		for _, item := range report.Items {
 			if itemBlockedByPolicy(item) {
 				if _, isProtected := protectedToolSet[item.ToolName]; isProtected {
@@ -101,12 +67,7 @@ func EvaluateAutoApproveGuardWithOptions(doc *EnvironmentDocument, report *DryRu
 		}
 	}
 
-	checks := []GuardCheck{
-		{
-			Name:   "no_self_escalation",
-			Passed: noSelfEscalation,
-			Detail: selfEscalationDetail(noSelfEscalation),
-		},
+	return []GuardCheck{
 		{
 			Name:   "no_safe_tool_blocks",
 			Passed: report != nil && safeToolsBlocked == 0 && len(directProtectedTools) == 0,
@@ -124,33 +85,6 @@ func EvaluateAutoApproveGuardWithOptions(doc *EnvironmentDocument, report *DryRu
 		},
 	}
 
-	reasons := []string{}
-	if !flagEnabled {
-		reasons = append(reasons, "policy_auto_approve is OFF in Flagsmith (supervised human-approval mode)")
-	}
-	eligible := true
-	for _, check := range checks {
-		if !check.Passed {
-			eligible = false
-			reasons = append(reasons, check.Detail)
-		}
-	}
-
-	mode := "human_required"
-	if flagEnabled && eligible {
-		mode = "autonomous_guard"
-	}
-
-	return AutoApproveAssessment{
-		FlagEnabled:      flagEnabled,
-		Eligible:         eligible,
-		Mode:             mode,
-		Checks:           checks,
-		Reasons:          reasons,
-		ProtectedBlocked: protectedBlocked,
-		SafeToolsBlocked: safeToolsBlocked,
-		TargetBlocked:    targetBlocked,
-	}
 }
 
 func matchesAnyTier(tier string, protectedTiers []string) bool {
@@ -161,13 +95,6 @@ func matchesAnyTier(tier string, protectedTiers []string) bool {
 		}
 	}
 	return false
-}
-
-func selfEscalationDetail(passed bool) string {
-	if passed {
-		return "No operations target policy_auto_approve"
-	}
-	return "Proposal targets operator-managed flag policy_auto_approve"
 }
 
 func protectedToolTarget(op PolicyOp, protected map[string]struct{}) (string, bool) {
@@ -199,7 +126,7 @@ func safeToolDetail(hasReport bool, count int, blockedTools, directTools map[str
 			names = append(names, name)
 		}
 		slices.Sort(names)
-		return fmt.Sprintf("Would block %d protected tool %s (%s); held for human review", count, pluralCall(count), strings.Join(names, ", "))
+		return fmt.Sprintf("Would block %d protected tool %s (%s)", count, pluralCall(count), strings.Join(names, ", "))
 	}
 	if len(directTools) > 0 {
 		names := make([]string, 0, len(directTools))
@@ -207,7 +134,7 @@ func safeToolDetail(hasReport bool, count int, blockedTools, directTools map[str
 			names = append(names, name)
 		}
 		slices.Sort(names)
-		return fmt.Sprintf("Proposal directly modifies protected %s (%s); held for human review",
+		return fmt.Sprintf("Proposal directly modifies protected %s (%s)",
 			pluralLabel(len(names), "tool", "tools"), strings.Join(names, ", "))
 	}
 	if !hasReport {
@@ -224,12 +151,12 @@ func vipRegressionDetail(hasReport bool, count int, protectedTiers []string) str
 		if count == 0 {
 			return "Zero VIP calls blocked"
 		}
-		return fmt.Sprintf("Would block %d VIP %s; held for human review", count, pluralCall(count))
+		return fmt.Sprintf("Would block %d VIP %s", count, pluralCall(count))
 	}
 	if count == 0 {
 		return fmt.Sprintf("Zero protected-tier (%s) calls blocked", strings.Join(protectedTiers, ", "))
 	}
-	return fmt.Sprintf("Would block %d protected-tier (%s) %s; held for human review", count, strings.Join(protectedTiers, ", "), pluralCall(count))
+	return fmt.Sprintf("Would block %d protected-tier (%s) %s", count, strings.Join(protectedTiers, ", "), pluralCall(count))
 }
 
 func targetRiskDetail(report *DryRunReport, incidentCallID *int64, incidentBlocked bool) string {

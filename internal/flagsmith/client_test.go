@@ -242,7 +242,7 @@ func TestEnsureBaselineSchema(t *testing.T) {
 	writes := fake.writes
 	rules := fake.rules
 	fake.mu.Unlock()
-	if len(summary.Flags) != 8 || len(summary.Segments) != 3 || len(summary.Overrides) != 1 || writes == 0 {
+	if len(summary.Flags) != 7 || len(summary.Segments) != 3 || len(summary.Overrides) != 1 || writes == 0 {
 		t.Fatalf("incorrect baseline: %+v", summary)
 	}
 	if !summary.Flags[infraTool].Enabled {
@@ -348,7 +348,7 @@ func TestVerifyLive(t *testing.T) {
 	policy, err := report.OfflineEvaluation.Flags[transferPolicy].ToolPolicy()
 	requireOK(t, err)
 	if report.ProjectID != 23 || report.EnvironmentID != 17 || report.EnvironmentAPIKey != "fixture-environment-key" ||
-		report.FlagCount != 8 || report.SegmentCount != 3 || report.ManagementFeatureCount != 8 ||
+		report.FlagCount != 7 || report.SegmentCount != 3 || report.ManagementFeatureCount != 7 ||
 		report.ManagementSegmentCount != 3 || policy.MaxAmount == nil || *policy.MaxAmount != 250 ||
 		!slices.Contains(report.OfflineEvaluation.MatchedSegments, vipSegment) || !report.EdgeEvaluation.Flags[transferTool].Enabled {
 		t.Fatalf("unexpected report: %+v", report)
@@ -792,5 +792,32 @@ func (f *managementFixture) read(r *http.Request, body any) {
 func (f *managementFixture) write(w http.ResponseWriter, body any) {
 	if err := json.NewEncoder(w).Encode(body); err != nil {
 		f.t.Error(err)
+	}
+}
+
+func TestEnsureExternalDemoSchema(t *testing.T) {
+	fake, client := newManagementFixture(t, true)
+	summary, err := client.EnsureExternalDemoSchema(t.Context())
+	requireOK(t, err)
+	for _, name := range []string{"tool_purge_cache", "tool_read_cache_status", "tool_send_confirmation", "tool_post_incident_update"} {
+		if !summary.Flags[name].Enabled {
+			t.Fatalf("external tool flag %s should be enabled", name)
+		}
+	}
+	for _, name := range []string{"policy_purge_cache", "policy_post_incident_update"} {
+		flag, ok := summary.Flags[name]
+		if !ok || flag.Enabled {
+			t.Fatalf("external policy %s must exist and start disabled", name)
+		}
+	}
+	fake.mu.Lock()
+	writes := fake.writes
+	fake.mu.Unlock()
+	_, err = client.EnsureExternalDemoSchema(t.Context())
+	requireOK(t, err)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.writes != writes {
+		t.Fatal("unchanged external baseline should not write")
 	}
 }

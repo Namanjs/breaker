@@ -4,20 +4,56 @@
 
 Breaker is a Streamable HTTP MCP gateway and Flagsmith policy engine that sits between AI agents and upstream MCP tool servers.
 
-## How Breaker works
+## Run the external demo
 
-An ops agent (`infra-bot`) tries to purge a `prod` cache with `purge_cache` or `modify_infra`, or a finance agent (`finance-bot`) attempts a $400 `transfer_funds` call. You want Standard transfers over $50 escalated to a human while VIP accounts stay automated up to $250, and production infrastructure changes blocked outright—even when the model calls the tool anyway.
+An agent purges a production cache, confirms the purge, and posts a separate incident update. Use Breaker to preview a rule that blocks the production purge while preserving the update and staging access. The two example MCP servers simulate those actions and write their own execution logs.
 
-Before forwarding any `tools/call`, Breaker authenticates the client (when `BREAKER_CLIENT_TOKENS` is set), resolves traits (`account_tier`, `env`, `agent_id`, `amount`), evaluates live Flagsmith flags and segment overrides, and records every call in Postgres alongside the `effective_policy_revision`. Blocked calls never reach the upstream MCP server; Breaker returns a structured policy error to the agent instead.
+Use Go 1.27+, Docker Compose, a fresh Flagsmith demo environment, and a Gemini API key. Copy `.env.example` to `.env` and set `FLAGSMITH_SERVER_KEY` (a server-side SDK key for that environment), `FLAGSMITH_ORG_API_KEY`, and `GEMINI_API_KEY`. Setup writes the six demo flag defaults in the selected environment, so use an environment dedicated to this walkthrough.
 
-To make policy changes safe before, during, and after rollout:
+Run these commands from the checkout root in Bash:
 
-1. **Draft & replay honestly**: Draft changes in plain English (with the discovered upstream tool catalog passed to the Rule Assistant) or structured ops, then run an offline **Dry Run** via the Flagsmith Go SDK v5 offline engine. Breaker separates each call's direct `policy_decision` from its `workflow_prediction` so unknown downstream dependencies are never mislabeled as guaranteed cancellations.
-2. **Approve the exact reviewed state**: Every preview creates an immutable review record bound to `baseline_env_revision`, `trace_fingerprint`, `report_hash`, and bounded frozen `reviewed_call_ids`. If Flagsmith state drifts before approval or apply, Breaker rejects the stale approval with `409 Conflict` (`REVIEW_DRIFTED`) and issues a fresh replacement review.
-3. **Enforce across real MCP upstreams**: Route tools across one or more stdio MCP servers (`UPSTREAMS` or `UPSTREAM_CMD`), push `tools/list_changed` to connected clients when `tool_*` kill switches flip, and deny post-flip calls immediately at admission while letting already-admitted upstream calls finish cleanly.
-4. **Verify what went live**: Query `GET /api/deployments/{id}/verify` to attribute post-publish live tool calls by `effective_policy_revision`, and run standalone MCP upstreams (`cmd/example-infra-mcp` and `cmd/example-notify-mcp`) with JSONL execution logs to prove blocked calls never executed upstream.
+```sh
+docker compose up -d --wait
+demo_db="breaker_external_$(date +%s)_$$"
+docker compose exec -T postgres createdb -U breaker "$demo_db"
+export DATABASE_URL="postgres://breaker:breaker@127.0.0.1:5439/$demo_db?sslmode=disable"
+demo_dir="$(mktemp -d)"
 
-Approval mode is governed by Flagsmith too: `policy_auto_approve` defaults to OFF for supervised human sign-off, and when ON it auto-applies proposals only if all four Zero-Collateral Safety Guard checks pass on the offline replay.
+go build -o "$demo_dir/breaker" ./cmd/breaker
+go build -o "$demo_dir/infra" ./cmd/example-infra-mcp
+go build -o "$demo_dir/notify" ./cmd/example-notify-mcp
+export UPSTREAMS="[{\"name\":\"infra\",\"command\":\"$demo_dir/infra --log $demo_dir/infra.jsonl\"},{\"name\":\"notify\",\"command\":\"$demo_dir/notify --log $demo_dir/notify.jsonl\"}]"
+
+"$demo_dir/breaker" setup --external
+"$demo_dir/breaker" serve &
+breaker_pid=$!
+trap 'kill "$breaker_pid" 2>/dev/null || true' EXIT
+# With a custom PORT, replace 3001 with that value.
+curl --fail --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:3001/healthz
+"$demo_dir/breaker" demo "$demo_dir/infra.jsonl" "$demo_dir/notify.jsonl"
+kill "$breaker_pid"
+```
+
+If a fresh Cloud server-side key cannot fetch the environment document from Edge, retry after propagation. If Edge still returns `403`, set `FLAGSMITH_EDGE_URL=https://api.flagsmith.com/api/v1` for this demo and rerun setup.
+
+When bearer authentication is configured, set `BREAKER_DEMO_OPERATOR_TOKEN` and `BREAKER_DEMO_CLIENT_TOKEN` to the corresponding operator and client credentials. The client needs access to both `prod` and `staging`.
+
+The driver runs the baseline through MCP, asks Gemini for a Flagsmith policy draft, and shows the exact operations and replay. Type `approve` to publish that review. The second MCP run should report:
+
+- The production purge was denied by `policy_purge_cache`.
+- The agent skipped its confirmation because the purge failed.
+- The independent incident update and staging purge reached their upstream servers.
+
+The command checks both JSONL files for those outcomes, reports the gateway's deployment verification, and prints the elapsed time including approval. For another clean run, use a new demo database and rerun setup in the dedicated demo environment to restore its baseline.
+
+### Run the test without cloud credentials
+
+```sh
+docker compose up -d --wait
+go test -race -run TestPredictionVsRealityTwoExternalUpstreams ./internal/api
+```
+
+The test uses local Postgres and both real MCP subprocesses, with a fixture in place of Flagsmith Cloud.
 
 ## Architecture
 
@@ -48,18 +84,18 @@ flowchart LR
     api -->|draft policy ops + discovered tool catalog| gemini
     api -->|offline replay, hashes & guard checks| engine
     edge -->|environment document| engine
-    api -->|baseline-checked approve, apply or revert| mgmt
+    api -->|baseline-checked approve or revert| mgmt
 ```
 
 ## Honest Replay (Policy Decision vs. Workflow Prediction)
 
-Every `DryRunItem` returned by `POST /api/dry-run`, `POST /api/assistant/draft`, or `POST /api/reviews` separates what the policy engine directly decides from what Breaker predicts will happen to subsequent steps in that run:
+Every `DryRunItem` returned by `POST /api/assistant/draft` or `POST /api/reviews` separates what the policy engine directly decides from what Breaker predicts will happen to subsequent steps in that run:
 
 - **`policy_decision`**: Direct Flagsmith evaluation of the call under the candidate policy (`ALLOWED`, `BLOCKED_KILL_SWITCH`, `BLOCKED_REMOTE_CONFIG`, `BLOCKED_RATE_LIMIT`, or `BLOCKED_EVALUATION_ERROR`).
 - **`workflow_prediction`**: Predicted execution outcome across the multi-step trace:
   - `WOULD_RUN`: Call is allowed (or was unblocked) and has no blocked upstream dependency.
   - `BLOCKED_BY_POLICY`: Call itself is denied by the candidate policy (`policy_decision` is `BLOCKED_*`).
-  - `CANCELLED_BY_DEPENDENCY`: Call is allowed on its own, but carries explicit dependency metadata pointing to an earlier step in the same run that is `BLOCKED_BY_POLICY` or `CANCELLED_BY_DEPENDENCY` (`cancelled_by_step` points to the root blocked step).
+  - `CANCELLED_BY_DEPENDENCY`: Call has an explicit dependency on an earlier step in the same run that is `BLOCKED_BY_POLICY` or `CANCELLED_BY_DEPENDENCY` (`cancelled_by_step` points to the root blocked step).
   - `UNKNOWN_AFTER_BLOCK`: An earlier step in the same run was newly blocked (`before_decision == "ALLOWED"` and `policy_decision != "ALLOWED"`), and this later step either lacks explicit dependency metadata (`unknown`) or depends on a step whose own outcome is `UNKNOWN_AFTER_BLOCK`.
 
 To declare step dependencies from external MCP clients, send request headers on `tools/call`:
@@ -75,7 +111,7 @@ Previews bound replay to the most recent `200` runs (`MaxReplayRuns`) and `2000`
 
 ## Immutable Policy Reviews, Drift Safety & Operator Auth
 
-Breaker persists an immutable `policy_reviews` record whenever a preview is created (`POST /api/reviews`, `POST /api/dry-run`, or `POST /api/assistant/draft`), capturing:
+Breaker persists an immutable `policy_reviews` record whenever a preview is created (`POST /api/reviews` or `POST /api/assistant/draft`), capturing:
 
 - **`baseline_env_revision`**: Deterministic SHA-256 hash of the normalized Flagsmith environment document (`project_id`, `environment_id`, `updated_at`, `flags`, `segments`, `overrides`).
 - **`trace_fingerprint`**: Deterministic SHA-256 hash of the ordered replayed runs, calls, arguments, traits, and dependency metadata.
@@ -85,7 +121,7 @@ Breaker persists an immutable `policy_reviews` record whenever a preview is crea
 
 ### Operator authentication & CORS (`BREAKER_OPERATOR_TOKENS`, `CORS_ORIGINS`)
 
-- **Authenticated `/api/*` mode (`BREAKER_OPERATOR_TOKENS`)**: Set `BREAKER_OPERATOR_TOKENS` to a JSON array of `{"token": "...", "operator_id": "..."}` entries. Every `/api/*` read and write (including `GET /api/events` SSE, `GET /api/traces`, `GET /api/reviews`, `POST /api/reviews/{id}/approve`, `POST /api/policies/apply`, and `GET /api/deployments/{id}/verify`) requires `Authorization: Bearer <token>` verified in constant time. `reviewed_by` and `approved_by` are derived server-side from the authenticated token's `operator_id`—client-supplied `reviewed_by` fields and `X-Operator-Id` headers are ignored.
+- **Authenticated `/api/*` mode (`BREAKER_OPERATOR_TOKENS`)**: Set `BREAKER_OPERATOR_TOKENS` to a JSON array of `{"token": "...", "operator_id": "..."}` entries. Every `/api/*` read and write (including `GET /api/events` SSE, `GET /api/traces`, `GET /api/reviews`, `POST /api/reviews/{id}/approve`, and `GET /api/deployments/{id}/verify`) requires `Authorization: Bearer <token>` verified in constant time. `reviewed_by` and `approved_by` are derived server-side from the authenticated token's `operator_id`—client-supplied `reviewed_by` fields and `X-Operator-Id` headers are ignored.
 - **Open local dev mode**: When `BREAKER_OPERATOR_TOKENS` is unset, `/api/*` is unauthenticated and `reviewed_by` falls back to the request body `reviewed_by`, `X-Operator-Id` header, or `"operator"`.
 - **Browser origins (`CORS_ORIGINS`)**: Comma-separated list of explicit allowed origins (for example, `http://localhost:5173,http://127.0.0.1:5173`). Disallowed cross-origin non-GET requests to `/api/*` are rejected with `403 Forbidden`.
 
@@ -97,11 +133,10 @@ Breaker persists an immutable `policy_reviews` record whenever a preview is crea
 | `POST /api/reviews` | Simulate `ops` against current Flagsmith state and bounded recent traces, then persist a `pending` review and return `{review, dry_run}`. |
 | `GET /api/reviews/{id}` | Fetch a single policy review by ID. |
 | `POST /api/reviews/{id}/approve` | Re-fetch Flagsmith and the review's frozen `reviewed_call_ids`, recompute `baseline_env_revision`, `trace_fingerprint`, and `report_hash`, and publish if unchanged. |
-| `POST /api/policies/apply` | Requires `review_id` (plus optional `expected_report_hash` and `ops`). Verifies the review is `pending` and matches `ops` and `expected_report_hash` before running the same drift-checked publish path. |
 
 ### Drift detection & pre-publish concurrency safety
 
-If Flagsmith policy state or the frozen trace set changes between review creation and approval/apply—or if a concurrent edit lands in Flagsmith immediately before publish (`ManagementClient.ApplyOpsWithBaselineCheck` re-fetches the live environment document under the server's `mutations` mutex and returns `ErrBaselineDrifted` on mismatch):
+If Flagsmith policy state or the frozen trace set changes between review creation and approval—or if a concurrent edit lands in Flagsmith immediately before publish (`ManagementClient.ApplyOpsWithBaselineCheck` re-fetches the live environment document under the server's `mutations` mutex and returns `ErrBaselineDrifted` on mismatch):
 
 1. No Flagsmith write is executed.
 2. The stale review is atomically marked `superseded` (`superseded_by_review_id` linked to the replacement).
@@ -135,24 +170,19 @@ Every `policy_<tool>` flag supports a JSON `remote_config` object containing a r
 
 When `POST /api/assistant/draft` runs without an explicit `tools` list in the request body, Breaker automatically injects `gateway.ToolCatalog()` (`name`, `description`, `read_only_hint`, and `input_schema` from every connected upstream MCP server) into the Rule Assistant prompt so natural-language policy drafts target real tool names and argument schemas.
 
-### Zero-Collateral Safety Guard (`policy_auto_approve`)
+### Review checks
 
-`policy_auto_approve` is operator-managed in Flagsmith (proposals targeting it are rejected by validation) and defaults to OFF. When ON, Breaker auto-applies a drafted proposal only if all four deterministic checks pass on its offline dry run:
+Assistant drafts surface warnings for proposed changes to protected tools, newly blocked protected-tier calls, and inadequate replay evidence that the proposed rule addresses the target incident. Protected tools come from `BREAKER_PROTECTED_TOOLS` and trusted upstream `ReadOnlyHint` annotations. A draft always stays pending until an operator approves it.
 
-1. `no_self_escalation`: No operation targets `policy_auto_approve`.
-2. `no_safe_tool_blocks`: Zero calls to protected tools are blocked. The protected set combines `BREAKER_PROTECTED_TOOLS` (comma-separated operator-configured critical tool names) and trusted upstream MCP `ToolAnnotations.ReadOnlyHint` tools (defaulting to `read_data` and `send_message` when both are empty).
-3. `no_vip_regressions`: Zero calls for protected tiers (`vip`) are blocked.
-4. `addresses_target_risk`: At least one historical call is newly blocked (and the attached `incident_call_id`, if provided, is blocked).
+## Post-publish verification
 
-## Post-Publish Deployment Verification
+`GET /api/deployments/{id}/verify` re-evaluates observed calls against the exact Flagsmith snapshot confirmed during publication. The sample contains up to 2,000 of the latest post-deployment live calls attributed to that revision. `post_deploy_calls_observed` reports sample size and `truncated` indicates that more matching traffic exists.
 
-After a deployment is published, query `GET /api/deployments/{id}/verify` to evaluate how live `/mcp` traffic behaved under that deployment's `effective_policy_revision`:
+- `verified` means the sampled policy outcomes matched and include at least one expected block.
+- `regression_detected` means the sample contains an unexpected allow, unexpected denial, or mismatched block.
+- `insufficient_evidence` means the sample contains no matching attempts, or the deployment has no usable snapshot.
 
-- Breaker attributes live tool calls to the active `effective_policy_revision` at call admission time and compares live outcomes against the deployment's expected policy scope.
-- The response reports `matching_attempts`, `blocked_count`, `unexpected_allows`, `preserved_allowed_count`, and `status`:
-  - `verified`: Live matching traffic matched the deployed policy with zero `unexpected_allows`.
-  - `regression_detected`: One or more live calls matching the deployed policy resulted in `unexpected_allows`.
-  - `insufficient_evidence`: No matching live attempts have been observed under that deployment's revision yet.
+This verifies gateway decisions for sampled calls. The standalone MCP servers' JSONL files show what executed upstream. Revert returns `409` if a newer active deployment touches the same target, the live target has changed, or the old deployment lacks a saved snapshot.
 
 ## Multi-Upstream MCP Proxy, Session-Scoped Revocation & Trust Boundary
 
@@ -197,70 +227,9 @@ For verified tokens, Breaker:
 
 When `BREAKER_CLIENT_TOKENS` is set, set `BREAKER_DEMO_CLIENT_TOKEN` to an explicit scoped client token so the built-in demo batch runner (`POST /api/demo/run-batch`) can authenticate against `/mcp`; if `BREAKER_CLIENT_TOKENS` is enabled and `BREAKER_DEMO_CLIENT_TOKEN` is unset, `StartBatch` refuses to run (`missing runner client token`).
 
-## Standalone External MCP Upstreams & Verification
+## Bundled finance example
 
-Two standalone stdio MCP servers live in `cmd/` for testing real multi-upstream policy enforcement and verifying that blocked calls never execute upstream:
-
-| Binary | Tools | JSONL execution log |
-| --- | --- | --- |
-| `cmd/example-infra-mcp` | `purge_cache` (`cluster`, `env`, optional `reason`), `read_cache_status` (`cluster`, `env`, `ReadOnlyHint: true`) | `--log <path>` or `INFRA_MCP_LOG_PATH` |
-| `cmd/example-notify-mcp` | `send_confirmation` (`channel`, `message`, optional `ref_id`), `post_incident_update` (`channel`, `message`, optional `incident_id`) | `--log <path>` or `NOTIFY_MCP_LOG_PATH` |
-
-Each executed tool call appends a JSONL line (`{"server", "tool", "args", "timestamp"}`) to the configured log file. Wire both into Breaker via `UPSTREAMS`:
-
-```sh
-UPSTREAMS='[{"name":"infra","command":"go run ./cmd/example-infra-mcp --log /tmp/breaker-infra.jsonl"},{"name":"notify","command":"go run ./cmd/example-notify-mcp --log /tmp/breaker-notify.jsonl"}]' ./breaker serve
-```
-
-Run the end-to-end prediction-vs-reality test covering honest replay, drift-safe review approval, dual external upstreams, JSONL execution verification, and bearer trust boundaries:
-
-```sh
-go test -v -race -run TestPredictionVsRealityTwoExternalUpstreams ./internal/api
-```
-
-## How Breaker uses Flagsmith (8 flags / 3 segments)
-
-Breaker provisions **8 flags** and **3 segments** on the Flagsmith Cloud free plan and uses the open-source Flagsmith Go SDK v5. [Flagsmith pricing](https://www.flagsmith.com/pricing) · [Flagsmith open source](https://www.flagsmith.com/open-source)
-
-| Flagsmith baseline | Default state & config | What Breaker does with it |
-| --- | --- | --- |
-| Tool kill switches (`tool_read_data`, `tool_send_message`, `tool_transfer_funds`, `tool_modify_infra`) | All 4 ON by default | Turning any `tool_*` flag OFF hides that tool from `tools/list`, emits `tools/list_changed` to connected agents, and rejects direct calls at admission with `BLOCKED_KILL_SWITCH`. Segment overrides are disallowed on `tool_transfer_funds`. |
-| `policy_transfer_funds` | ON; default `{"max_amount":500,...}`; `vip_accounts` override `{"max_amount":250,...}` | Enforces `max_amount`, `blocked_envs`, and `arg_rules` for `transfer_funds` across `vip_accounts` and `standard_accounts`. |
-| `policy_modify_infra` | ON; `{"blocked_envs":["prod"],...}` | Enforces `blocked_envs: ["prod"]` (alongside `prod_env`), `max_amount`, and `arg_rules` for `modify_infra`. |
-| `agent_guardrails` | ON; `{"max_actions_per_run":6}` | Enforces `max_actions_per_run` per run (excluding `send_message`), returning `BLOCKED_RATE_LIMIT` once reached. |
-| `policy_auto_approve` | OFF (operator-managed) | Cannot be modified by AI proposals. When ON, Breaker auto-applies drafted proposals only if all 4 Zero-Collateral Safety Guard checks pass on the offline dry run. |
-| Segments (`vip_accounts`, `standard_accounts`, `prod_env`) | `account_tier == "vip"`, `account_tier == "standard"`, `env == "prod"` | Target segment overrides for tiered transfer limits, production environment guards, and VIP regression checks. |
-
-Policy precedence is **kill switch** (`tool_*`) > **protected VIP override** (`vip_accounts`) > **ordinary segment or default policy** (`policy_*`) > **action cap** (`agent_guardrails`).
-
-## Quickstart (3 env vars)
-
-You'll need Go 1.27+, Docker Compose, a Flagsmith project/environment, and a Google AI Studio key.
-
-```sh
-docker compose up -d
-cp .env.example .env
-```
-
-Postgres 16 listens on port `5439`. Breaker's default `DATABASE_URL` matches the Compose service. In `.env`, fill in these three values:
-
-| Variable | Where to get it |
-| --- | --- |
-| `FLAGSMITH_SERVER_KEY` | Server-side SDK key for your Flagsmith environment, starting with `ser.`. |
-| `FLAGSMITH_ORG_API_KEY` | Flagsmith organization API key used to manage flags, segments, and versioned publishes. |
-| `GEMINI_API_KEY` | Google AI Studio key. The default model is `gemini-3.5-flash-lite`. |
-
-See [`.env.example`](.env.example) for optional security and routing settings (`UPSTREAMS`, `BREAKER_CLIENT_TOKENS`, `BREAKER_DEMO_CLIENT_TOKEN`, `BREAKER_OPERATOR_TOKENS`, `BREAKER_PROTECTED_TOOLS`, `CORS_ORIGINS`).
-
-Build the Go binary, provision Flagsmith and Postgres, and start the server:
-
-```sh
-go build -o breaker ./cmd/breaker
-./breaker verify-flagsmith && ./breaker setup
-./breaker serve
-```
-
-Check the running server with `curl http://127.0.0.1:3001/healthz`. `./breaker setup` seeds 10 demo ops records and 6 historical runs (15 tool calls) in Postgres, and provisions the 8 flags and 3 segments in Flagsmith.
+To run the original bundled store example, unset `UPSTREAMS` and `UPSTREAM_CMD`, use a separate environment and database, and run `./breaker setup` before `./breaker serve`. This provisions finance and infrastructure demo flags and seeds sample traces. `./breaker setup --db-only` seeds local data without writing Flagsmith.
 
 ## Connecting external MCP clients
 
@@ -300,9 +269,9 @@ When `BREAKER_OPERATOR_TOKENS` is set, all `/api/*` routes require `Authorizatio
 | --- | --- |
 | Health check | `GET /healthz` |
 | Inspect traces and current policy | `GET /api/traces`, `GET /api/flagsmith/state`, `GET /api/records` |
-| Draft, replay, and review policies | `POST /api/assistant/draft`, `POST /api/dry-run`, `GET /api/reviews`, `POST /api/reviews`, `GET /api/reviews/{id}` |
-| Drift-safe approve, apply, revert, and verify | `POST /api/reviews/{id}/approve`, `POST /api/policies/apply` (`review_id` required, optional `expected_report_hash`), `GET /api/deployments`, `GET /api/deployments/{id}/verify`, `POST /api/policies/{id}/revert` |
-| Observe and control the live demo | `GET /api/events` (SSE), `GET /api/demo/status`, `POST /api/demo/run-batch`, `POST /api/demo/pause`, `POST /api/demo/resume`, `POST /api/demo/stop`, `POST /api/demo/reset` |
+| Draft, replay, and review policies | `POST /api/assistant/draft`, `GET /api/reviews`, `POST /api/reviews`, `GET /api/reviews/{id}` |
+| Approve, revert, and verify | `POST /api/reviews/{id}/approve`, `GET /api/deployments`, `GET /api/deployments/{id}/verify`, `POST /api/policies/{id}/revert` |
+| Observe and control the live demo | `GET /api/events` (SSE), `GET /api/demo/status`, `POST /api/demo/run-batch`, `POST /api/demo/pause`, `POST /api/demo/resume`, `POST /api/demo/stop` |
 
 ## Project layout & tests
 
@@ -313,7 +282,7 @@ When `BREAKER_OPERATOR_TOKENS` is set, all `/api/*` routes require `Authorizatio
 | `cmd/example-notify-mcp` | Standalone stdio MCP server (`send_confirmation`, `post_incident_update`) with JSONL execution logging |
 | `internal/config` | Environment config loading and validation (`UPSTREAMS`, `UPSTREAM_CMD`, `BREAKER_CLIENT_TOKENS`, `BREAKER_DEMO_CLIENT_TOKEN`, `BREAKER_OPERATOR_TOKENS`, `BREAKER_PROTECTED_TOOLS`, `CORS_ORIGINS`) |
 | `internal/mcp` | Streamable HTTP proxy, multi-upstream router, bearer trust boundary, trait resolution, session-scoped flag poller, and built-in stdio ops store |
-| `internal/flagsmith` | Edge and Management API clients, offline SDK replay, baseline/trace/report hashing, generic policy parser (`max_amount`, `blocked_envs`, `arg_rules`), and Zero-Collateral Guard |
+| `internal/flagsmith` | Edge and Management API clients, offline SDK replay, baseline/trace/report hashing, generic policy parser (`max_amount`, `blocked_envs`, `arg_rules`), and review checks |
 | `internal/copilot`, `internal/llm`, `internal/runner` | Natural-language rule drafting with discovered tool catalog, Gemini client, and live multi-agent batch runner |
 | `internal/api`, `internal/db`, `internal/seed` | REST/SSE API, operator auth, CORS, immutable policy reviews, deployment verification, Postgres repository/schema, and seeded demo data |
 

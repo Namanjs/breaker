@@ -164,32 +164,9 @@ func buildCalls(run *db.RunWithCalls, resource db.OpsRecord, transfer bool, repl
 }
 
 func SeedAll(ctx context.Context, store *db.Store) (Counts, error) {
-	return seedDemo(ctx, store, false)
-}
-
-func ResetDemo(ctx context.Context, store *db.Store) (Counts, error) {
-	return seedDemo(ctx, store, true)
-}
-
-func seedDemo(ctx context.Context, store *db.Store, reset bool) (Counts, error) {
 	var calls int
 	err := store.WithSeedTransaction(ctx, func(tx *db.Store) error {
-		if reset {
-			if err := tx.DeleteLiveRuns(ctx); err != nil {
-				return fmt.Errorf("delete live runs: %w", err)
-			}
-			if err := tx.DeletePolicyReviews(ctx); err != nil {
-				return fmt.Errorf("delete policy reviews: %w", err)
-			}
-			if err := tx.DeletePolicyDeployments(ctx); err != nil {
-				return fmt.Errorf("delete policy deployments: %w", err)
-			}
-		}
-		writeRecord := tx.InsertRecordIfMissing
-		if reset {
-			writeRecord = tx.UpsertRecord
-		}
-		if err := seedRecords(ctx, writeRecord); err != nil {
+		if err := seedRecords(ctx, tx.InsertRecordIfMissing); err != nil {
 			return err
 		}
 		var err error

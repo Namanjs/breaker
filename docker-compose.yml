@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: breaker
       POSTGRES_DB: breaker
     ports:
-      - "5439:5432"
+      - "127.0.0.1:5439:5432"
     volumes:
       - breaker_pgdata:/var/lib/postgresql/data
     healthcheck:

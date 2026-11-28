@@ -25,9 +25,9 @@ func TestHistoricalTraceDependencies(t *testing.T) {
 		t.Fatalf("expected 6 seeded runs, got %d", len(runs))
 	}
 	wantDeps := []struct {
-		tool   string
-		kind   string
-		depOn  *int
+		tool  string
+		kind  string
+		depOn *int
 	}{
 		// run-hist-1: REC-1001
 		{"read_data", "independent", nil},
@@ -88,7 +88,7 @@ func TestSeedAll(t *testing.T) {
 		verifySeed(t, ctx, store)
 	}
 
-	t.Run("setup preserves live activity and reset clears it", func(t *testing.T) {
+	t.Run("setup preserves live activity", func(t *testing.T) {
 		_, err := store.ApplyTransfer(ctx, "REC-2001", 180)
 		requireOK(t, err)
 		requireOK(t, store.UpsertAgentRun(ctx, db.AgentRun{
@@ -111,19 +111,6 @@ func TestSeedAll(t *testing.T) {
 			t.Fatal("setup changed existing live activity")
 		}
 
-		for range 2 {
-			counts, err := ResetDemo(ctx, store)
-			requireOK(t, err)
-			if counts != wantCounts {
-				t.Fatalf("reset returned %+v, want %+v", counts, wantCounts)
-			}
-			runs, err = store.ListRunsWithCalls(ctx, "live")
-			requireOK(t, err)
-			if len(runs) != 0 {
-				t.Fatal("reset left live runs")
-			}
-			verifySeed(t, ctx, store)
-		}
 	})
 }
 

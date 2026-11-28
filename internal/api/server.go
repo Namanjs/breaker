@@ -21,7 +21,6 @@ import (
 	"github.com/Namanjs/breaker/internal/llm"
 	"github.com/Namanjs/breaker/internal/mcp"
 	"github.com/Namanjs/breaker/internal/runner"
-	"github.com/Namanjs/breaker/internal/seed"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -59,8 +58,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/reviews/{id}", s.getReview)
 	mux.HandleFunc("POST /api/reviews/{id}/approve", s.approveReview)
 	mux.HandleFunc("POST /api/assistant/draft", s.draft)
-	mux.HandleFunc("POST /api/dry-run", s.dryRun)
-	mux.HandleFunc("POST /api/policies/apply", s.apply)
 	mux.HandleFunc("POST /api/policies/{id}/revert", s.revert)
 	mux.HandleFunc("GET /api/demo/status", s.demoStatus)
 	mux.HandleFunc("POST /api/demo/run-batch", s.runBatch)
@@ -69,7 +66,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/demo/stop", s.controlBatch(func(r *runner.Runner) (runner.BatchStatus, error) {
 		return r.Stop(), nil
 	}))
-	mux.HandleFunc("POST /api/demo/reset", s.reset)
 	return s.cors(s.authenticateOperator(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, pattern := mux.Handler(r); pattern != "" {
 			mux.ServeHTTP(w, r)
@@ -140,14 +136,11 @@ func (s *Server) deployments(w http.ResponseWriter, r *http.Request) {
 }
 
 type draftResponse struct {
-	Proposal           flagsmith.PolicyProposal        `json:"proposal"`
-	DryRun             *flagsmith.DryRunReport         `json:"dry_run"`
-	EnvironmentSummary *flagsmith.EnvironmentSummary   `json:"environment"`
-	AutoApprove        flagsmith.AutoApproveAssessment `json:"auto_approve"`
-	AutoApplied        bool                            `json:"auto_applied"`
-	Deployment         *db.PolicyDeployment            `json:"deployment,omitempty"`
-	ApplyResult        *flagsmith.ApplyResult          `json:"apply_result,omitempty"`
-	Review             *db.PolicyReview                `json:"review,omitempty"`
+	Proposal           flagsmith.PolicyProposal      `json:"proposal"`
+	DryRun             *flagsmith.DryRunReport       `json:"dry_run"`
+	EnvironmentSummary *flagsmith.EnvironmentSummary `json:"environment"`
+	Checks             []flagsmith.GuardCheck        `json:"checks"`
+	Review             *db.PolicyReview              `json:"review,omitempty"`
 }
 
 func (s *Server) draft(w http.ResponseWriter, r *http.Request) {
@@ -199,7 +192,7 @@ func (s *Server) draft(w http.ResponseWriter, r *http.Request) {
 	default:
 		prompt := strings.TrimSpace(input.Prompt)
 		if prompt == "" && input.IncidentCallID != nil {
-			prompt = fmt.Sprintf("Auto-guard incident call #%d", *input.IncidentCallID)
+			prompt = fmt.Sprintf("Review incident call #%d", *input.IncidentCallID)
 		}
 		var review *db.PolicyReview
 		if s.Store != nil {
@@ -216,60 +209,15 @@ func (s *Server) draft(w http.ResponseWriter, r *http.Request) {
 			ProtectedTools: s.ProtectedTools,
 			ReadOnlyTools:  readOnlyTools,
 		}
-		assessment := flagsmith.EvaluateAutoApproveGuardWithOptions(doc, result.DryRun, result.Proposal.Ops, input.IncidentCallID, guardOpts)
 		resp := draftResponse{
 			Proposal:           result.Proposal,
 			DryRun:             result.DryRun,
 			EnvironmentSummary: result.EnvironmentSummary,
-			AutoApprove:        assessment,
-			AutoApplied:        false,
+			Checks:             flagsmith.EvaluateReviewChecks(result.DryRun, result.Proposal.Ops, input.IncidentCallID, guardOpts),
 			Review:             review,
-		}
-		if assessment.FlagEnabled && assessment.Eligible {
-			if s.Management == nil {
-				resp.AutoApprove.Mode = "human_required"
-				resp.AutoApprove.Reasons = append(resp.AutoApprove.Reasons, "FLAGSMITH_ORG_API_KEY is not configured; cannot auto-apply")
-			} else {
-				var reviewID *int64
-				var expectedBaseline string
-				if review != nil {
-					reviewID = &review.ID
-					expectedBaseline = review.BaselineEnvRevision
-				}
-				deployment, applyResult, approvedReview, drifted, ok := s.lockAndAutoApply(
-					w, r, prompt, result.Proposal, result.DryRun, expectedBaseline, reviewID, review,
-				)
-				if drifted || !ok {
-					return
-				}
-				resp.AutoApplied = true
-				resp.Deployment = deployment
-				resp.ApplyResult = applyResult
-				if approvedReview != nil {
-					resp.Review = approvedReview
-				}
-			}
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}
-}
-
-func (s *Server) lockAndAutoApply(
-	w http.ResponseWriter, r *http.Request, prompt string,
-	proposal flagsmith.PolicyProposal, dryRun *flagsmith.DryRunReport,
-	expectedBaseline string, reviewID *int64, review *db.PolicyReview,
-) (*db.PolicyDeployment, *flagsmith.ApplyResult, *db.PolicyReview, bool, bool) {
-	s.mutations.Lock()
-	defer s.mutations.Unlock()
-
-	deployment, applyResult, approvedReview, drifted, ok := s.applyAndPersistReviewed(
-		w, r, prompt, proposal, dryRun, "autonomous_guard", expectedBaseline, reviewID, flagsmith.AutoApproveFlag,
-	)
-	if drifted {
-		s.supersedeWithCurrentTraces(w, r.Context(), review, prompt, proposal.Summary, proposal.Rationale, proposal.Ops)
-		return nil, nil, nil, true, false
-	}
-	return deployment, applyResult, approvedReview, false, ok
 }
 
 func (s *Server) replayInputs(w http.ResponseWriter, ctx context.Context) ([]byte, *flagsmith.EnvironmentDocument, []db.RunWithCalls) {
@@ -351,117 +299,6 @@ func simulateInputs(w http.ResponseWriter, ctx context.Context, raw []byte, doc 
 	return report
 }
 
-type dryRunResponse struct {
-	*flagsmith.DryRunReport
-	Review *db.PolicyReview `json:"review,omitempty"`
-}
-
-func (s *Server) dryRun(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		Prompt    string               `json:"prompt"`
-		Summary   string               `json:"summary"`
-		Rationale string               `json:"rationale"`
-		Ops       []flagsmith.PolicyOp `json:"ops"`
-	}
-	if !readJSON(w, r, &input, false) {
-		return
-	}
-	_, doc, runs, report := s.simulateWithInputs(w, r.Context(), input.Ops)
-	if report == nil {
-		return
-	}
-	var review *db.PolicyReview
-	if s.Store != nil {
-		var err error
-		review, err = buildAndPersistReview(r.Context(), s.Store, input.Prompt, input.Summary, input.Rationale, input.Ops, doc, runs, report)
-		if err != nil {
-			fail(w, http.StatusInternalServerError, "could not persist policy review")
-			return
-		}
-	}
-	writeJSON(w, http.StatusOK, dryRunResponse{DryRunReport: report, Review: review})
-}
-
-func (s *Server) apply(w http.ResponseWriter, r *http.Request) {
-	if !s.requireManagement(w) {
-		return
-	}
-	if s.Store == nil {
-		fail(w, http.StatusServiceUnavailable, "database unavailable")
-		return
-	}
-	var input struct {
-		Prompt             string `json:"prompt"`
-		ReviewID           *int64 `json:"review_id,omitempty"`
-		ExpectedReportHash string `json:"expected_report_hash,omitempty"`
-		ReviewedBy         string `json:"reviewed_by,omitempty"`
-		flagsmith.PolicyProposal
-	}
-	if !readJSON(w, r, &input, false) {
-		return
-	}
-	if input.ReviewID == nil {
-		fail(w, http.StatusBadRequest, "review_id is required; create a policy review before applying")
-		return
-	}
-	if *input.ReviewID < 1 {
-		fail(w, http.StatusBadRequest, "review_id must be a positive integer")
-		return
-	}
-	reviewedBy := operatorID(r, input.ReviewedBy)
-	expectedHash := strings.TrimSpace(input.ExpectedReportHash)
-
-	s.mutations.Lock()
-	defer s.mutations.Unlock()
-
-	rev, err := s.Store.GetPolicyReview(r.Context(), *input.ReviewID)
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		fail(w, http.StatusNotFound, "review not found")
-		return
-	case err != nil:
-		fail(w, http.StatusInternalServerError, "review unavailable")
-		return
-	case rev.Status != "pending":
-		fail(w, http.StatusConflict, fmt.Sprintf("review %d is already %s", rev.ID, rev.Status))
-		return
-	}
-	if expectedHash != "" && expectedHash != rev.ReportHash {
-		fail(w, http.StatusConflict, "expected_report_hash does not match the specified review")
-		return
-	}
-	var reviewOps []flagsmith.PolicyOp
-	if err := json.Unmarshal(rev.OpsJSON, &reviewOps); err != nil {
-		fail(w, http.StatusInternalServerError, "cannot decode review operations")
-		return
-	}
-	ops := input.Ops
-	if len(ops) == 0 {
-		ops = reviewOps
-	} else {
-		hInput, err1 := flagsmith.ReviewReportHash("", "", ops, &flagsmith.DryRunReport{})
-		hReview, err2 := flagsmith.ReviewReportHash("", "", reviewOps, &flagsmith.DryRunReport{})
-		if err1 != nil || err2 != nil || hInput != hReview {
-			fail(w, http.StatusConflict, "ops do not match the specified review")
-			return
-		}
-	}
-	prompt := input.Prompt
-	if prompt == "" {
-		prompt = rev.Prompt
-	}
-	summary := input.Summary
-	if summary == "" {
-		summary = rev.Summary
-	}
-	rationale := input.Rationale
-	if rationale == "" {
-		rationale = rev.Rationale
-	}
-
-	s.verifyAndApproveReview(w, r, &rev, prompt, summary, rationale, ops, reviewedBy)
-}
-
 func (s *Server) undoApply(w http.ResponseWriter, r *http.Request, ops []flagsmith.PolicyOp, status int, message string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
 	defer cancel()
@@ -499,6 +336,20 @@ func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, "deployment already rolled back")
 		return
 	}
+	overlaps, err := s.Store.HasNewerAppliedPolicyOverlap(r.Context(), id)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "could not check overlapping deployments")
+		return
+	}
+	if overlaps {
+		fail(w, http.StatusConflict, "a newer applied deployment changed the same policy target")
+		return
+	}
+	var ops []flagsmith.PolicyOp
+	if err := json.Unmarshal(deployment.OpsJSON, &ops); err != nil {
+		fail(w, http.StatusInternalServerError, "cannot decode deployment operations")
+		return
+	}
 	var before []flagsmith.PolicyOp
 	if err := json.Unmarshal(deployment.BeforeSnapshotJSON, &before); err != nil {
 		fail(w, http.StatusInternalServerError, "cannot decode deployment snapshot")
@@ -509,7 +360,11 @@ func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
 	defer cancel()
-	result, err := s.Management.RevertOps(ctx, before)
+	result, err := s.Management.RevertReviewedOps(ctx, ops, before, deployment.DeployedEnvJSON)
+	if errors.Is(err, flagsmith.ErrRevertDrifted) {
+		fail(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		if result != nil {
 			s.undoApply(w, r, result.BeforeOps, http.StatusBadGateway, "Flagsmith revert failed")
@@ -590,49 +445,6 @@ func (s *Server) controlBatch(action func(*runner.Runner) (runner.BatchStatus, e
 		}
 		writeJSON(w, http.StatusOK, status)
 	}
-}
-
-func (s *Server) reset(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		ResetFlagsmith bool `json:"reset_flagsmith"`
-	}
-	if !readJSON(w, r, &input, true) || (input.ResetFlagsmith && !s.requireManagement(w)) {
-		return
-	}
-	s.mutations.Lock()
-	defer s.mutations.Unlock()
-
-	if s.Runner != nil {
-		s.Runner.Stop()
-	}
-
-	ctx := r.Context()
-	counts, err := seed.ResetDemo(ctx, s.Store)
-	if err != nil {
-		fail(w, http.StatusInternalServerError, "database reset failed")
-		return
-	}
-	result := struct {
-		Database  seed.Counts                   `json:"database"`
-		Flagsmith *flagsmith.EnvironmentSummary `json:"flagsmith,omitempty"`
-	}{Database: counts}
-	if input.ResetFlagsmith {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
-		defer cancel()
-		result.Flagsmith, err = s.Management.EnsureBaselineSchema(ctx)
-		if err != nil {
-			s.Broker.Publish(mcp.Event{Type: "demo_reset"})
-			fail(w, http.StatusBadGateway, "database reset succeeded, but Flagsmith reset failed")
-			return
-		}
-		if err := s.Poller.SyncNow(ctx); err != nil {
-			s.Broker.Publish(mcp.Event{Type: "demo_reset"})
-			fail(w, http.StatusBadGateway, "database and Flagsmith reset succeeded, but gateway sync failed")
-			return
-		}
-	}
-	s.Broker.Publish(mcp.Event{Type: "demo_reset"})
-	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) requireManagement(w http.ResponseWriter) bool {

@@ -31,6 +31,7 @@ type DeploymentVerification struct {
 	DeploymentStatus        string             `json:"deployment_status"`
 	EffectivePolicyRevision string             `json:"effective_policy_revision"`
 	Status                  string             `json:"status"`
+	Truncated               bool               `json:"truncated"`
 	PostDeployCallsObserved int                `json:"post_deploy_calls_observed"`
 	MatchingRevisionCalls   int                `json:"matching_revision_calls"`
 	UnattributedCalls       int                `json:"unattributed_calls"`

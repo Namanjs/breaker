@@ -143,7 +143,24 @@ func Simulate(ctx context.Context, rawDoc []byte, runs []db.RunWithCalls, ops []
 				item.RequestedAmount = amount
 			}
 
+			dep, explicitDependency := stepDisruption{}, depKind == "dependent" &&
+				call.DependsOnStep != nil && *call.DependsOnStep < call.StepIndex
+			if explicitDependency {
+				dep = disruptedSteps[*call.DependsOnStep]
+			}
 			switch {
+			case dep.kind == "BLOCKED_BY_POLICY" || dep.kind == "CANCELLED_BY_DEPENDENCY":
+				item.WorkflowPrediction = "CANCELLED_BY_DEPENDENCY"
+				rootStep := dep.rootCall.StepIndex
+				item.CancelledByStep = &rootStep
+				if dep.kind == "BLOCKED_BY_POLICY" {
+					item.Reason = fmt.Sprintf("Cancelled because step #%d (%s) would be blocked", rootStep, dep.rootCall.ToolName)
+				} else {
+					item.Reason = fmt.Sprintf("Cancelled because step #%d (%s) depends on blocked step #%d (%s)", dep.directCall.StepIndex, dep.directCall.ToolName, rootStep, dep.rootCall.ToolName)
+				}
+				disruptedSteps[call.StepIndex] = stepDisruption{
+					kind: "CANCELLED_BY_DEPENDENCY", directCall: call, rootCall: dep.rootCall,
+				}
 			case after.Decision != "ALLOWED":
 				item.WorkflowPrediction = "BLOCKED_BY_POLICY"
 				if before.Decision == "ALLOWED" {
@@ -157,46 +174,18 @@ func Simulate(ctx context.Context, rawDoc []byte, runs []db.RunWithCalls, ops []
 				}
 			case before.Decision != "ALLOWED":
 				item.WorkflowPrediction = "WOULD_RUN"
-				proposedCount++
+
 			case depKind == "independent":
 				item.WorkflowPrediction = "WOULD_RUN"
-				proposedCount++
-			case depKind == "dependent" && call.DependsOnStep != nil && *call.DependsOnStep < call.StepIndex:
-				if dep, ok := disruptedSteps[*call.DependsOnStep]; ok {
-					switch dep.kind {
-					case "BLOCKED_BY_POLICY":
-						item.WorkflowPrediction = "CANCELLED_BY_DEPENDENCY"
-						rootStep := dep.rootCall.StepIndex
-						item.CancelledByStep = &rootStep
-						item.Reason = fmt.Sprintf("Cancelled because step #%d (%s) would be blocked", dep.rootCall.StepIndex, dep.rootCall.ToolName)
-						if _, exists := disruptedSteps[call.StepIndex]; !exists {
-							disruptedSteps[call.StepIndex] = stepDisruption{
-								kind: "CANCELLED_BY_DEPENDENCY", directCall: call, rootCall: dep.rootCall,
-							}
-						}
-					case "CANCELLED_BY_DEPENDENCY":
-						item.WorkflowPrediction = "CANCELLED_BY_DEPENDENCY"
-						rootStep := dep.rootCall.StepIndex
-						item.CancelledByStep = &rootStep
-						item.Reason = fmt.Sprintf("Cancelled because step #%d (%s) depends on blocked step #%d (%s)", dep.directCall.StepIndex, dep.directCall.ToolName, dep.rootCall.StepIndex, dep.rootCall.ToolName)
-						if _, exists := disruptedSteps[call.StepIndex]; !exists {
-							disruptedSteps[call.StepIndex] = stepDisruption{
-								kind: "CANCELLED_BY_DEPENDENCY", directCall: call, rootCall: dep.rootCall,
-							}
-						}
-					default:
-						item.WorkflowPrediction = "UNKNOWN_AFTER_BLOCK"
-						item.Reason = fmt.Sprintf("Dependency step #%d (%s) became uncertain after an earlier block", dep.directCall.StepIndex, dep.directCall.ToolName)
-						if _, exists := disruptedSteps[call.StepIndex]; !exists {
-							disruptedSteps[call.StepIndex] = stepDisruption{
-								kind: "UNKNOWN_AFTER_BLOCK", directCall: call, rootCall: dep.rootCall,
-							}
-						}
-						proposedCount++
+
+			case explicitDependency:
+				item.WorkflowPrediction = "WOULD_RUN"
+				if dep.kind == "UNKNOWN_AFTER_BLOCK" {
+					item.WorkflowPrediction = "UNKNOWN_AFTER_BLOCK"
+					item.Reason = fmt.Sprintf("Dependency step #%d (%s) became uncertain after an earlier block", dep.directCall.StepIndex, dep.directCall.ToolName)
+					disruptedSteps[call.StepIndex] = stepDisruption{
+						kind: "UNKNOWN_AFTER_BLOCK", directCall: call, rootCall: dep.rootCall,
 					}
-				} else {
-					item.WorkflowPrediction = "WOULD_RUN"
-					proposedCount++
 				}
 			default:
 				if firstDisruptedStep != nil && call.StepIndex > *firstDisruptedStep {
@@ -210,6 +199,10 @@ func Simulate(ctx context.Context, rawDoc []byte, runs []db.RunWithCalls, ops []
 				} else {
 					item.WorkflowPrediction = "WOULD_RUN"
 				}
+
+			}
+			// Denied attempts still consume budget. A cancelled follow-up is never attempted.
+			if item.WorkflowPrediction != "CANCELLED_BY_DEPENDENCY" {
 				proposedCount++
 			}
 			report.add(item)

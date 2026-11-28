@@ -186,7 +186,7 @@ func (s *Server) verifyAndApproveReview(
 	}
 
 	deployment, result, approvedReview, drifted, ok := s.applyAndPersistReviewed(
-		w, r, prompt, proposal, freshReport, "human_approved", freshBaseline, &review.ID, reviewedBy,
+		w, r, prompt, proposal, freshReport, freshBaseline, review.ID, reviewedBy,
 	)
 	if drifted {
 		s.supersedeWithCurrentTraces(w, r.Context(), review, prompt, summary, rationale, ops)
@@ -342,8 +342,8 @@ func (s *Server) supersedeAndRespondDrift(
 
 func (s *Server) applyAndPersistReviewed(
 	w http.ResponseWriter, r *http.Request, prompt string,
-	proposal flagsmith.PolicyProposal, report *flagsmith.DryRunReport, approvalMode string,
-	expectedBaselineRev string, reviewID *int64, approvedBy string,
+	proposal flagsmith.PolicyProposal, report *flagsmith.DryRunReport,
+	expectedBaselineRev string, reviewID int64, approvedBy string,
 ) (*db.PolicyDeployment, *flagsmith.ApplyResult, *db.PolicyReview, bool, bool) {
 	opsJSON, err := json.Marshal(proposal.Ops)
 	if err != nil {
@@ -381,7 +381,8 @@ func (s *Server) applyAndPersistReviewed(
 	deploymentInput := db.PolicyDeployment{
 		Prompt: prompt, Summary: proposal.Summary, Rationale: proposal.Rationale,
 		OpsJSON: opsJSON, BeforeSnapshotJSON: before, WhatIfSummaryJSON: reportJSON,
-		Status: "applied", ApprovalMode: approvalMode, ReviewID: reviewID, ApprovedBy: approvedBy,
+		Status: "applied", ApprovalMode: "human_approved", ReviewID: &reviewID, ApprovedBy: approvedBy,
+		EffectivePolicyRevision: result.PolicyRevision, DeployedEnvJSON: result.DeployedEnvJSON,
 	}
 	var deployment db.PolicyDeployment
 	var approvedReview *db.PolicyReview
@@ -392,16 +393,14 @@ func (s *Server) applyAndPersistReviewed(
 		if err != nil {
 			return err
 		}
-		if reviewID != nil {
-			if err := tx.MarkPolicyReviewApproved(ctx, *reviewID, id, approvedBy); err != nil {
-				return err
-			}
-			rev, err := tx.GetPolicyReview(ctx, *reviewID)
-			if err != nil {
-				return err
-			}
-			approvedReview = &rev
+		if err := tx.MarkPolicyReviewApproved(ctx, reviewID, id, approvedBy); err != nil {
+			return err
 		}
+		rev, err := tx.GetPolicyReview(ctx, reviewID)
+		if err != nil {
+			return err
+		}
+		approvedReview = &rev
 		deployment, err = tx.GetPolicyDeployment(ctx, id)
 		return err
 	})
@@ -412,14 +411,6 @@ func (s *Server) applyAndPersistReviewed(
 	if s.Poller != nil {
 		if err := s.Poller.SyncNow(ctx); err != nil {
 			result.Synced = false
-		}
-	}
-	if postRaw, postDoc, err := s.Edge.FetchEnvironmentDocument(ctx); err == nil && postDoc != nil {
-		if effectiveRev := flagsmith.BaselineRevisionHash(postDoc); effectiveRev != "" {
-			if err := s.Store.UpdateDeploymentEffectiveState(ctx, id, effectiveRev, postRaw); err == nil {
-				deployment.EffectivePolicyRevision = effectiveRev
-				deployment.DeployedEnvJSON = postRaw
-			}
 		}
 	}
 	if s.Broker != nil {

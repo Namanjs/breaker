@@ -320,9 +320,9 @@ func (s *Store) GetToolCall(ctx context.Context, id int64) (ToolCall, error) {
 	return queryOne[ToolCall](ctx, s, "SELECT "+callColumns+" FROM tool_calls WHERE id = $1", id)
 }
 
-// ListLiveCallsSince returns live tool calls with parent run context recorded at
-// or after since, ordered chronologically and bounded by limit.
-func (s *Store) ListLiveCallsSince(ctx context.Context, since time.Time, limit int) ([]ObservedCall, error) {
+// ListLiveCallsByRevisionSince returns live tool calls for one revision recorded at
+// or after since, newest first and bounded by limit.
+func (s *Store) ListLiveCallsByRevisionSince(ctx context.Context, since time.Time, revision string, limit int) ([]ObservedCall, error) {
 	if limit <= 0 {
 		limit = MaxReplayCalls
 	}
@@ -335,9 +335,9 @@ func (s *Store) ListLiveCallsSince(ctx context.Context, since time.Time, limit i
 			run.agent_id, run.env, run.tier, run.task_id, run.record_id
 		FROM tool_calls AS call
 		JOIN agent_runs AS run ON run.run_id = call.run_id
-		WHERE run.source = 'live' AND call.created_at >= $1
-		ORDER BY call.created_at ASC, call.id ASC
-		LIMIT $2`, since, limit)
+		WHERE run.source = 'live' AND call.created_at >= $1 AND call.policy_revision = $2
+		ORDER BY call.created_at DESC, call.id DESC
+		LIMIT $3`, since, revision, limit)
 	if err == nil && calls == nil {
 		calls = []ObservedCall{}
 	}
@@ -481,24 +481,21 @@ func (s *Store) GetPolicyDeployment(ctx context.Context, id int64) (PolicyDeploy
 	return queryOne[PolicyDeployment](ctx, s, "SELECT "+deploymentColumns+" FROM policy_deployments WHERE id = $1", id)
 }
 
-func (s *Store) UpdateDeploymentEffectiveRevision(ctx context.Context, deploymentID int64, revision string) error {
-	return s.UpdateDeploymentEffectiveState(ctx, deploymentID, revision, nil)
-}
-
-func (s *Store) UpdateDeploymentEffectiveState(ctx context.Context, deploymentID int64, revision string, deployedEnvJSON json.RawMessage) error {
-	var envParam any
-	if len(deployedEnvJSON) > 0 {
-		envParam = deployedEnvJSON
-	}
-	result, err := s.executor().Exec(ctx, `
-		UPDATE policy_deployments
-		SET effective_policy_revision = $2,
-		    deployed_env_json = COALESCE($3, deployed_env_json)
-		WHERE id = $1`, deploymentID, revision, envParam)
-	if err == nil && result.RowsAffected() == 0 {
-		return pgx.ErrNoRows
-	}
-	return err
+// HasNewerAppliedPolicyOverlap checks exact flag and segment pairs.
+func (s *Store) HasNewerAppliedPolicyOverlap(ctx context.Context, id int64) (bool, error) {
+	var overlaps bool
+	err := s.executor().QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM policy_deployments original
+			JOIN policy_deployments newer ON newer.id > original.id AND newer.status = 'applied'
+			CROSS JOIN LATERAL jsonb_array_elements(original.ops_json) AS target(op)
+			CROSS JOIN LATERAL jsonb_array_elements(newer.ops_json) AS changed(op)
+			WHERE original.id = $1
+			  AND target.op->>'feature_name' = changed.op->>'feature_name'
+			  AND COALESCE(target.op->>'segment_name', '') = COALESCE(changed.op->>'segment_name', '')
+		)`, id).Scan(&overlaps)
+	return overlaps, err
 }
 
 func (s *Store) MarkDeploymentRolledBack(ctx context.Context, id int64) error {

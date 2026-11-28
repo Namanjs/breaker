@@ -83,6 +83,7 @@ ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS depends_on_step INTEGER NULL;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS policy_revision TEXT NOT NULL DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS idx_tool_calls_run_step ON tool_calls(run_id, step_index);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_policy_revision_time ON tool_calls(policy_revision, created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS policy_deployments (
     id BIGSERIAL PRIMARY KEY,

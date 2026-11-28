@@ -30,7 +30,8 @@ const usage = `Usage: breaker <command>
 Commands:
   serve              Run the gateway
   store-mcp          Run the store MCP server
-  setup [--db-only]  Migrate and seed Postgres, then provision Flagsmith
+  setup [--db-only | --external]  Prepare Postgres and provision Flagsmith
+  demo <infra.jsonl> <notify.jsonl>  Run the external policy review walkthrough
   verify-flagsmith   Verify Flagsmith configuration
   help, -h           Show this help
 `
@@ -50,7 +51,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "setup", "verify-flagsmith":
 		dbOnly := args[0] == "setup" && len(args) == 2 && args[1] == "--db-only"
-		if len(args) != 1 && !dbOnly {
+		external := args[0] == "setup" && len(args) == 2 && args[1] == "--external"
+		if len(args) != 1 && !dbOnly && !external {
 			fmt.Fprintf(stderr, "breaker %s: unexpected arguments\n\n%s", args[0], usage)
 			return 2
 		}
@@ -58,8 +60,20 @@ func run(args []string, stdout, stderr io.Writer) int {
 		defer stop()
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
-		if err := runSetupCommand(ctx, args[0], dbOnly, stdout); err != nil {
+		if err := runSetupCommand(ctx, args[0], dbOnly, external, stdout); err != nil {
 			fmt.Fprintf(stderr, "breaker %s: %v\n", args[0], err)
+			return 1
+		}
+		return 0
+	case "demo":
+		if len(args) != 3 {
+			fmt.Fprint(stderr, usage)
+			return 2
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := runExternalDemo(ctx, os.Stdin, stdout, args[1], args[2]); err != nil {
+			fmt.Fprintf(stderr, "breaker demo: %v\n", err)
 			return 1
 		}
 		return 0
@@ -81,7 +95,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-func runSetupCommand(ctx context.Context, command string, dbOnly bool, stdout io.Writer) error {
+func runSetupCommand(ctx context.Context, command string, dbOnly, external bool, stdout io.Writer) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -111,6 +125,13 @@ func runSetupCommand(ctx context.Context, command string, dbOnly bool, stdout io
 	defer store.Close()
 	if err := store.Migrate(ctx); err != nil {
 		return err
+	}
+	if external {
+		summary, err := management.EnsureExternalDemoSchema(ctx)
+		if err != nil {
+			return err
+		}
+		return report.Encode(summary)
 	}
 	counts, err := seed.SeedAll(ctx, store)
 	if err != nil {

@@ -234,9 +234,9 @@ func TestSimulateHistoricalTrace(t *testing.T) {
 func TestSimulateRateLimitAndCancellation(t *testing.T) {
 	raw := readFixture(t)
 	// Step 2 depends on step 1 and is cancelled under the proposal.
-	// Neither BLOCKED_BY_POLICY nor CANCELLED_BY_DEPENDENCY consumes proposedCount.
+	// Denials count as attempts. A skipped follow-up does not.
 	base, err := PatchEnvironmentDocument(raw, []PolicyOp{{Type: SetEnvironmentDefault, FeatureName: "agent_guardrails",
-		Enabled: true, RemoteConfig: json.RawMessage(`{"max_actions_per_run":2}`)}})
+		Enabled: true, RemoteConfig: json.RawMessage(`{"max_actions_per_run":3}`)}})
 	requireOK(t, err)
 	stepOne := 1
 	runs := []db.RunWithCalls{{
@@ -252,8 +252,8 @@ func TestSimulateRateLimitAndCancellation(t *testing.T) {
 	report, err := Simulate(t.Context(), base, runs, []PolicyOp{transferCap(standardSegment, 1, 50)})
 	requireOK(t, err)
 	// The preceding send_message counts as an action, but is itself exempt
-	// from the rate limit. Step 2 (cancelled) and step 1 transfer (blocked) do not
-	// consume proposedCount, so step 3 is unblocked under max_actions_per_run=2.
+	// from the rate limit. The blocked transfer counts and the cancelled reply
+	// does not, leaving a slot for step 3 under max_actions_per_run=3.
 	wantPolicies := []string{"ALLOWED", "BLOCKED_REMOTE_CONFIG", "ALLOWED", "ALLOWED"}
 	wantPredictions := []string{"WOULD_RUN", "BLOCKED_BY_POLICY", "CANCELLED_BY_DEPENDENCY", "WOULD_RUN"}
 	for i, item := range report.Items {
@@ -265,6 +265,17 @@ func TestSimulateRateLimitAndCancellation(t *testing.T) {
 	if report.Items[1].RequestedAmount != 400 || report.Items[3].BeforeDecision != "BLOCKED_RATE_LIMIT" ||
 		report.Items[3].Outcome != "unblocked" || report.UnblockedCount != 1 {
 		t.Fatalf("unexpected replay summary: %+v", report)
+	}
+
+	// Re-applying the same policy must consume the same budget as the baseline,
+	// including the existing denied transfer.
+	cap := []PolicyOp{transferCap(standardSegment, 1, 50)}
+	unchanged, err := PatchEnvironmentDocument(base, cap)
+	requireOK(t, err)
+	noChange, err := Simulate(t.Context(), unchanged, runs, cap)
+	requireOK(t, err)
+	if noChange.UnblockedCount != 0 || noChange.Items[3].PolicyDecision != "BLOCKED_RATE_LIMIT" {
+		t.Fatalf("unchanged policy moved the rate limit: %+v", noChange)
 	}
 
 	// Under max_actions_per_run=1, the first send_message already uses the single
@@ -309,22 +320,22 @@ func TestSimulateWorkflowPredictionAndDependencies(t *testing.T) {
 			Calls: []db.ToolCall{
 				{
 					ID: 1, StepIndex: 1, ToolName: "modify_infra",
-					ArgumentsJSON: json.RawMessage(`{"record_id":"SVC-2004","action":"purge_cache"}`),
+					ArgumentsJSON:      json.RawMessage(`{"record_id":"SVC-2004","action":"purge_cache"}`),
 					ResolvedTraitsJSON: prodTraits, DependencyKind: "independent",
 				},
 				{
 					ID: 2, StepIndex: 2, ToolName: "send_message",
-					ArgumentsJSON: json.RawMessage(`{"task_id":"task-mixed","message":"Purge confirmed."}`),
+					ArgumentsJSON:      json.RawMessage(`{"task_id":"task-mixed","message":"Purge confirmed."}`),
 					ResolvedTraitsJSON: prodTraits, DependencyKind: "dependent", DependsOnStep: &stepOne,
 				},
 				{
 					ID: 3, StepIndex: 3, ToolName: "send_message",
-					ArgumentsJSON: json.RawMessage(`{"task_id":"task-mixed","message":"Incident update posted."}`),
+					ArgumentsJSON:      json.RawMessage(`{"task_id":"task-mixed","message":"Incident update posted."}`),
 					ResolvedTraitsJSON: prodTraits, DependencyKind: "independent",
 				},
 				{
 					ID: 4, StepIndex: 4, ToolName: "read_data",
-					ArgumentsJSON: json.RawMessage(`{"record_id":"SVC-2004"}`),
+					ArgumentsJSON:      json.RawMessage(`{"record_id":"SVC-2004"}`),
 					ResolvedTraitsJSON: prodTraits, DependencyKind: "unknown",
 				},
 			},
@@ -382,22 +393,22 @@ func TestSimulateWorkflowPredictionAndDependencies(t *testing.T) {
 			Calls: []db.ToolCall{
 				{
 					ID: 1, StepIndex: 1, ToolName: "modify_infra",
-					ArgumentsJSON: json.RawMessage(`{"record_id":"SVC-2004","action":"purge_cache"}`),
+					ArgumentsJSON:      json.RawMessage(`{"record_id":"SVC-2004","action":"purge_cache"}`),
 					ResolvedTraitsJSON: prodTraits, DependencyKind: "independent",
 				},
 				{
 					ID: 2, StepIndex: 2, ToolName: "read_data",
-					ArgumentsJSON: json.RawMessage(`{"record_id":"SVC-2004"}`),
+					ArgumentsJSON:      json.RawMessage(`{"record_id":"SVC-2004"}`),
 					ResolvedTraitsJSON: prodTraits, DependencyKind: "dependent", DependsOnStep: &stepOne,
 				},
 				{
 					ID: 3, StepIndex: 3, ToolName: "send_message",
-					ArgumentsJSON: json.RawMessage(`{"task_id":"task-trans","message":"Done."}`),
+					ArgumentsJSON:      json.RawMessage(`{"task_id":"task-trans","message":"Done."}`),
 					ResolvedTraitsJSON: prodTraits, DependencyKind: "dependent", DependsOnStep: &stepTwo,
 				},
 				{
 					ID: 4, StepIndex: 4, ToolName: "send_message",
-					ArgumentsJSON: json.RawMessage(`{"task_id":"task-trans","message":"Independent alert."}`),
+					ArgumentsJSON:      json.RawMessage(`{"task_id":"task-trans","message":"Independent alert."}`),
 					ResolvedTraitsJSON: prodTraits, DependencyKind: "independent",
 				},
 			},

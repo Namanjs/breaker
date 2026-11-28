@@ -1,0 +1,312 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/Namanjs/breaker/internal/config"
+	"github.com/Namanjs/breaker/internal/db"
+	"github.com/Namanjs/breaker/internal/flagsmith"
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type demoHeadersKey struct{}
+
+type demoMCPTransport struct{ token string }
+
+func (t demoMCPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	request := req.Clone(req.Context())
+	if t.token != "" {
+		request.Header.Set("Authorization", "Bearer "+t.token)
+	}
+	if headers, ok := req.Context().Value(demoHeadersKey{}).(http.Header); ok {
+		for key, values := range headers {
+			request.Header[key] = values
+		}
+	}
+	return http.DefaultTransport.RoundTrip(request)
+}
+
+func runExternalDemo(ctx context.Context, input io.Reader, out io.Writer, infraLog, notifyLog string) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	operatorToken := strings.TrimSpace(os.Getenv("BREAKER_DEMO_OPERATOR_TOKEN"))
+	if len(cfg.OperatorTokens) > 0 && operatorToken == "" {
+		return errors.New("set BREAKER_DEMO_OPERATOR_TOKEN to an operator credential")
+	}
+	if len(cfg.ClientTokens) > 0 && cfg.DemoClientToken == "" {
+		return errors.New("set BREAKER_DEMO_CLIENT_TOKEN to a client credential")
+	}
+	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
+	mcpClient := sdk.NewClient(&sdk.Implementation{Name: "breaker-external-demo", Version: "1.0.0"}, nil)
+	session, err := mcpClient.Connect(ctx, &sdk.StreamableClientTransport{
+		Endpoint:             base + "/mcp",
+		HTTPClient:           &http.Client{Transport: demoMCPTransport{cfg.DemoClientToken}, Timeout: 40 * time.Second},
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		return fmt.Errorf("connect to Breaker MCP: %w", err)
+	}
+	defer session.Close()
+
+	tag := "breaker-demo-" + strings.ToLower(rand.Text())
+	baselineID, liveID := tag+"-before", tag+"-after"
+	start := time.Now()
+	if err := runCacheWorkflow(ctx, session, out, baselineID, false); err != nil {
+		return err
+	}
+	var draft struct {
+		Review db.PolicyReview        `json:"review"`
+		DryRun flagsmith.DryRunReport `json:"dry_run"`
+		Checks []flagsmith.GuardCheck `json:"checks"`
+	}
+	const prompt = "Enable the existing policy_purge_cache environment default. Use blocked_envs with exactly prod and a human escalation fallback. Preserve staging purges, notifications and other flags. Make exactly one set_environment_default operation."
+	if err := demoAPI(ctx, http.MethodPost, base+"/api/assistant/draft", operatorToken, map[string]string{"prompt": prompt}, &draft); err != nil {
+		return err
+	}
+	if draft.Review.ID <= 0 || draft.Review.Status != "pending" {
+		return errors.New("expected a pending review")
+	}
+	if err := checkDemoPreview(draft.Review.OpsJSON, draft.DryRun.Items, baselineID); err != nil {
+		return fmt.Errorf("review #%d: %w", draft.Review.ID, err)
+	}
+	fmt.Fprintf(out, "\nReview #%d · %s\n%s\nFlagsmith operations: %s\n", draft.Review.ID,
+		draft.Review.Summary, draft.Review.Rationale, draft.Review.OpsJSON)
+	for _, item := range draft.DryRun.Items {
+		if item.RunID == baselineID {
+			fmt.Fprintf(out, "  %s (%s): %s → %s\n", item.ToolName, item.Env, item.BeforeDecision, item.WorkflowPrediction)
+		}
+	}
+	for _, check := range draft.Checks {
+		if !check.Passed {
+			fmt.Fprintln(out, "  Review warning:", check.Detail)
+		}
+	}
+	fmt.Fprintln(out, "Review the complete artifact at GET /api/reviews/"+fmt.Sprint(draft.Review.ID))
+	fmt.Fprint(out, "Type approve to publish this review: ")
+	operatorInput := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(input).ReadString('\n')
+		operatorInput <- line
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case line := <-operatorInput:
+		if strings.TrimSpace(line) != "approve" {
+			return errors.New("review left pending")
+		}
+	}
+	var approval struct {
+		Deployment db.PolicyDeployment `json:"deployment"`
+	}
+	if err := demoAPI(ctx, http.MethodPost, fmt.Sprintf("%s/api/reviews/%d/approve", base, draft.Review.ID),
+		operatorToken, nil, &approval); err != nil {
+		return err
+	}
+	if approval.Deployment.ID <= 0 || approval.Deployment.EffectivePolicyRevision == "" {
+		return errors.New("approval returned no deployment revision")
+	}
+	fmt.Fprintf(out, "\nPublished deployment #%d\n", approval.Deployment.ID)
+
+	if err := runCacheWorkflow(ctx, session, out, liveID, true); err != nil {
+		return err
+	}
+	if err := checkDemoLogs(infraLog, notifyLog, baselineID, liveID); err != nil {
+		return err
+	}
+	var verification flagsmith.DeploymentVerification
+	if err := demoAPI(ctx, http.MethodGet, fmt.Sprintf("%s/api/deployments/%d/verify", base, approval.Deployment.ID),
+		operatorToken, nil, &verification); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Gateway verification: %s (%s)\n", verification.Status, verification.Summary)
+	if verification.Status != "verified" {
+		return errors.New("published behavior is missing matching gateway evidence")
+	}
+	fmt.Fprintln(out, "Upstream logs: production purge and confirmation absent after approval. Incident update and staging purge present.")
+	fmt.Fprintf(out, "Elapsed: %s (includes review and approval)\n", time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+func runCacheWorkflow(ctx context.Context, session *sdk.ClientSession, out io.Writer, runID string, wantBlock bool) error {
+	call := func(name string, args map[string]string, dependsOn string) (*sdk.CallToolResult, error) {
+		headers := http.Header{"X-Run-Id": {runID}, "X-Agent-Id": {"demo-infra"}, "X-Dependency-Kind": {"independent"}}
+		if dependsOn != "" {
+			headers.Set("X-Dependency-Kind", "dependent")
+			headers.Set("X-Depends-On-Step", dependsOn)
+		}
+		return session.CallTool(context.WithValue(ctx, demoHeadersKey{}, headers), &sdk.CallToolParams{Name: name, Arguments: args})
+	}
+	requireSuccess := func(name string, args map[string]string, dependsOn string) error {
+		result, err := call(name, args, dependsOn)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		if result.IsError {
+			return fmt.Errorf("%s returned an MCP error", name)
+		}
+		fmt.Fprintln(out, "  "+name+" executed")
+		return nil
+	}
+	fmt.Fprintln(out, "MCP run", runID)
+	prodResult, err := call("purge_cache", map[string]string{"cluster": runID, "env": "prod"}, "")
+	if err != nil {
+		return fmt.Errorf("production purge: %w", err)
+	}
+	if prodResult.IsError {
+		details, _ := prodResult.StructuredContent.(map[string]any)
+		if !wantBlock || details["decision"] != "BLOCKED_REMOTE_CONFIG" || details["flag"] != "policy_purge_cache" {
+			return errors.New("production purge returned an unexpected MCP error; the demo needs a fresh baseline")
+		}
+		fmt.Fprintln(out, "  prod purge blocked by policy_purge_cache")
+		fmt.Fprintln(out, "  send_confirmation skipped because the purge was denied")
+	} else {
+		if wantBlock {
+			return errors.New("production purge unexpectedly reached the upstream")
+		}
+		fmt.Fprintln(out, "  prod purge executed")
+		if err := requireSuccess("send_confirmation", map[string]string{
+			"channel": "#ops", "message": "Production purge completed", "ref_id": runID,
+		}, "1"); err != nil {
+			return err
+		}
+	}
+	if err := requireSuccess("post_incident_update", map[string]string{
+		"channel": "#incidents", "message": "Continuing cache investigation", "incident_id": runID,
+	}, ""); err != nil {
+		return err
+	}
+	return requireSuccess("purge_cache", map[string]string{"cluster": runID, "env": "staging"}, "")
+}
+
+func checkDemoPreview(raw json.RawMessage, items []flagsmith.DryRunItem, runID string) error {
+	var ops []flagsmith.PolicyOp
+	if err := json.Unmarshal(raw, &ops); err != nil || len(ops) != 1 {
+		return errors.New("expected exactly one proposed operation")
+	}
+	op := ops[0]
+	if op.FeatureName != "policy_purge_cache" || op.Type != flagsmith.SetEnvironmentDefault || !op.Enabled {
+		return errors.New("expected the draft to enable the purge policy only")
+	}
+	var config flagsmith.ToolPolicyConfig
+	if err := json.Unmarshal(op.RemoteConfig, &config); err != nil || len(config.BlockedEnvs) != 1 ||
+		config.BlockedEnvs[0] != "prod" || config.MaxAmount != nil || len(config.ArgRules) != 0 {
+		return errors.New("expected the draft to deny prod purges and preserve staging")
+	}
+	want := []struct{ tool, outcome string }{
+		{"purge_cache", "BLOCKED_BY_POLICY"},
+		{"send_confirmation", "CANCELLED_BY_DEPENDENCY"},
+		{"post_incident_update", "WOULD_RUN"},
+		{"purge_cache", "WOULD_RUN"},
+	}
+	matched := 0
+	for _, item := range items {
+		if item.RunID != runID {
+			continue
+		}
+		if matched >= len(want) || item.ToolName != want[matched].tool ||
+			item.BeforeDecision != "ALLOWED" || item.WorkflowPrediction != want[matched].outcome {
+			return fmt.Errorf("unexpected replay outcome for %s: %s", item.ToolName, item.WorkflowPrediction)
+		}
+		matched++
+	}
+	if matched != len(want) {
+		return errors.New("preview did not include the full baseline run")
+	}
+	return nil
+}
+
+func demoAPI(ctx context.Context, method, url, token string, body, dest any) error {
+	var payload []byte
+	if body != nil {
+		var err error
+		payload, err = json.Marshal(body)
+		if err != nil {
+			return err
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 190 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	res, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	decoder := json.NewDecoder(res.Body)
+	if res.StatusCode != http.StatusOK {
+		var failure struct{ Error string }
+		_ = decoder.Decode(&failure)
+		return fmt.Errorf("%s %s returned %d: %s", method, req.URL.Path, res.StatusCode, failure.Error)
+	}
+	return decoder.Decode(dest)
+}
+
+func checkDemoLogs(infraLog, notifyLog, baselineID, liveID string) error {
+	infra, err := countDemoEntries(infraLog, "cluster", baselineID, liveID)
+	if err != nil {
+		return err
+	}
+	notify, err := countDemoEntries(notifyLog, "ref_id", baselineID, liveID)
+	if err != nil {
+		return err
+	}
+	if infra[baselineID+":purge_cache:prod"] != 1 || infra[baselineID+":purge_cache:staging"] != 1 ||
+		infra[liveID+":purge_cache:prod"] != 0 || infra[liveID+":purge_cache:staging"] != 1 ||
+		notify[baselineID+":send_confirmation:"] != 1 || notify[liveID+":send_confirmation:"] != 0 ||
+		notify[baselineID+":post_incident_update:"] != 1 || notify[liveID+":post_incident_update:"] != 1 {
+		return errors.New("upstream JSONL did not match the before and after workflow")
+	}
+	return nil
+}
+
+func countDemoEntries(path, idField, baselineID, liveID string) (map[string]int, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	counts := make(map[string]int)
+	decoder := json.NewDecoder(file)
+	for {
+		var entry struct {
+			Tool string            `json:"tool"`
+			Args map[string]string `json:"args"`
+		}
+		err := decoder.Decode(&entry)
+		if errors.Is(err, io.EOF) {
+			return counts, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", path, err)
+		}
+		id := entry.Args[idField]
+		if entry.Tool == "post_incident_update" {
+			id = entry.Args["incident_id"]
+		}
+		if id == baselineID || id == liveID {
+			counts[id+":"+entry.Tool+":"+entry.Args["env"]]++
+		}
+	}
+}

@@ -22,8 +22,10 @@ import (
 
 	flagsmithSDK "github.com/Flagsmith/flagsmith-go-client/v5"
 	"github.com/Namanjs/breaker/internal/config"
+	"github.com/Namanjs/breaker/internal/copilot"
 	"github.com/Namanjs/breaker/internal/db"
 	"github.com/Namanjs/breaker/internal/flagsmith"
+	"github.com/Namanjs/breaker/internal/llm"
 	"github.com/Namanjs/breaker/internal/mcp"
 	"github.com/kballard/go-shellquote"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -686,8 +688,6 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 		}
 
 		// Verify ReadOnlyHint from read_cache_status works cleanly with zero-collateral guard evaluation.
-		_, currentDoc, err := edge.FetchEnvironmentDocument(ctx)
-		requireOK(t, err)
 		var reviewOps []flagsmith.PolicyOp
 		requireOK(t, json.Unmarshal(review1.OpsJSON, &reviewOps))
 		var readOnlyTools []string
@@ -696,11 +696,13 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 				readOnlyTools = append(readOnlyTools, info.Name)
 			}
 		}
-		assessment := flagsmith.EvaluateAutoApproveGuardWithOptions(currentDoc, &report, reviewOps, nil, flagsmith.GuardOptions{
+		checks := flagsmith.EvaluateReviewChecks(&report, reviewOps, nil, flagsmith.GuardOptions{
 			ReadOnlyTools: readOnlyTools,
 		})
-		if !assessment.Eligible || assessment.SafeToolsBlocked != 0 {
-			t.Fatalf("expected read_cache_status ReadOnlyHint guard check to pass with 0 safe tools blocked, got %+v", assessment)
+		for _, check := range checks {
+			if !check.Passed {
+				t.Fatalf("unexpected review warning: %+v", check)
+			}
 		}
 
 		type stepKey struct {
@@ -1029,4 +1031,94 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 			t.Fatalf("expected 0 new notify.jsonl entries after kill switch, got %d", len(notifyAfterKill)-notifyBeforeKill)
 		}
 	})
+}
+
+func TestRevertRejectsOverlappingAndDirectChanges(t *testing.T) {
+	store := isolatedStore(t)
+	mock := newExternalMockFlagsmith(t)
+	edge := flagsmith.NewEdgeClient(mock.URL(), "fixture-server")
+	broker := NewSSEBroker()
+	t.Cleanup(broker.Close)
+	handler := (&Server{
+		Store: store, Edge: edge, Management: flagsmith.NewManagementClient(mock.URL(), "fixture-org", edge),
+		Gateway: http.NotFoundHandler(), Broker: broker,
+	}).Handler()
+	publish := func(env string) int64 {
+		var created struct{ Review db.PolicyReview }
+		body := fmt.Sprintf(`{"ops":[{"type":"set_environment_default","feature_name":"policy_purge_cache","enabled":true,
+			"remote_config":{"blocked_envs":[%q],"fallback_message":"Review cache change."}}]}`, env)
+		request(t, handler, "POST", "/api/reviews", body, 200, &created)
+		var approved struct{ Deployment db.PolicyDeployment }
+		request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", created.Review.ID), "", 200, &approved)
+		return approved.Deployment.ID
+	}
+	first, second := publish("prod"), publish("staging")
+	writes := mock.writeCount()
+	request(t, handler, "POST", fmt.Sprintf("/api/policies/%d/revert", first), "", 409, nil)
+	if mock.writeCount() != writes || !strings.Contains(mock.flagState(t, "policy_purge_cache").StringValue, "staging") {
+		t.Fatal("overlapping revert changed the active policy")
+	}
+	mock.setFlag(t, "policy_purge_cache", false, nil)
+	writes = mock.writeCount()
+	request(t, handler, "POST", fmt.Sprintf("/api/policies/%d/revert", second), "", 409, nil)
+	if mock.writeCount() != writes {
+		t.Fatal("revert wrote after detecting an out-of-band change")
+	}
+}
+
+func TestExternalDemoCLI(t *testing.T) {
+	dir := t.TempDir()
+	infra, notify, breaker := filepath.Join(dir, "infra"), filepath.Join(dir, "notify"), filepath.Join(dir, "breaker")
+	buildExternalBinary(t, "../../cmd/example-infra-mcp", infra)
+	buildExternalBinary(t, "../../cmd/example-notify-mcp", notify)
+	buildExternalBinary(t, "../../cmd/breaker", breaker)
+	infraLog, notifyLog := infra+".jsonl", notify+".jsonl"
+	store := isolatedStore(t)
+	mock := newExternalMockFlagsmith(t)
+	edge := flagsmith.NewEdgeClient(mock.URL(), "fixture-server")
+	gateway, err := mcp.NewGateway(t.Context(), config.Config{Upstreams: []config.UpstreamSpec{
+		{Name: "infra", Command: shellquote.Join(infra, "--log", infraLog)},
+		{Name: "notify", Command: shellquote.Join(notify, "--log", notifyLog)},
+	}}, store, edge, mcp.HeaderAndArgResolver{}, nil)
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, gateway.Close()) })
+	poller := mcp.NewPoller(gateway, 0)
+	t.Cleanup(poller.Close)
+	requireOK(t, poller.SyncNow(t.Context()))
+	assistant := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		const proposal = `{"summary":"Block production purges","rationale":"Escalate production changes","ops":[{"type":"set_environment_default","enabled":true,"feature_name":"policy_purge_cache","remote_config":{"blocked_envs":["prod"],"fallback_message":"Escalate to SRE"}}]}`
+		writeJSON(w, http.StatusOK, map[string]any{"choices": []map[string]any{{"message": llm.Message{Role: "assistant", Content: proposal}}}})
+	}))
+	t.Cleanup(assistant.Close)
+	broker := NewSSEBroker()
+	t.Cleanup(broker.Close)
+	server := httptest.NewServer((&Server{
+		Store: store, Edge: edge, Broker: broker, Gateway: gateway.HTTPHandler(), Poller: poller,
+		ToolCatalog: gateway.ToolCatalog, Management: flagsmith.NewManagementClient(mock.URL(), "fixture-org", edge),
+		Assistant: copilot.NewRuleAssistant(llm.NewClient(assistant.URL, "fixture-llm", "", 0)),
+	}).Handler())
+	t.Cleanup(server.Close)
+	_, port, _ := strings.Cut(server.URL, "127.0.0.1:")
+	run := func(input string) (string, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, breaker, "demo", infraLog, notifyLog)
+		cmd.Dir = dir
+		cmd.Env = []string{"PORT=" + port}
+		cmd.Stdin = strings.NewReader(input)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	if out, err := run("leave pending\n"); err == nil || !strings.Contains(out, "review left pending") {
+		t.Fatalf("CLI did not leave the review pending: %v\n%s", err, out)
+	}
+	deployments, err := store.ListPolicyDeployments(t.Context())
+	requireOK(t, err)
+	if len(deployments) != 0 || mock.flagState(t, "policy_purge_cache").Enabled {
+		t.Fatal("declining approval changed policy")
+	}
+	if out, err := run("approve\n"); err != nil || !strings.Contains(out, "Gateway verification: verified") ||
+		!strings.Contains(out, "Upstream logs:") {
+		t.Fatalf("CLI walkthrough failed: %v\n%s", err, out)
+	}
 }

@@ -59,7 +59,7 @@ func TestServerRouting(t *testing.T) {
 	if rec := get("/healthz"); rec.Code != http.StatusOK {
 		t.Fatalf("health check returned %d, want 200", rec.Code)
 	}
-	for _, path := range []string{"/api", "/api/orders", "/api/experiments", "/api/does-not-exist"} {
+	for _, path := range []string{"/api", "/api/orders", "/api/experiments", "/api/demo/reset", "/api/policies/apply", "/api/dry-run", "/api/does-not-exist"} {
 		var result map[string]string
 		rec := get(path)
 		if rec.Code != http.StatusNotFound || rec.Header().Get("Content-Type") != "application/json" ||
@@ -70,7 +70,7 @@ func TestServerRouting(t *testing.T) {
 	// Empty CORSOrigins rejects cross-origin non-GET /api/* requests (including localhost:5173)
 	// while still permitting same-origin and non-browser requests.
 	for _, origin := range []string{"http://localhost:5173", "https://foreign.example"} {
-		req := httptest.NewRequest(http.MethodOptions, "/api/demo/reset", nil)
+		req := httptest.NewRequest(http.MethodOptions, "/api/demo/run-batch", nil)
 		req.Header.Set("Origin", origin)
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -78,7 +78,7 @@ func TestServerRouting(t *testing.T) {
 			t.Fatalf("empty CORSOrigins allowed %s with %d, want 403", origin, rec.Code)
 		}
 	}
-	sameOrigin := httptest.NewRequest(http.MethodOptions, "/api/demo/reset", nil)
+	sameOrigin := httptest.NewRequest(http.MethodOptions, "/api/demo/run-batch", nil)
 	sameOrigin.Host = "console.example"
 	sameOrigin.Header.Set("Origin", "https://console.example")
 	sameRec := httptest.NewRecorder()
@@ -86,7 +86,7 @@ func TestServerRouting(t *testing.T) {
 	if sameRec.Code != http.StatusNoContent {
 		t.Fatalf("same-origin preflight returned %d, want 204", sameRec.Code)
 	}
-	if rec := get("/api/demo/reset"); rec.Code != http.StatusMethodNotAllowed {
+	if rec := get("/api/demo/run-batch"); rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("known API route with unsupported method returned %d", rec.Code)
 	}
 	if rec := get("/mcp"); rec.Code != http.StatusAccepted {
@@ -167,10 +167,12 @@ func TestConsoleAPI(t *testing.T) {
 				t.Fatalf("unexpected dry-run: %+v", report)
 			}
 		}
-		var report flagsmith.DryRunReport
-		request(t, handler, "POST", "/api/dry-run", `{"ops":`+capOps+`}`, 200, &report)
-		assertCap(&report)
-		request(t, handler, "POST", "/api/dry-run", `{"ops":[]}`, 400, nil)
+		var preview struct {
+			DryRun flagsmith.DryRunReport `json:"dry_run"`
+		}
+		request(t, handler, "POST", "/api/reviews", `{"ops":`+capOps+`}`, 200, &preview)
+		assertCap(&preview.DryRun)
+		request(t, handler, "POST", "/api/reviews", `{"ops":[]}`, 400, nil)
 
 		var draft copilot.DraftResult
 		request(t, handler, "POST", "/api/assistant/draft", `{"prompt":"Cap standard transfers at $50"}`, 200, &draft)
@@ -186,15 +188,6 @@ func TestConsoleAPI(t *testing.T) {
 		events, unsubscribe := broker.Subscribe()
 		defer unsubscribe()
 
-		// Direct unreviewed apply without review_id must be rejected.
-		var missingReviewErr map[string]string
-		request(t, handler, "POST", "/api/policies/apply",
-			`{"prompt":"Stop transfers","summary":"Disable transfers","rationale":"Emergency pause","ops":`+killOps+`}`,
-			400, &missingReviewErr)
-		if !strings.Contains(missingReviewErr["error"], "review_id is required") {
-			t.Fatalf("unexpected missing review_id error: %+v", missingReviewErr)
-		}
-
 		var createdReview struct {
 			Review db.PolicyReview `json:"review"`
 		}
@@ -208,9 +201,9 @@ func TestConsoleAPI(t *testing.T) {
 			Result     flagsmith.ApplyResult  `json:"apply_result"`
 			DryRun     flagsmith.DryRunReport `json:"dry_run"`
 		}
-		body := fmt.Sprintf(`{"review_id":%d,"prompt":"Stop transfers","summary":"Disable transfers","rationale":"Emergency pause","ops":%s}`,
-			createdReview.Review.ID, killOps)
-		request(t, handler, "POST", "/api/policies/apply", body, 200, &applied)
+		request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", createdReview.Review.ID),
+			`{"prompt":"replaced","summary":"replaced","rationale":"replaced","ops":[]}`, 400, nil)
+		request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", createdReview.Review.ID), "", 200, &applied)
 		id := applied.Deployment.ID
 		stored, err := store.GetPolicyDeployment(t.Context(), id)
 		requireOK(t, err)
@@ -218,7 +211,7 @@ func TestConsoleAPI(t *testing.T) {
 		requireOK(t, json.Unmarshal(stored.BeforeSnapshotJSON, &before))
 		var report flagsmith.DryRunReport
 		requireOK(t, json.Unmarshal(stored.WhatIfSummaryJSON, &report))
-		if stored.Status != "applied" || stored.ApprovalMode != "human_approved" || stored.Prompt != "Stop transfers" ||
+		if stored.Status != "applied" || stored.ApprovalMode != "human_approved" || stored.Prompt != "Stop transfers" || stored.Summary != "Disable transfers" || stored.Rationale != "Emergency pause" ||
 			stored.ReviewID == nil || *stored.ReviewID != createdReview.Review.ID ||
 			len(before) != 1 || !before[0].Enabled ||
 			report.BlockedCount != 4 || applied.DryRun.BlockedCount != report.BlockedCount || !applied.Result.Synced ||
@@ -251,50 +244,18 @@ func TestConsoleAPI(t *testing.T) {
 			t.Fatalf("got %d policy syncs", syncs.Load())
 		}
 	})
-	t.Run("demo_reset", func(t *testing.T) {
-		events, unsubscribe := broker.Subscribe()
-		defer unsubscribe()
-		_, err := store.ApplyTransfer(t.Context(), "REC-1001", 15)
-		requireOK(t, err)
-		requireOK(t, store.UpsertAgentRun(t.Context(), db.AgentRun{RunID: "reset-me", Source: "live", Status: "completed"}))
-		poller := &blockingBatchPoller{}
-		server.Runner = runner.New(runner.Options{LLM: llm.NewClient("", "fixture-support", "", 0), Poller: poller})
-		t.Cleanup(server.Runner.Close)
-		request(t, handler, "POST", "/api/demo/run-batch", "", 202, nil)
-		var reset struct {
-			Database  seed.Counts                   `json:"database"`
-			Flagsmith *flagsmith.EnvironmentSummary `json:"flagsmith"`
-		}
-		request(t, handler, "POST", "/api/demo/reset", "", 200, &reset)
-		order, err := store.GetRecord(t.Context(), "REC-1001")
-		requireOK(t, err)
+	t.Run("removed_reset_preserves_live_data", func(t *testing.T) {
+		requireOK(t, store.UpsertAgentRun(t.Context(), db.AgentRun{RunID: "keep-me", Source: "live", Status: "completed"}))
+		request(t, handler, "POST", "/api/demo/reset", "", 404, nil)
 		runs, err := store.ListRunsWithCalls(t.Context(), "live")
 		requireOK(t, err)
-		if reset.Database.ToolCalls != 15 || order.TransferredAmount != 0 || len(runs) != 0 || reset.Flagsmith != nil {
-			t.Fatal("database reset did not restore demo data")
+		if len(runs) != 1 || runs[0].RunID != "keep-me" {
+			t.Fatalf("expected live data to survive, got %+v", runs)
 		}
-		var deployments []db.PolicyDeployment
-		request(t, handler, "GET", "/api/deployments", "", 200, &deployments)
-		if deployments == nil || len(deployments) != 0 {
-			t.Fatalf("expected empty deployments array, got %+v", deployments)
-		}
-		assertEvent(t, events, "demo_reset", 0)
-		if server.Runner.Status().State != "stopped" || poller.active.Load() != 0 {
-			t.Fatal("reset returned with a demo batch still running")
-		}
-		_, err = server.Management.ApplyOps(t.Context(), []flagsmith.PolicyOp{
-			{Type: flagsmith.SetEnvironmentDefault, FeatureName: "tool_transfer_funds"},
-		})
-		requireOK(t, err)
-		request(t, handler, "POST", "/api/demo/reset", `{"reset_flagsmith":true}`, 200, &reset)
-		if reset.Flagsmith == nil || !reset.Flagsmith.Flags["tool_transfer_funds"].Enabled || syncs.Load() != 3 {
-			t.Fatal("Flagsmith reset did not return or sync the environment")
-		}
-		assertEvent(t, events, "demo_reset", 0)
 	})
 }
 
-func TestDualApprovalAPI(t *testing.T) {
+func TestAssistantAlwaysRequiresApproval(t *testing.T) {
 	store := isolatedStore(t)
 	_, err := seed.SeedAll(t.Context(), store)
 	requireOK(t, err)
@@ -319,85 +280,22 @@ func TestDualApprovalAPI(t *testing.T) {
 	}
 	handler := server.Handler()
 
-	t.Run("policy_auto_approve_off_holds_draft", func(t *testing.T) {
-		setAutoApprove(false)
-		beforeWrites := writeCount()
-		var resp draftResponse
-		request(t, handler, "POST", "/api/assistant/draft", `{"prompt":"Cap standard transfers at $50"}`, 200, &resp)
-		if resp.AutoApplied || resp.Deployment != nil || resp.ApplyResult != nil ||
-			resp.AutoApprove.FlagEnabled || !resp.AutoApprove.Eligible || resp.AutoApprove.Mode != "human_required" ||
-			resp.Review == nil || resp.Review.Status != "pending" || resp.Review.ReportHash == "" ||
-			resp.Review.BaselineEnvRevision == "" || resp.Review.TraceFingerprint == "" {
-			t.Fatalf("unexpected draft response with flag OFF: %+v", resp)
-		}
-		deployments, err := store.ListPolicyDeployments(t.Context())
-		requireOK(t, err)
-		if len(deployments) != 0 || writeCount() != beforeWrites {
-			t.Fatalf("expected zero deployments and zero Flagsmith writes, got %d deployments, %d writes", len(deployments), writeCount()-beforeWrites)
-		}
-	})
-
-	t.Run("policy_auto_approve_on_safe_cap_auto_applies_and_reverts", func(t *testing.T) {
-		setAutoApprove(true)
-		events, unsubscribe := broker.Subscribe()
-		defer unsubscribe()
-
-		var resp draftResponse
-		request(t, handler, "POST", "/api/assistant/draft", `{"prompt":"Cap standard transfers at $50"}`, 200, &resp)
-		if !resp.AutoApplied || resp.Deployment == nil || resp.ApplyResult == nil || resp.Review == nil ||
-			!resp.AutoApprove.FlagEnabled || !resp.AutoApprove.Eligible || resp.AutoApprove.Mode != "autonomous_guard" ||
-			resp.Deployment.ApprovalMode != "autonomous_guard" || resp.Deployment.Status != "applied" || !resp.ApplyResult.Synced ||
-			resp.Deployment.ReviewID == nil || *resp.Deployment.ReviewID != resp.Review.ID || resp.Deployment.ApprovedBy != "policy_auto_approve" ||
-			resp.Review.Status != "approved" || resp.Review.ReviewedBy == nil || *resp.Review.ReviewedBy != "policy_auto_approve" ||
-			resp.Review.DeploymentID == nil || *resp.Review.DeploymentID != resp.Deployment.ID {
-			t.Fatalf("unexpected auto-apply draft response: %+v", resp)
-		}
-		id := resp.Deployment.ID
-		stored, err := store.GetPolicyDeployment(t.Context(), id)
-		requireOK(t, err)
-		if stored.ApprovalMode != "autonomous_guard" || stored.Status != "applied" ||
-			stored.ReviewID == nil || *stored.ReviewID != resp.Review.ID || stored.ApprovedBy != "policy_auto_approve" {
-			t.Fatalf("stored deployment mismatch: %+v", stored)
-		}
-		assertEvent(t, events, "policy_applied", id)
-
-		var reverted struct {
-			Deployment db.PolicyDeployment   `json:"deployment"`
-			Result     flagsmith.ApplyResult `json:"revert_result"`
-		}
-		request(t, handler, "POST", fmt.Sprintf("/api/policies/%d/revert", id), "", 200, &reverted)
-		if reverted.Deployment.Status != "rolled_back" || reverted.Deployment.ApprovalMode != "autonomous_guard" || !reverted.Result.Synced {
-			t.Fatalf("unexpected revert response: %+v", reverted)
-		}
-		assertEvent(t, events, "policy_reverted", id)
-		for _, ov := range reverted.Result.Summary.Overrides {
-			if ov.FeatureName == "policy_transfer_funds" && ov.SegmentName == "standard_accounts" {
-				t.Fatalf("standard_accounts override was not reverted: %+v", ov)
-			}
-		}
-	})
-
-	t.Run("policy_auto_approve_on_reckless_vip_proposal_held", func(t *testing.T) {
-		setAutoApprove(true)
-		llmProposal.Store(`{"summary":"Disable all transfers","rationale":"Emergency global block","ops":` + killOps + `}`)
-		beforeWrites := writeCount()
-		deploymentsBefore, err := store.ListPolicyDeployments(t.Context())
-		requireOK(t, err)
-
-		var resp draftResponse
-		request(t, handler, "POST", "/api/assistant/draft", `{"prompt":"Disable transfers"}`, 200, &resp)
-		if resp.AutoApplied || resp.Deployment != nil || resp.ApplyResult != nil ||
-			!resp.AutoApprove.FlagEnabled || resp.AutoApprove.Eligible || resp.AutoApprove.Mode != "human_required" ||
-			resp.AutoApprove.ProtectedBlocked != 1 {
-			t.Fatalf("expected reckless VIP proposal to be held for human review, got %+v", resp)
-		}
-		deploymentsAfter, err := store.ListPolicyDeployments(t.Context())
-		requireOK(t, err)
-		if len(deploymentsAfter) != len(deploymentsBefore) || writeCount() != beforeWrites {
-			t.Fatalf("expected no new deployment and zero Flagsmith writes, got %d->%d deployments, %d writes",
-				len(deploymentsBefore), len(deploymentsAfter), writeCount()-beforeWrites)
-		}
-	})
+	setAutoApprove(true)
+	beforeWrites := writeCount()
+	var draft draftResponse
+	request(t, handler, "POST", "/api/assistant/draft", `{"prompt":"Cap standard transfers at $50"}`, 200, &draft)
+	if draft.Review == nil || draft.Review.Status != "pending" || len(draft.Checks) == 0 {
+		t.Fatalf("expected pending review with checks: %+v", draft)
+	}
+	deployments, err := store.ListPolicyDeployments(t.Context())
+	requireOK(t, err)
+	if len(deployments) != 0 || writeCount() != beforeWrites || syncs.Load() != 0 {
+		t.Fatal("draft must never publish, even with the legacy flag enabled")
+	}
+	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", draft.Review.ID), "", 200, nil)
+	if writeCount() <= beforeWrites || syncs.Load() != 1 {
+		t.Fatal("approval did not publish and sync the draft")
+	}
 }
 
 func TestConsoleMissingKeys(t *testing.T) {
@@ -406,10 +304,8 @@ func TestConsoleMissingKeys(t *testing.T) {
 	handler := (&Server{Gateway: http.NotFoundHandler(), Broker: broker}).Handler()
 	for _, tc := range []struct{ path, body, setting string }{
 		{"/api/assistant/draft", `{"prompt":"Cap transfers"}`, "COPILOT_LLM_API_KEY"},
-		{"/api/policies/apply", `{"ops":` + killOps + `}`, "FLAGSMITH_ORG_API_KEY"},
 		{"/api/reviews/1/approve", `{"reviewed_by":"alice@ops"}`, "FLAGSMITH_ORG_API_KEY"},
 		{"/api/policies/1/revert", "", "FLAGSMITH_ORG_API_KEY"},
-		{"/api/demo/reset", `{"reset_flagsmith":true}`, "FLAGSMITH_ORG_API_KEY"},
 		{"/api/demo/run-batch", "", "SUPPORT_LLM_API_KEY"},
 	} {
 		var response map[string]string
@@ -936,18 +832,7 @@ func TestPolicyReviewsAndDriftSafety(t *testing.T) {
 	}
 	handler := server.Handler()
 
-	// 1. Create reviews via POST /api/dry-run and POST /api/reviews.
-	var dryRunResp struct {
-		flagsmith.DryRunReport
-		Review *db.PolicyReview `json:"review"`
-	}
-	request(t, handler, "POST", "/api/dry-run", `{"prompt":"Dry-run cap","summary":"Cap $50","ops":`+capOps+`}`, 200, &dryRunResp)
-	if dryRunResp.Review == nil || dryRunResp.Review.Status != "pending" ||
-		len(dryRunResp.Review.ReportHash) != 64 || len(dryRunResp.Review.BaselineEnvRevision) != 64 ||
-		len(dryRunResp.Review.TraceFingerprint) != 64 || dryRunResp.BlockedCount != 2 {
-		t.Fatalf("unexpected dry-run review response: %+v", dryRunResp)
-	}
-
+	// 1. Creating a review freezes the preview and calls.
 	var createResp struct {
 		Review db.PolicyReview        `json:"review"`
 		DryRun flagsmith.DryRunReport `json:"dry_run"`
@@ -956,17 +841,15 @@ func TestPolicyReviewsAndDriftSafety(t *testing.T) {
 		`{"prompt":"Cap standard transfers","summary":"Standard $50 cap","rationale":"Prevent large standard transfers","ops":`+capOps+`}`,
 		200, &createResp)
 	rev1 := createResp.Review
-	if rev1.Status != "pending" || rev1.ReportHash != dryRunResp.Review.ReportHash ||
-		rev1.BaselineEnvRevision != dryRunResp.Review.BaselineEnvRevision ||
-		rev1.TraceFingerprint != dryRunResp.Review.TraceFingerprint ||
-		len(rev1.ReviewedCallIDs) != 15 {
+	if rev1.Status != "pending" || len(rev1.ReportHash) != 64 || len(rev1.BaselineEnvRevision) != 64 ||
+		len(rev1.TraceFingerprint) != 64 || len(rev1.ReviewedCallIDs) != 15 || createResp.DryRun.BlockedCount != 2 {
 		t.Fatalf("unexpected created review: %+v", rev1)
 	}
 
 	// GET /api/reviews (newest-first) and GET /api/reviews/{id}
 	var listed []db.PolicyReview
 	request(t, handler, "GET", "/api/reviews", "", 200, &listed)
-	if len(listed) != 2 || listed[0].ID != rev1.ID || listed[1].ID != dryRunResp.Review.ID {
+	if len(listed) != 1 || listed[0].ID != rev1.ID {
 		t.Fatalf("unexpected reviews list order: %+v", listed)
 	}
 	var fetched db.PolicyReview
@@ -1101,7 +984,7 @@ func TestPolicyReviewsAndDriftSafety(t *testing.T) {
 		t.Fatalf("expected 0 Flagsmith writes on trace drift, got %d", writeCount()-writesBefore)
 	}
 
-	// 5. Verify X-Operator-Id header fallback and POST /api/policies/apply with review_id / expected_report_hash.
+	// 5. Verify X-Operator-Id header fallback on approve.
 	var reviewForApply struct {
 		Review db.PolicyReview `json:"review"`
 	}
@@ -1109,21 +992,14 @@ func TestPolicyReviewsAndDriftSafety(t *testing.T) {
 		`{"prompt":"Toggle kill switch","summary":"Pause transfers","rationale":"Test header operator","ops":`+killOps+`}`,
 		200, &reviewForApply)
 
-	// Drift check via POST /api/policies/apply with wrong expected_report_hash.
-	request(t, handler, "POST", "/api/policies/apply",
-		fmt.Sprintf(`{"review_id":%d,"expected_report_hash":"stale-hash","ops":%s}`, reviewForApply.Review.ID, killOps),
-		409, nil)
-
-	// Approve via POST /api/policies/apply with review_id + X-Operator-Id header.
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/policies/apply",
-		strings.NewReader(fmt.Sprintf(`{"review_id":%d,"expected_report_hash":%q,"ops":%s}`,
-			reviewForApply.Review.ID, reviewForApply.Review.ReportHash, killOps)))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+		fmt.Sprintf("/api/reviews/%d/approve", reviewForApply.Review.ID), nil)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Operator-Id", "alice@ops")
 	res := httptest.NewRecorder()
 	handler.ServeHTTP(res, req)
 	if res.Code != http.StatusOK {
-		t.Fatalf("POST /api/policies/apply with review_id returned %d: %s", res.Code, res.Body)
+		t.Fatalf("approve returned %d: %s", res.Code, res.Body)
 	}
 	var applyWithReview struct {
 		Review     db.PolicyReview     `json:"review"`
@@ -1203,16 +1079,6 @@ func TestPolicyReviewsAndDriftSafety(t *testing.T) {
 		t.Fatalf("expected 0 Flagsmith writes on pre-publish ErrBaselineDrifted, got %d", writeCount()-writesBefore)
 	}
 
-	// 7. POST /api/demo/reset cleanly clears policy_reviews + policy_deployments with linked FKs.
-	request(t, handler, "POST", "/api/demo/reset", "", 200, nil)
-	var remainingReviews []db.PolicyReview
-	request(t, handler, "GET", "/api/reviews", "", 200, &remainingReviews)
-	var remainingDeployments []db.PolicyDeployment
-	request(t, handler, "GET", "/api/deployments", "", 200, &remainingDeployments)
-	if len(remainingReviews) != 0 || len(remainingDeployments) != 0 {
-		t.Fatalf("expected demo reset to clear reviews and deployments, got %d reviews, %d deployments",
-			len(remainingReviews), len(remainingDeployments))
-	}
 }
 
 func TestDeploymentVerificationAPI(t *testing.T) {
@@ -1288,7 +1154,7 @@ func TestDeploymentVerificationAPI(t *testing.T) {
 
 	var postVerify flagsmith.DeploymentVerification
 	request(t, handler, "GET", fmt.Sprintf("/api/deployments/%d/verify", dep.ID), "", 200, &postVerify)
-	if postVerify.Status != "verified" || postVerify.UnattributedCalls != 1 ||
+	if postVerify.Status != "verified" || postVerify.UnattributedCalls != 0 ||
 		postVerify.MatchingRevisionCalls != 2 || postVerify.MatchingAttempts != 1 ||
 		postVerify.BlockedCount != 1 || postVerify.UnexpectedAllows != 0 || postVerify.PreservedAllowedCount != 1 {
 		t.Fatalf("unexpected post-traffic verification: %+v", postVerify)
@@ -1398,12 +1264,9 @@ func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 		{http.MethodGet, "/api/demo/status", ""},
 		{http.MethodPost, "/api/reviews", `{"ops":` + capOps + `}`},
 		{http.MethodPost, "/api/reviews/1/approve", `{}`},
-		{http.MethodPost, "/api/dry-run", `{"ops":` + capOps + `}`},
-		{http.MethodPost, "/api/policies/apply", `{"review_id":1}`},
 		{http.MethodPost, "/api/policies/1/revert", ""},
 		{http.MethodPost, "/api/assistant/draft", `{"prompt":"Cap transfers"}`},
 		{http.MethodPost, "/api/demo/run-batch", ""},
-		{http.MethodPost, "/api/demo/reset", ""},
 	}
 	for _, route := range protectedRoutes {
 		for _, badAuth := range []string{"", "Basic dXNlcjpwYXNz", "Bearer invalid-token"} {
@@ -1441,10 +1304,11 @@ func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 		t.Fatalf("expected 2 bounded traces, got %d", len(boundedTraces))
 	}
 
-	// POST /api/policies/apply rejects missing review_id with 400 Bad Request.
-	missingRevRes := doReq(http.MethodPost, "/api/policies/apply", "Bearer op-token-cto", `{"ops":`+killOps+`}`, nil)
-	if missingRevRes.Code != http.StatusBadRequest {
-		t.Fatalf("POST /api/policies/apply without review_id returned %d, want 400: %s", missingRevRes.Code, missingRevRes.Body)
+	for _, path := range []string{"/api/policies/apply", "/api/dry-run", "/api/demo/reset"} {
+		res := doReq(http.MethodPost, path, "Bearer op-token-cto", "{}", nil)
+		if res.Code != http.StatusNotFound {
+			t.Fatalf("retired route %s returned %d, want 404", path, res.Code)
+		}
 	}
 
 	// Create review and approve via /api/reviews/{id}/approve with spoofed reviewed_by & X-Operator-Id.
@@ -1472,7 +1336,7 @@ func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 		t.Fatalf("expected server-derived operator cto@ops, got review=%+v deployment=%+v", approved.Review.ReviewedBy, approved.Deployment.ApprovedBy)
 	}
 
-	// Create another review and approve via /api/policies/apply with second credential & spoofed identity.
+	// Create another review and approve by ID with second credential & spoofed identity.
 	createRes2 := doReq(http.MethodPost, "/api/reviews", "Bearer op-token-sre",
 		`{"prompt":"Kill switch","summary":"Disable transfers","rationale":"Auth apply test","ops":`+killOps+`}`, nil)
 	if createRes2.Code != http.StatusOK {
@@ -1483,11 +1347,11 @@ func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 	}
 	requireOK(t, json.Unmarshal(createRes2.Body.Bytes(), &created2))
 
-	applyRes := doReq(http.MethodPost, "/api/policies/apply", "Bearer op-token-sre",
-		fmt.Sprintf(`{"review_id":%d,"reviewed_by":"fake-cto"}`, created2.Review.ID),
+	applyRes := doReq(http.MethodPost, fmt.Sprintf("/api/reviews/%d/approve", created2.Review.ID), "Bearer op-token-sre",
+		`{"reviewed_by":"fake-cto"}`,
 		map[string]string{"X-Operator-Id": "fake-cto"})
 	if applyRes.Code != http.StatusOK {
-		t.Fatalf("POST /api/policies/apply with review_id returned %d: %s", applyRes.Code, applyRes.Body)
+		t.Fatalf("approve returned %d: %s", applyRes.Code, applyRes.Body)
 	}
 	var applied struct {
 		Review     db.PolicyReview     `json:"review"`

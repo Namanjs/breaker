@@ -5,15 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 )
 
 var ErrBaselineDrifted = errors.New("Flagsmith baseline environment drifted since review")
 
+var ErrRevertDrifted = errors.New("Flagsmith target changed after deployment")
+
 type ApplyResult struct {
-	BeforeOps []PolicyOp          `json:"before_ops"`
-	Summary   *EnvironmentSummary `json:"summary"`
-	Synced    bool                `json:"synced"`
+	BeforeOps       []PolicyOp          `json:"before_ops"`
+	Summary         *EnvironmentSummary `json:"summary"`
+	Synced          bool                `json:"synced"`
+	DeployedEnvJSON json.RawMessage     `json:"-"`
+	PolicyRevision  string              `json:"-"`
 }
 
 type policyTarget struct {
@@ -113,6 +118,42 @@ func (m *ManagementClient) RevertOps(ctx context.Context, beforeOps []PolicyOp) 
 	return &ApplyResult{BeforeOps: []PolicyOp{}, Summary: doc.Summary(), Synced: true}, nil
 }
 
+// RevertReviewedOps compares the deployed targets with live state before restoring them.
+func (m *ManagementClient) RevertReviewedOps(ctx context.Context, ops, beforeOps []PolicyOp, deployedRaw []byte) (*ApplyResult, error) {
+	if len(deployedRaw) == 0 {
+		return nil, fmt.Errorf("%w: deployment has no saved Flagsmith state", ErrRevertDrifted)
+	}
+	deployed, err := parseEnvironmentDocument(deployedRaw)
+	if err != nil {
+		return nil, err
+	}
+	_, live, err := m.edge.FetchEnvironmentDocument(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if deployed.ID != live.ID || deployed.Project.ID != live.Project.ID {
+		return nil, ErrRevertDrifted
+	}
+	for _, op := range ops {
+		target := policyTarget{op.FeatureName, op.SegmentName}
+		want, wantExists := target.state(deployed)
+		current, exists := target.state(live)
+		if exists != wantExists || (exists && (current.Feature.ID != want.Feature.ID ||
+			current.Enabled != want.Enabled || statePriority(current) != statePriority(want) ||
+			!reflect.DeepEqual(current.Value, want.Value))) {
+			return nil, fmt.Errorf("%w: %s (segment %q)", ErrRevertDrifted, op.FeatureName, op.SegmentName)
+		}
+	}
+	if len(beforeOps) == 0 {
+		return &ApplyResult{BeforeOps: []PolicyOp{}, Summary: live.Summary(), Synced: true}, nil
+	}
+	undo, err := CaptureBeforeSnapshot(live, beforeOps)
+	if err != nil {
+		return nil, err
+	}
+	return m.applyOps(ctx, live, beforeOps, undo)
+}
+
 func (m *ManagementClient) applyOps(ctx context.Context, doc *EnvironmentDocument, ops, before []PolicyOp) (*ApplyResult, error) {
 	type expectedState struct {
 		op    PolicyOp
@@ -145,7 +186,7 @@ func (m *ManagementClient) applyOps(ctx context.Context, doc *EnvironmentDocumen
 		expected[policyTarget{op.FeatureName, op.SegmentName}] = expectedState{op, value}
 	}
 
-	_, latest, err := m.edge.waitForDocument(ctx, 8*time.Second, func(doc *EnvironmentDocument) bool {
+	raw, latest, err := m.edge.waitForDocument(ctx, 8*time.Second, func(doc *EnvironmentDocument) bool {
 		for target, want := range expected {
 			state, exists := target.state(doc)
 			if want.op.Type == RemoveSegmentOverride {
@@ -163,6 +204,10 @@ func (m *ManagementClient) applyOps(ctx context.Context, doc *EnvironmentDocumen
 	})
 	if latest != nil {
 		result.Summary = latest.Summary()
+	}
+	if err == nil {
+		result.DeployedEnvJSON = raw
+		result.PolicyRevision = BaselineRevisionHash(latest)
 	}
 	result.Synced = err == nil
 	return result, err

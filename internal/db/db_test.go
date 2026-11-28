@@ -400,7 +400,7 @@ func TestStore(t *testing.T) {
 		}
 	})
 
-	t.Run("policy revision attribution and ListLiveCallsSince", func(t *testing.T) {
+	t.Run("policy revision attribution and ListLiveCallsByRevisionSince", func(t *testing.T) {
 		requireOK(t, store.DeleteLiveRuns(ctx))
 		requireOK(t, store.DeleteSeededRuns(ctx))
 
@@ -413,22 +413,13 @@ func TestStore(t *testing.T) {
 			Prompt: "Block prod purge", Summary: "Block prod", Rationale: "Safety",
 			OpsJSON: json.RawMessage(`[]`), BeforeSnapshotJSON: json.RawMessage(`[]`),
 			WhatIfSummaryJSON: json.RawMessage(`{}`), Status: "applied",
-			EffectivePolicyRevision: "rev-initial",
+			EffectivePolicyRevision: "rev-synced", DeployedEnvJSON: json.RawMessage(`{"id":17,"api_key":"k"}`),
 		})
 		requireOK(t, err)
 		dep, err := store.GetPolicyDeployment(ctx, depID)
 		requireOK(t, err)
-		if dep.EffectivePolicyRevision != "rev-initial" {
-			t.Fatalf("effective_policy_revision = %q, want rev-initial", dep.EffectivePolicyRevision)
-		}
-		requireOK(t, store.UpdateDeploymentEffectiveState(ctx, depID, "rev-synced", json.RawMessage(`{"id":17,"api_key":"k"}`)))
-		dep, err = store.GetPolicyDeployment(ctx, depID)
-		requireOK(t, err)
 		if dep.EffectivePolicyRevision != "rev-synced" || len(dep.DeployedEnvJSON) == 0 {
-			t.Fatalf("updated effective state mismatch: rev=%q, deployed_env_json=%s", dep.EffectivePolicyRevision, dep.DeployedEnvJSON)
-		}
-		if err := store.UpdateDeploymentEffectiveRevision(ctx, 9999999, "rev-x"); !errors.Is(err, pgx.ErrNoRows) {
-			t.Fatalf("missing deployment update returned %v, want pgx.ErrNoRows", err)
+			t.Fatalf("deployment was not stored with its revision and snapshot: %+v", dep)
 		}
 
 		requireOK(t, store.UpsertAgentRun(ctx, AgentRun{
@@ -454,12 +445,13 @@ func TestStore(t *testing.T) {
 		_ = insertTimedCall("live-since-1", 1, "purge_cache", "ALLOWED", "rev-old", t0)
 		c1 := insertTimedCall("live-since-1", 2, "purge_cache", "BLOCKED_REMOTE_CONFIG", "rev-synced", t1)
 		c2 := insertTimedCall("live-since-1", 3, "post_incident_update", "ALLOWED", "rev-synced", t2)
+		_ = insertTimedCall("live-since-1", 5, "purge_cache", "ALLOWED", "rev-other", t3.Add(time.Second))
 		c3 := insertTimedCall("live-since-1", 4, "read_cache_status", "ALLOWED", "rev-synced", t3)
 
-		observed, err := store.ListLiveCallsSince(ctx, t1, 10)
+		observed, err := store.ListLiveCallsByRevisionSince(ctx, t1, "rev-synced", 10)
 		requireOK(t, err)
-		if len(observed) != 3 || observed[0].ID != c1 || observed[1].ID != c2 || observed[2].ID != c3 {
-			t.Fatalf("ListLiveCallsSince() = %+v", observed)
+		if len(observed) != 3 || observed[0].ID != c3 || observed[1].ID != c2 || observed[2].ID != c1 {
+			t.Fatalf("ListLiveCallsByRevisionSince() = %+v", observed)
 		}
 		if observed[0].PolicyRevision != "rev-synced" || observed[0].AgentID != "ops-agent" ||
 			observed[0].Env != "prod" || observed[0].Tier != "standard" ||
@@ -467,10 +459,10 @@ func TestStore(t *testing.T) {
 			t.Fatalf("observed call missing run context or revision: %+v", observed[0])
 		}
 
-		bounded, err := store.ListLiveCallsSince(ctx, t1, 2)
+		bounded, err := store.ListLiveCallsByRevisionSince(ctx, t1, "rev-synced", 2)
 		requireOK(t, err)
-		if len(bounded) != 2 || bounded[0].ID != c1 || bounded[1].ID != c2 {
-			t.Fatalf("bounded ListLiveCallsSince(limit=2) = %+v", bounded)
+		if len(bounded) != 2 || bounded[0].ID != c3 || bounded[1].ID != c2 {
+			t.Fatalf("bounded ListLiveCallsByRevisionSince(limit=2) = %+v", bounded)
 		}
 	})
 }

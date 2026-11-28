@@ -10,7 +10,6 @@ const (
 	transferTool    = "tool_transfer_funds"
 	transferPolicy  = "policy_transfer_funds"
 	infraTool       = "tool_modify_infra"
-	autoApproveFlag = AutoApproveFlag
 	vipSegment      = "vip_accounts"
 	standardSegment = "standard_accounts"
 )
@@ -51,7 +50,6 @@ func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*Environme
 		{transferPolicy, true, &defaultTransfer},
 		{"policy_modify_infra", true, &infraPolicy},
 		{"agent_guardrails", true, &guardrails},
-		{autoApproveFlag, false, nil},
 	}
 	featureIDs := make(map[string]int)
 	for _, flag := range defaults {
@@ -82,9 +80,6 @@ func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*Environme
 		if err := m.RemoveSegmentOverride(ctx, envID, featureIDs[infraTool], retiredRolloutID); err != nil {
 			return nil, err
 		}
-	}
-	if err := m.removeSegmentOverrides(ctx, envID, featureIDs[autoApproveFlag], 0); err != nil {
-		return nil, err
 	}
 	if err := m.RemoveSegmentOverride(ctx, envID, featureIDs[transferPolicy], segmentIDs[standardSegment]); err != nil {
 		return nil, err
@@ -126,7 +121,6 @@ func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*Environme
 		for _, actual := range summary.Overrides {
 			if actual.FeatureName == transferTool ||
 				(actual.FeatureName == infraTool && actual.SegmentName == "rollout_20_pct") ||
-				actual.FeatureName == autoApproveFlag ||
 				(actual.FeatureName == transferPolicy && actual.SegmentName == standardSegment) {
 				return false
 			}
@@ -143,6 +137,43 @@ func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*Environme
 		return nil, err
 	}
 	return synced.Summary(), err
+}
+
+// EnsureExternalDemoSchema prepares the flags used by the two standalone demo servers.
+func (m *ManagementClient) EnsureExternalDemoSchema(ctx context.Context) (*EnvironmentSummary, error) {
+	_, doc, err := m.edge.FetchEnvironmentDocument(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defaults := []struct {
+		name    string
+		enabled bool
+	}{
+		{"tool_purge_cache", true},
+		{"tool_read_cache_status", true},
+		{"tool_send_confirmation", true},
+		{"tool_post_incident_update", true},
+		{"policy_purge_cache", false},
+		{"policy_post_incident_update", false},
+	}
+	for _, flag := range defaults {
+		if _, err := m.EnsureFeature(ctx, doc.Project.ID, doc.APIKey, flag.name, flag.enabled, nil); err != nil {
+			return nil, err
+		}
+	}
+	_, synced, err := m.edge.waitForDocument(ctx, 20*time.Second, func(doc *EnvironmentDocument) bool {
+		summary := doc.Summary()
+		for _, flag := range defaults {
+			if state, ok := summary.Flags[flag.name]; !ok || !matchesFlag(state, flag.enabled, nil) {
+				return false
+			}
+		}
+		return true
+	})
+	if err != nil {
+		return nil, fmt.Errorf("wait for external demo flags: %w", err)
+	}
+	return synced.Summary(), nil
 }
 
 func matchesFlag(flag FlagEval, enabled bool, value *string) bool {
