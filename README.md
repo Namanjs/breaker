@@ -17,7 +17,7 @@ flowchart LR
     clients["MCP Clients<br/>finance-bot, infra-bot, Cursor, Claude Code"]
     subgraph breaker["Breaker Go Binary"]
         proxy["MCP Proxy<br/>Streamable HTTP (/mcp)"]
-        console["Embedded 3-Mode Console<br/>Inspect + Live + Experiments"]
+        api["HTTP API<br/>REST + SSE"]
         engine["Flagsmith Go SDK v5 Offline Engine<br/>+ Zero-Collateral Guard"]
         experiment["Policy Experiments<br/>Synthetic traffic runner"]
     end
@@ -32,13 +32,13 @@ flowchart LR
     proxy -->|live flag and multivariate cohort evaluation| edge
     proxy -->|runs & call traces| pg
     upstream -->|ops records & state| pg
-    console -->|traces, deployments & experiment outcome metrics| pg
-    console -->|run 42 synthetic identities| experiment
+    api -->|traces, deployments & experiment outcome metrics| pg
+    api -->|run 42 synthetic identities| experiment
     experiment -->|read, transfer & notify via /mcp| proxy
-    console -->|draft policy ops| gemini
-    console -->|offline replay & guard checks| engine
+    api -->|draft policy ops| gemini
+    api -->|offline replay & guard checks| engine
     edge -->|environment document| engine
-    console -->|approve, promote or revert| mgmt
+    api -->|approve, promote or revert| mgmt
 ```
 
 ## How Breaker uses Flagsmith (100% Free / OSS)
@@ -51,7 +51,7 @@ Breaker provisions 9 flags and 4 segments on the Flagsmith Cloud free plan and u
 | Segmented Remote Config policies (`policy_transfer_funds`, `policy_modify_infra`, `agent_guardrails`) | `policy_transfer_funds` enforces `max_amount` across `vip_accounts` ($250 override) and `standard_accounts` ($500 baseline until capped). `policy_modify_infra` enforces `blocked_envs: ["prod"]` alongside the `prod_env` segment. `agent_guardrails` enforces `max_actions_per_run`. |
 | Percentage rollout (`rollout_20_pct`) | `tool_modify_infra` is OFF by default and enabled for the `rollout_20_pct` segment, letting Flagsmith assign identities to the 20% cohort. |
 | Operator-managed autonomy gate (`policy_auto_approve`) | Defaults to OFF (human approval required) and cannot be modified by AI proposals. When ON, Breaker auto-applies a drafted change only if all 4 deterministic Zero-Collateral Safety Guard checks pass on the offline Dry Run (`no_self_escalation`, `no_safe_tool_blocks`, `no_vip_regressions`, `addresses_target_risk`). |
-| Multivariate experiments (`experiment_transfer_policy`) | Flagsmith Edge assigns synthetic cohort identities to Control ($500), Strict ($50), or Balanced ($150 and 3 actions per run), with a 34% / 33% / 33% split. Breaker records per-call outcomes in Postgres and aggregates them on demand for the console. [Flagsmith multivariate flags](https://docs.flagsmith.com/managing-flags/core-management#multivariate-flags-abn) |
+| Multivariate experiments (`experiment_transfer_policy`) | Flagsmith Edge assigns synthetic cohort identities to Control ($500), Strict ($50), or Balanced ($150 and 3 actions per run), with a 34% / 33% / 33% split. Breaker records per-call outcomes in Postgres and returns the aggregate results through its HTTP API. [Flagsmith multivariate flags](https://docs.flagsmith.com/managing-flags/core-management#multivariate-flags-abn) |
 | Official Flagsmith Go SDK v5, offline mode | **Dry Run** clones the live environment document, applies candidate operations in memory, and replays stored calls with their original traits, marking dependent follow-ups as `CANCELLED_DOWNSTREAM`. |
 | Management API (v1/v2 versioned publishes) | **Approve & Push to Flagsmith** writes changes through v1 feature-state endpoints or versioned feature publishes, depending on the environment. **Promote Winner** pushes the selected policy and turns the experiment off. **Revert** restores the saved pre-change flag states in one click. Promotion and revert publish each affected flag separately and wait for Edge to reflect the full result. [Flagsmith Management API](https://docs.flagsmith.com/integrating-with-flagsmith/flagsmith-api-overview/management-api) |
 
@@ -75,7 +75,7 @@ Balanced blocked four $400 Standard transfers. It completed all of its $90 and $
 
 ## Quickstart (3 env vars)
 
-You'll need Go 1.27+, Node.js 22+, Docker Compose, a Flagsmith project/environment, and a Google AI Studio key.
+You'll need Go 1.27+, Docker Compose, a Flagsmith project/environment, and a Google AI Studio key.
 
 ```sh
 docker compose up -d
@@ -90,16 +90,15 @@ Postgres 16 listens on port `5439`. Breaker's default `DATABASE_URL` matches the
 | `FLAGSMITH_ORG_API_KEY` | Flagsmith organization API key used to manage flags, segments, and versioned publishes. |
 | `GEMINI_API_KEY` | Google AI Studio key. The default model is `gemini-3.5-flash-lite`. |
 
-Build the React console and Go binary, provision Flagsmith and Postgres, and start the server:
+Build the Go binary, provision Flagsmith and Postgres, and start the server:
 
 ```sh
-npm --prefix web install && npm --prefix web run build
 go build -o breaker ./cmd/breaker
 ./breaker verify-flagsmith && ./breaker setup
 ./breaker serve
 ```
 
-Open `http://127.0.0.1:3001`. `./breaker setup` seeds 10 demo ops records and 6 historical runs (15 tool calls) in Postgres, and provisions the 9 flags and 4 segments in Flagsmith.
+Check the running server with `curl http://127.0.0.1:3001/healthz`. `./breaker setup` seeds 10 demo ops records and 6 historical runs (15 tool calls) in Postgres, and provisions the 9 flags and 4 segments in Flagsmith.
 
 ## Connecting external MCP clients & upstream servers
 
@@ -137,33 +136,15 @@ To proxy your own stdio MCP server instead of the built-in ops store, set `UPSTR
 UPSTREAM_CMD='python3 /path/to/mcp_server.py' ./breaker serve
 ```
 
-## 3:00 demo walkthrough
+## HTTP API
 
-1. **0:00-0:30 · Compare, promote, and revert.** Start on **Experiments** with the demo at baseline. The offline replay shows that Strict and Balanced both prevent $675 across six historical runs and 15 calls, with zero VIP regressions. Click **Run Synthetic Experiment Traffic** to run 42 accounts (36 Standard and six VIP). In our verified Flagsmith Cloud run, each variant gets 14 runs: Balanced completes 10 of 14 tasks (71.4%), blocks $1,600, and wins with zero false positives (a new Flagsmith project hashes to its own deterministic split). All six $180 VIP transfers succeed across the three variants. Click **Promote Winner** and wait for **Promoted to Flagsmith · Synced**. This sets the Standard cap to $150 and the action cap to three per run, then turns the experiment off. Click **Revert** to restore the $500 default, six actions per run, and the active 34% / 33% / 33% split.
-2. **0:30-1:05 · Target the unguarded $400 call.** In **Inspect**, find the $400 `transfer_funds` call on `REC-1001` and click **Target** (or **Write a rule for this**). Use the quick prompt "Cap standard account transfers at $50, keep VIP accounts at $250" and click **Preview Dry Run**.
-3. **1:05-1:40 · Review the proof and publish.** The Dry Run reports **2 blocked · 2 follow-ups cancelled · 11 unchanged**. Use **Changed only** to show the $400 and $275 transfers and the two confirmations marked cancelled. Check that all four safety checks pass. With `policy_auto_approve` OFF, click **Approve & Push to Flagsmith** and show the change under **Active deployments**.
-4. **1:40-2:25 · Trip the circuit mid-batch.** Open **Live** beside the Flagsmith dashboard and click **Run Live Batch**. Task 1 allows the $180 VIP transfer. Task 2 blocks the $400 Standard transfer under the new cap. Pause after Task 2 and switch `tool_transfer_funds` OFF in Flagsmith. The circuit opens and the agent loses `transfer_funds` via `tools/list_changed`.
-5. **2:25-3:00 · Resume and check the remaining decisions.** Task 3 escalates the $90 VIP transfer because the global kill switch is OFF. Task 4 attempts `modify_infra` in production and hits the infrastructure policy.
-
-**Autonomous mode:** Flip `policy_auto_approve` ON in Flagsmith when you want zero-collateral proposals (all 4 guard checks green) to auto-apply immediately without waiting on human click-through, while proposals with VIP regressions or safe-tool blocks are still held for **Override & Approve**.
-
-## Console & landing page
-
-Breaker ships with a redesigned 3-view console (**Inspect**, **Live**, **Experiments**) built into the Go binary (`web/`) and a standalone static landing page in `site/` ready for Vercel or GitHub Pages. See [DESIGN.md](DESIGN.md) for the shared tokens, typography, and "colour means state" system.
-
-![Inspect view showing Dry Run Proof](site/public/shots/inspect-dry-run.png)
-
-![Live view showing the circuit breaker tripped open](site/public/shots/live-circuit.png)
-
-![Experiments view showing Balanced winning across 42 synthetic identities](site/public/shots/experiments-results.png)
-
-To build the static landing page:
-
-```sh
-npm --prefix site install && npm --prefix site run build
-```
-
-Update `site/src/config.ts` with your repository and demo video URL before deploying `site/dist`.
+| Workflow | Endpoints |
+| --- | --- |
+| Inspect traces and current policy | `GET /api/traces`, `GET /api/flagsmith/state` |
+| Draft, replay, and publish policies | `POST /api/assistant/draft`, `POST /api/dry-run`, `POST /api/policies/apply` |
+| Track and revert deployments | `GET /api/deployments`, `POST /api/policies/{id}/revert` |
+| Observe the live demo | `GET /api/events` (SSE), `GET /api/demo/status`, `POST /api/demo/run-batch` |
+| Run experiments and promote a variant | `GET /api/experiments`, `POST /api/experiments/run`, `POST /api/experiments/promote` |
 
 ## Project layout & tests
 
@@ -174,11 +155,8 @@ Update `site/src/config.ts` with your repository and demo video URL before deplo
 | `internal/mcp` | Streamable HTTP proxy, trait resolution, flag poller, and built-in stdio ops store |
 | `internal/flagsmith` | Edge and Management API clients, offline SDK replay, policy parser, and Zero-Collateral Guard |
 | `internal/copilot`, `internal/llm`, `internal/runner` | Natural-language rule drafting, Gemini client, and live multi-agent batch runner |
-| `internal/api`, `internal/db`, `internal/seed` | Console REST/SSE API, Postgres repository and schema, and seeded demo records/runs |
+| `internal/api`, `internal/db`, `internal/seed` | REST/SSE API, Postgres repository and schema, and seeded demo records/runs |
 | `internal/experiments` | Synthetic MCP traffic runner and per-variant outcome metrics |
-| `web` | React + Vite console with Inspect, Live, and Experiments, embedded in the Go binary |
-| `site` | Standalone static landing page (`site/dist`) with animated circuit hero and real console screenshots |
-| `DESIGN.md` | Shared graphite/state design system, typography scale, and component rules |
 
 With Postgres 16 running on port `5439`, run the full Go test suite with race detection:
 

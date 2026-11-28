@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"reflect"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -55,7 +54,7 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func TestEmbeddedConsole(t *testing.T) {
+func TestServerRouting(t *testing.T) {
 	broker := NewSSEBroker()
 	defer broker.Close()
 	handler := (&Server{
@@ -71,37 +70,13 @@ func TestEmbeddedConsole(t *testing.T) {
 		return rec
 	}
 
-	root := get("/")
-	body := root.Body.String()
-	switch root.Code {
-	case http.StatusOK:
-		if !strings.Contains(body, "Breaker — Console") || !strings.HasPrefix(root.Header().Get("Content-Type"), "text/html") {
-			t.Fatal("expected the embedded console HTML")
+	for _, path := range []string{"/", "/console/example", "/assets/missing.js"} {
+		if rec := get(path); rec.Code != http.StatusNotFound {
+			t.Fatalf("%s returned %d, want 404", path, rec.Code)
 		}
-		assets := regexp.MustCompile(`(?:src|href)="(/assets/[^"]+)"`).FindAllStringSubmatch(body, -1)
-		if len(assets) < 2 {
-			t.Fatal("expected bundled JS and CSS in the console HTML")
-		}
-		for _, match := range assets {
-			rec := get(match[1])
-			if rec.Code != http.StatusOK || rec.Body.Len() == 0 || strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") {
-				t.Fatalf("embedded asset %s returned %d (%s)", match[1], rec.Code, rec.Header().Get("Content-Type"))
-			}
-		}
-	case http.StatusServiceUnavailable:
-		if !strings.HasPrefix(root.Header().Get("Content-Type"), "text/plain") ||
-			!strings.Contains(body, "npm --prefix web run build") {
-			t.Fatal("expected a plain-text frontend build command")
-		}
-	default:
-		t.Fatalf("console returned %d", root.Code)
 	}
-
-	if rec := get("/console/example"); rec.Code != root.Code || rec.Body.String() != body {
-		t.Fatal("expected browser routes to use the console fallback")
-	}
-	if rec := get("/assets/missing.js"); rec.Code != http.StatusNotFound {
-		t.Fatalf("missing asset returned %d", rec.Code)
+	if rec := get("/healthz"); rec.Code != http.StatusOK {
+		t.Fatalf("health check returned %d, want 200", rec.Code)
 	}
 	for _, path := range []string{"/api", "/api/does-not-exist"} {
 		var result map[string]string
