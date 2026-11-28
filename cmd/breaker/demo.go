@@ -128,6 +128,9 @@ func runExternalDemo(ctx context.Context, input io.Reader, out io.Writer, infraL
 	if err := checkDemoPreview(draft.Review.OpsJSON, draft.DryRun.Items, baselineID); err != nil {
 		return fmt.Errorf("review #%d: %w", draft.Review.ID, err)
 	}
+	if err := checkDemoLogs(infraLog, notifyLog, baselineID, ""); err != nil {
+		return err
+	}
 	printReviewPreview(out, draft.Review, draft.DryRun, draft.Checks, baselineID)
 	if err := readApprovalConfirmation(ctx, input, out); err != nil {
 		return err
@@ -240,6 +243,12 @@ func runExternalDemoApprove(ctx context.Context, input io.Reader, out io.Writer,
 		if err := json.Unmarshal(review.ReportJSON, &report); err != nil {
 			return fmt.Errorf("decode review report: %w", err)
 		}
+	}
+	if err := checkDemoPreview(review.OpsJSON, report.Items, baselineID); err != nil {
+		return fmt.Errorf("review #%d: %w", reviewID, err)
+	}
+	if err := checkDemoLogs(infraLog, notifyLog, baselineID, ""); err != nil {
+		return err
 	}
 	printReviewPreview(out, review, report, nil, baselineID)
 	if err := readApprovalConfirmation(ctx, input, out); err != nil {
@@ -419,10 +428,12 @@ func checkDemoLogs(infraLog, notifyLog, baselineID, liveID string) error {
 		return err
 	}
 	if infra[baselineID+":purge_cache:prod"] != 1 || infra[baselineID+":purge_cache:staging"] != 1 ||
-		infra[liveID+":purge_cache:prod"] != 0 || infra[liveID+":purge_cache:staging"] != 1 ||
-		notify[baselineID+":send_confirmation:"] != 1 || notify[liveID+":send_confirmation:"] != 0 ||
-		notify[baselineID+":post_incident_update:"] != 1 || notify[liveID+":post_incident_update:"] != 1 {
-		return errors.New("upstream JSONL did not match the before and after workflow")
+		notify[baselineID+":send_confirmation:"] != 1 || notify[baselineID+":post_incident_update:"] != 1 {
+		return errors.New("upstream JSONL did not match the baseline workflow")
+	}
+	if liveID != "" && (infra[liveID+":purge_cache:prod"] != 0 || infra[liveID+":purge_cache:staging"] != 1 ||
+		notify[liveID+":send_confirmation:"] != 0 || notify[liveID+":post_incident_update:"] != 1) {
+		return errors.New("upstream JSONL did not match the post-approval workflow")
 	}
 	return nil
 }
@@ -451,7 +462,7 @@ func countDemoEntries(path, idField, baselineID, liveID string) (map[string]int,
 		if entry.Tool == "post_incident_update" {
 			id = entry.Args["incident_id"]
 		}
-		if id == baselineID || id == liveID {
+		if id == baselineID || (liveID != "" && id == liveID) {
 			counts[id+":"+entry.Tool+":"+entry.Args["env"]]++
 		}
 	}

@@ -249,6 +249,7 @@ func TestLoadRejectsInvalidOperatorTokens(t *testing.T) {
 	}{
 		{"invalid json", `[`},
 		{"trailing json", `[{"token":"tok","operator_id":"alice@ops","role":"author"}] {}`},
+		{"trailing garbage", `[{"token":"tok","operator_id":"alice@ops","role":"author"}]oops`},
 		{"unknown field", `[{"token":"tok","operator_id":"alice@ops","roles":"author"}]`},
 		{"empty token", `[{"token":" ","operator_id":"alice@ops","role":"author"}]`},
 		{"duplicate token", `[{"token":"same","operator_id":"a","role":"author"},{"token":"same","operator_id":"b","role":"approver"}]`},

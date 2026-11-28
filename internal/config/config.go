@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -198,7 +199,7 @@ func parseOperatorTokens(raw string) ([]OperatorCredential, error) {
 		return nil, fmt.Errorf("parse BREAKER_OPERATOR_TOKENS: %w", err)
 	}
 	var extra any
-	if err := decoder.Decode(&extra); err == nil {
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
 		return nil, errors.New("parse BREAKER_OPERATOR_TOKENS: unexpected trailing data")
 	}
 	if len(creds) == 0 {

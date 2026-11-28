@@ -1225,6 +1225,29 @@ func TestExternalDemoTwoPersonCLI(t *testing.T) {
 		t.Fatal("denied self-approval mutated Flagsmith")
 	}
 
+	// Mistyped run IDs and missing baseline evidence must fail before publication.
+	emptyLog := filepath.Join(dir, "empty-infra.jsonl")
+	requireOK(t, os.WriteFile(emptyLog, nil, 0o600))
+	for _, tc := range []struct {
+		baseline, log, want string
+	}{
+		{"wrong-before", infraLog, "preview did not include the full baseline run"},
+		{baselineID, filepath.Join(dir, "missing-infra.jsonl"), "no such file"},
+		{baselineID, emptyLog, "upstream JSONL did not match the baseline workflow"},
+	} {
+		out, err := runCLI("bob-approver-tok", "approve\n", "demo", "approve", reviewID, tc.baseline, tc.log, notifyLog)
+		if err == nil || !strings.Contains(out, tc.want) || strings.Contains(out, "Type approve") {
+			t.Fatalf("expected preflight error %q before approval, got %v\n%s", tc.want, err, out)
+		}
+	}
+	pending, err := store.GetPolicyReview(t.Context(), reviews[0].ID)
+	requireOK(t, err)
+	beforeDeployments, err := store.ListPolicyDeployments(t.Context())
+	requireOK(t, err)
+	if pending.Status != "pending" || len(beforeDeployments) != 0 || mock.flagState(t, "policy_purge_cache").Enabled {
+		t.Fatal("failed preflight changed publication state")
+	}
+
 	// Second operator (Bob) approves, reruns workflow, and verifies.
 	bobOut, err := runCLI("bob-approver-tok", "approve\n", "demo", "approve", reviewID, baselineID, infraLog, notifyLog)
 	if err != nil ||
