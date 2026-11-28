@@ -308,10 +308,6 @@ func (s *Server) applyAndPersistReviewed(
 	proposal flagsmith.PolicyProposal, report *flagsmith.DryRunReport, approvalMode string,
 	expectedBaselineRev string, reviewID *int64, approvedBy string,
 ) (*db.PolicyDeployment, *flagsmith.ApplyResult, *db.PolicyReview, bool, bool) {
-	experimentChange := touchesExperiment(proposal.Ops)
-	if experimentChange && s.experimentIsRunning(w) {
-		return nil, nil, nil, false, false
-	}
 	opsJSON, err := json.Marshal(proposal.Ops)
 	if err != nil {
 		fail(w, http.StatusBadRequest, "cannot encode policy operations")
@@ -377,8 +373,5 @@ func (s *Server) applyAndPersistReviewed(
 		return nil, nil, nil, false, false
 	}
 	s.syncAndPublish(ctx, "policy_applied", id, result)
-	if experimentChange {
-		s.publishExperimentUpdate(id)
-	}
 	return &deployment, result, approvedReview, false, true
 }

@@ -77,7 +77,6 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS experiment_variant TEXT;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS dependency_kind TEXT NOT NULL DEFAULT 'unknown' CHECK (dependency_kind IN ('dependent', 'independent', 'unknown'));
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS depends_on_step INTEGER NULL;
 

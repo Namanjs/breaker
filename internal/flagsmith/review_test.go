@@ -63,7 +63,7 @@ func TestTraceFingerprintDeterminismAndSensitivity(t *testing.T) {
 		t.Fatalf("expected 64-char sha256 hex, got %q", fp1)
 	}
 
-	// Reordering runs/calls and appending an experiment run must NOT alter TraceFingerprint.
+	// Reordering runs/calls must NOT alter TraceFingerprint.
 	shuffled := make([]db.RunWithCalls, len(runs))
 	for i, run := range runs {
 		run.Calls = slices.Clone(run.Calls)
@@ -71,12 +71,8 @@ func TestTraceFingerprintDeterminismAndSensitivity(t *testing.T) {
 		shuffled[i] = run
 	}
 	slices.Reverse(shuffled)
-	expRun := runs[0]
-	expRun.RunID = "exp-ignored"
-	expRun.Source = "experiment"
-	shuffled = append(shuffled, expRun)
 	if fp2 := TraceFingerprint(shuffled); fp2 != fp1 {
-		t.Fatalf("TraceFingerprint changed across ordering/experiment runs: %s vs %s", fp1, fp2)
+		t.Fatalf("TraceFingerprint changed across ordering: %s vs %s", fp1, fp2)
 	}
 
 	// Adding a new live call changes TraceFingerprint.

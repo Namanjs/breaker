@@ -34,12 +34,6 @@ func callContextFromHeaders(headers http.Header) CallContext {
 		Env:         headers.Get("X-Env"),
 		ExtraTraits: make(map[string]any),
 	}
-	if meta.TaskID == "" {
-		meta.TaskID = headers.Get("X-Ticket-Id")
-	}
-	if meta.RecordID == "" {
-		meta.RecordID = headers.Get("X-Order-Id")
-	}
 	if meta.AgentID == "" {
 		meta.AgentID = "finance-bot"
 	}
@@ -68,7 +62,6 @@ func (meta *CallContext) applyCredential(cred config.ClientCredential) {
 	meta.AgentID = cred.AgentID
 	// Strip privileged client-supplied trait headers so callers cannot self-elevate.
 	delete(meta.ExtraTraits, "account_tier")
-	delete(meta.ExtraTraits, flagsmith.ExperimentCohortTrait)
 	maps.Copy(meta.ExtraTraits, cred.TrustedTraits)
 	if cred.AccountTier != "" {
 		meta.ExtraTraits["account_tier"] = cred.AccountTier
@@ -86,10 +79,6 @@ func envAllowed(env string, allowed []string) bool {
 		}
 	}
 	return false
-}
-
-func (meta CallContext) inTransferExperiment() bool {
-	return meta.ExtraTraits[flagsmith.ExperimentCohortTrait] == flagsmith.ExperimentTransferCohort
 }
 
 type TraitResolver interface {

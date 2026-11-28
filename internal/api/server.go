@@ -15,7 +15,6 @@ import (
 
 	"github.com/Namanjs/breaker/internal/copilot"
 	"github.com/Namanjs/breaker/internal/db"
-	"github.com/Namanjs/breaker/internal/experiments"
 	"github.com/Namanjs/breaker/internal/flagsmith"
 	"github.com/Namanjs/breaker/internal/llm"
 	"github.com/Namanjs/breaker/internal/mcp"
@@ -29,11 +28,11 @@ type Server struct {
 	Edge             *flagsmith.EdgeClient
 	Management       *flagsmith.ManagementClient
 	Assistant        *copilot.RuleAssistant
-	Broker           *SSEBroker
-	Runner           *runner.Runner
-	ExperimentRunner *experiments.Runner
-	Gateway          http.Handler
-	Poller           interface{ SyncNow(context.Context) error }
+	Broker      *SSEBroker
+	Runner      *runner.Runner
+	Gateway     http.Handler
+	Poller      interface{ SyncNow(context.Context) error }
+	CORSOrigins []string
 
 	mutations sync.Mutex
 }
@@ -48,7 +47,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/flagsmith/state", s.state)
 	mux.HandleFunc("GET /api/traces", s.traces)
 	mux.HandleFunc("GET /api/records", s.records)
-	mux.HandleFunc("GET /api/orders", s.records)
 	mux.HandleFunc("GET /api/deployments", s.deployments)
 	mux.HandleFunc("GET /api/reviews", s.listReviews)
 	mux.HandleFunc("POST /api/reviews", s.createReview)
@@ -58,9 +56,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/dry-run", s.dryRun)
 	mux.HandleFunc("POST /api/policies/apply", s.apply)
 	mux.HandleFunc("POST /api/policies/{id}/revert", s.revert)
-	mux.HandleFunc("GET /api/experiments", s.experimentOverview)
-	mux.HandleFunc("POST /api/experiments/run", s.runExperiment)
-	mux.HandleFunc("POST /api/experiments/promote", s.promoteExperiment)
 	mux.HandleFunc("GET /api/demo/status", s.demoStatus)
 	mux.HandleFunc("POST /api/demo/run-batch", s.runBatch)
 	mux.HandleFunc("POST /api/demo/pause", s.controlBatch((*runner.Runner).Pause))
@@ -69,7 +64,7 @@ func (s *Server) Handler() http.Handler {
 		return r.Stop(), nil
 	}))
 	mux.HandleFunc("POST /api/demo/reset", s.reset)
-	return cors(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return s.cors(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, pattern := mux.Handler(r); pattern != "" {
 			mux.ServeHTTP(w, r)
 			return
@@ -510,10 +505,6 @@ func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "cannot decode deployment snapshot")
 		return
 	}
-	experimentChange := touchesExperiment(before)
-	if experimentChange && s.experimentIsRunning(w) {
-		return
-	}
 	if r.Context().Err() != nil {
 		return
 	}
@@ -533,9 +524,6 @@ func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.syncAndPublish(ctx, "policy_reverted", id, result)
-	if experimentChange {
-		s.publishExperimentUpdate(id)
-	}
 	deployment, err = s.Store.GetPolicyDeployment(ctx, id)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "policy reverted but could not load deployment")
@@ -619,17 +607,11 @@ func (s *Server) reset(w http.ResponseWriter, r *http.Request) {
 		s.Runner.Stop()
 	}
 
-	if s.ExperimentRunner != nil {
-		s.ExperimentRunner.Stop()
-	}
 	ctx := r.Context()
 	counts, err := seed.ResetDemo(ctx, s.Store)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "database reset failed")
 		return
-	}
-	if s.ExperimentRunner != nil {
-		s.ExperimentRunner.ResetStatus()
 	}
 	result := struct {
 		Database  seed.Counts                   `json:"database"`
@@ -693,11 +675,19 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-func cors(next http.Handler) http.Handler {
+func (s *Server) cors(next http.Handler) http.Handler {
+	allowed := make(map[string]struct{}, len(s.CORSOrigins))
+	for _, origin := range s.CORSOrigins {
+		if trimmed := strings.TrimSpace(origin); trimmed != "" {
+			allowed[trimmed] = struct{}{}
+		}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Add("Vary", "Origin")
-		switch origin := r.Header.Get("Origin"); {
-		case origin == "http://localhost:5173" || origin == "http://127.0.0.1:5173":
+		origin := r.Header.Get("Origin")
+		_, isAllowed := allowed[origin]
+		switch {
+		case origin != "" && isAllowed:
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, MCP-Protocol-Version, MCP-Session-Id, Last-Event-ID, X-Operator-Id")

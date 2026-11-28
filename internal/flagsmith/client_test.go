@@ -4,11 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,10 +34,10 @@ func TestFetchEnvironmentDocument(t *testing.T) {
 		t.Fatal("raw environment document was not preserved")
 	}
 	if doc.ID != 17 || doc.Project.ID != 23 || doc.APIKey != "fixture-environment-key" ||
-		doc.UpdatedAt != "2026-11-25T10:00:00Z" || len(doc.Project.Segments) != 4 || len(doc.FeatureStates) != 9 {
+		doc.UpdatedAt != "2026-11-25T10:00:00Z" || len(doc.Project.Segments) != 3 || len(doc.FeatureStates) != 8 {
 		t.Fatalf("incorrect environment document: %+v", doc.Summary())
 	}
-	if summary := doc.Summary(); len(summary.Overrides) != 2 || summary.Flags[infraTool].Enabled {
+	if summary := doc.Summary(); len(summary.Overrides) != 1 || !summary.Flags[infraTool].Enabled {
 		t.Fatalf("incorrect environment summary: %+v", summary)
 	}
 }
@@ -178,29 +176,6 @@ func TestNewOfflineClient(t *testing.T) {
 			}
 		}
 	})
-	t.Run("20 percent rollout", func(t *testing.T) {
-		matched := 0
-		for i := range 1000 {
-			id := fmt.Sprintf("breaker-rollout:ticket-%d", i)
-			result, err := EvaluateOffline(t.Context(), client, id, nil)
-			requireOK(t, err)
-			inRollout := slices.Contains(result.MatchedSegments, rolloutSegment)
-			if result.Flags[infraTool].Enabled != inRollout {
-				t.Fatalf("cancel flag disagrees with rollout membership for %q", id)
-			}
-			again, err := EvaluateOffline(t.Context(), client, id, nil)
-			requireOK(t, err)
-			if again.Flags[infraTool].Enabled != inRollout {
-				t.Fatalf("rollout membership changed for %q", id)
-			}
-			if inRollout {
-				matched++
-			}
-		}
-		if matched < 160 || matched > 240 {
-			t.Fatalf("expected about 200 out of 1000 identities in rollout, got %d", matched)
-		}
-	})
 	if _, err := NewOfflineClient([]byte(`{"api_key":"x","project":{},"feature_states":[null]}`)); err == nil {
 		t.Fatal("null SDK state should return an error")
 	}
@@ -234,13 +209,15 @@ func TestEnsureBaselineSchema(t *testing.T) {
 	writes := fake.writes
 	rules := fake.rules
 	fake.mu.Unlock()
-	if len(summary.Flags) != 9 || len(summary.Segments) != 4 || len(summary.Overrides) != 2 || writes == 0 {
+	if len(summary.Flags) != 8 || len(summary.Segments) != 3 || len(summary.Overrides) != 1 || writes == 0 {
 		t.Fatalf("incorrect baseline: %+v", summary)
+	}
+	if !summary.Flags[infraTool].Enabled {
+		t.Fatalf("expected %s to be enabled by default", infraTool)
 	}
 	for name, want := range map[string]testCondition{
 		vipSegment:      {"EQUAL", "account_tier", "vip"},
 		standardSegment: {"EQUAL", "account_tier", "standard"},
-		rolloutSegment:  {"PERCENTAGE_SPLIT", "", "20"},
 		"prod_env":      {"EQUAL", "env", "prod"},
 	} {
 		if rules[name] != want {
@@ -253,40 +230,6 @@ func TestEnsureBaselineSchema(t *testing.T) {
 	defer fake.mu.Unlock()
 	if second.UpdatedAt != summary.UpdatedAt || fake.writes != writes {
 		t.Fatalf("second setup wrote to Management API: before %d, after %d", writes, fake.writes)
-	}
-}
-
-func TestExperimentToggleKeepsAllocations(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		versioned bool
-	}{{"versioned", true}, {"legacy", false}} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, client := newManagementFixture(t, tc.versioned)
-			baseline, err := client.EnsureBaselineSchema(t.Context())
-			requireOK(t, err)
-			if !baselineExperimentSplit(baseline.ExperimentVariants) {
-				t.Fatalf("baseline split: %+v", baseline.ExperimentVariants)
-			}
-			off, err := client.ApplyOps(t.Context(), []PolicyOp{{Type: SetEnvironmentDefault, FeatureName: ExperimentTransferFlag}})
-			requireOK(t, err)
-			if !off.Synced || off.Summary.Flags[ExperimentTransferFlag].Enabled ||
-				!reflect.DeepEqual(off.Summary.ExperimentVariants, baseline.ExperimentVariants) ||
-				len(off.BeforeOps) != 1 || !off.BeforeOps[0].Enabled {
-				t.Fatalf("toggle off or snapshot lost the experiment configuration: %+v", off)
-			}
-			on, err := client.RevertOps(t.Context(), off.BeforeOps)
-			requireOK(t, err)
-			if !on.Synced || !on.Summary.Flags[ExperimentTransferFlag].Enabled ||
-				!reflect.DeepEqual(on.Summary.ExperimentVariants, baseline.ExperimentVariants) {
-				t.Fatalf("toggle on lost the experiment configuration: %+v", on)
-			}
-			second, err := client.EnsureBaselineSchema(t.Context())
-			requireOK(t, err)
-			if second.UpdatedAt != on.Summary.UpdatedAt {
-				t.Fatal("setup rewrote the already configured experiment")
-			}
-		})
 	}
 }
 
@@ -331,10 +274,11 @@ func testUpsertAndRemoveSegmentOverride(t *testing.T, versioned bool) {
 
 	// Simulate overrides created out of band before another setup.
 	requireOK(t, client.upsertSegmentOverride(ctx, 17, killSwitchID, segmentID, 0, false, nil))
+	requireOK(t, client.upsertSegmentOverride(ctx, 17, fake.featureID(infraTool), segmentID, 0, true, nil))
 	requireOK(t, client.upsertSegmentOverride(ctx, 17, featureID, segmentID, 1, true, &value))
 	summary, err := client.EnsureBaselineSchema(ctx)
 	requireOK(t, err)
-	if len(summary.Overrides) != 2 {
+	if len(summary.Overrides) != 1 {
 		t.Fatalf("baseline did not remove unwanted overrides: %+v", summary.Overrides)
 	}
 }
@@ -348,8 +292,8 @@ func TestVerifyLive(t *testing.T) {
 	policy, err := report.OfflineEvaluation.Flags[transferPolicy].ToolPolicy()
 	requireOK(t, err)
 	if report.ProjectID != 23 || report.EnvironmentID != 17 || report.EnvironmentAPIKey != "fixture-environment-key" ||
-		report.FlagCount != 9 || report.SegmentCount != 4 || report.ManagementFeatureCount != 9 ||
-		report.ManagementSegmentCount != 4 || policy.MaxAmount == nil || *policy.MaxAmount != 250 ||
+		report.FlagCount != 8 || report.SegmentCount != 3 || report.ManagementFeatureCount != 8 ||
+		report.ManagementSegmentCount != 3 || policy.MaxAmount == nil || *policy.MaxAmount != 250 ||
 		!slices.Contains(report.OfflineEvaluation.MatchedSegments, vipSegment) || !report.EdgeEvaluation.Flags[transferTool].Enabled {
 		t.Fatalf("unexpected report: %+v", report)
 	}
@@ -505,15 +449,6 @@ func (f *managementFixture) environmentDocument() EnvironmentDocument {
 				f.t.Error(err)
 			}
 		}
-		for _, allocation := range state.Allocations {
-			for _, option := range f.options[state.Feature] {
-				if option.ID == allocation.OptionID {
-					edgeState.MultivariateValues = append(edgeState.MultivariateValues, multivariateValue{
-						ID: allocation.ID, Option: &multivariateOption{ID: option.ID, Value: option.Value}, Percentage: allocation.Percentage,
-					})
-				}
-			}
-		}
 		if state.FeatureSegment == 0 {
 			doc.FeatureStates = append(doc.FeatureStates, edgeState)
 			continue
@@ -543,17 +478,6 @@ func (f *managementFixture) serveFeatures(w http.ResponseWriter, r *http.Request
 	}
 	f.read(r, &body)
 	expectedType := "STANDARD"
-	if body.Name == ExperimentTransferFlag {
-		expectedType = "MULTIVARIATE"
-		if body.InitialValue == nil || *body.InitialValue != experimentControl || len(body.Options) != 2 {
-			f.t.Error("experiment create must supply the baseline policy and both options")
-		}
-		for _, option := range body.Options {
-			if option.Type != "unicode" || option.DefaultPercentage != 33 {
-				f.t.Errorf("invalid experiment option: %+v", option)
-			}
-		}
-	}
 	if r.Method != http.MethodPost || body.Name == "" || body.Type != expectedType || body.DefaultEnabled == nil || *body.DefaultEnabled {
 		f.t.Errorf("invalid feature create: %+v", body)
 	}

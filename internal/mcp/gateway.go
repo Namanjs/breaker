@@ -34,7 +34,6 @@ type Event struct {
 	DeploymentID      int64                  `json:"deployment_id,omitempty"`
 	Type              string                 `json:"type"`
 	Run               *db.AgentRun           `json:"run,omitempty"`
-	ExperimentStatus  any                    `json:"experiment_status,omitempty"`
 	BatchStatus       any                    `json:"batch_status,omitempty"`
 	ActiveTools       []string               `json:"active_tools,omitempty"`
 	ToolCall          *db.ToolCall           `json:"tool_call,omitempty"`
@@ -493,22 +492,9 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 		}
 	}
 	id := recordID(meta, args)
-	cohort := traits[flagsmith.ExperimentCohortTrait] == flagsmith.ExperimentTransferCohort || meta.inTransferExperiment()
-	experimentRecord := strings.HasPrefix(id, "EXP-")
-	experiment := cohort || experimentRecord
-	source := "live"
-	if experiment {
-		source = "experiment"
-	}
 	identifier := flagsmith.ScopedIdentity(meta.AgentID, meta.TaskID, meta.RunID)
-	if cohort && experimentRecord {
-		identifier = flagsmith.ExperimentIdentity(id)
-	}
-	if id != "" && cohort != experimentRecord && resolveErr == nil {
-		resolveErr = errors.New("the record is outside this run's traffic source")
-	}
 
-	run := db.AgentRun{Source: source, RunID: meta.RunID, AgentID: meta.AgentID, Env: env, TaskID: meta.TaskID, RecordID: id, Tier: tier}
+	run := db.AgentRun{Source: "live", RunID: meta.RunID, AgentID: meta.AgentID, Env: env, TaskID: meta.TaskID, RecordID: id, Tier: tier}
 	call := db.ToolCall{
 		ToolName: req.Params.Name, ArgumentsJSON: rawArgs, ResolvedTraitsJSON: rawTraits,
 		DependencyKind: meta.DependencyKind, DependsOnStep: meta.DependsOnStep,
@@ -524,16 +510,9 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 		g.mu.Lock()
 		hidden, summary, offline := g.hidden[call.ToolName], g.summary, g.offline
 		g.mu.Unlock()
-		if eval != nil && len(eval.MatchedSegments) == 0 {
-			requiresVIPCheck := experiment && call.ToolName == "transfer_funds" && eval.Flags[flagsmith.ExperimentTransferFlag].Enabled
-			if offline != nil {
-				if local, err := flagsmith.EvaluateOffline(ctx, offline, identifier, traits); err == nil {
-					eval.MatchedSegments = local.MatchedSegments
-				} else if requiresVIPCheck {
-					resolveErr = err
-				}
-			} else if requiresVIPCheck {
-				resolveErr = errors.New("unable to resolve protected experiment segments")
+		if eval != nil && len(eval.MatchedSegments) == 0 && offline != nil {
+			if local, err := flagsmith.EvaluateOffline(ctx, offline, identifier, traits); err == nil {
+				eval.MatchedSegments = local.MatchedSegments
 			}
 		}
 		// Admission decision happens here; once result == nil, forward executes to completion.
@@ -558,18 +537,13 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 	if err != nil {
 		return nil, fmt.Errorf("record MCP tool call: %w", err)
 	}
-	if !experiment {
-		g.emit(Event{Type: "tool_call", ToolCall: &call})
-	}
+	g.emit(Event{Type: "tool_call", ToolCall: &call})
 	return result, toolErr
 }
 
 func applyPolicy(call *db.ToolCall, eval *flagsmith.EvalResult, evalErr error, hidden bool, count int, args, traits map[string]any, summary *flagsmith.EnvironmentSummary) *sdk.CallToolResult {
 	policy := flagsmith.EvaluateToolPolicy(call.ToolName, eval, evalErr, hidden, count, args, traits, summary)
 	call.Decision = policy.Decision
-	if policy.ExperimentVariant != "" {
-		call.ExperimentVariant = &policy.ExperimentVariant
-	}
 	if policy.Flag != "" {
 		// Policy snapshots come from parsed JSON or static values.
 		raw, _ := json.Marshal(policy.Snapshot)

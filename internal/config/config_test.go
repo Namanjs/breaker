@@ -12,7 +12,8 @@ func clearConfigEnv(t *testing.T) {
 	for _, name := range []string{
 		"DATABASE_URL", "PORT", "FLAGSMITH_SERVER_KEY", "FLAGSMITH_ORG_API_KEY",
 		"FLAGSMITH_EDGE_URL", "FLAGSMITH_API_URL", "UPSTREAM_CMD", "UPSTREAMS",
-		"BREAKER_CLIENT_TOKENS", "GEMINI_API_KEY",
+		"BREAKER_CLIENT_TOKENS", "BREAKER_OPERATOR_TOKENS", "BREAKER_DEMO_CLIENT_TOKEN",
+		"BREAKER_PROTECTED_TOOLS", "CORS_ORIGINS", "GEMINI_API_KEY",
 		"LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL",
 		"COPILOT_LLM_BASE_URL", "COPILOT_LLM_API_KEY", "COPILOT_LLM_MODEL",
 		"SUPPORT_LLM_BASE_URL", "SUPPORT_LLM_API_KEY", "SUPPORT_LLM_MODEL",
@@ -194,6 +195,68 @@ func TestLoadRejectsInvalidClientTokens(t *testing.T) {
 			t.Setenv("BREAKER_CLIENT_TOKENS", tc.raw)
 			if _, err := Load(); err == nil {
 				t.Fatalf("Load() accepted invalid BREAKER_CLIENT_TOKENS (%s)", tc.name)
+			}
+		})
+	}
+}
+
+func TestLoadOperatorTokensAndWave2Fields(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("BREAKER_OPERATOR_TOKENS", `[{"token":" op-tok-1 ","operator_id":" alice@ops "},{"token":"op-tok-2","operator_id":"bob@ops"}]`)
+	t.Setenv("BREAKER_DEMO_CLIENT_TOKEN", "  demo-tok-123  ")
+	t.Setenv("BREAKER_PROTECTED_TOOLS", " transfer_funds, , modify_infra , transfer_funds ")
+	t.Setenv("CORS_ORIGINS", " http://localhost:5173 , http://127.0.0.1:5173, , http://localhost:5173 ")
+
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOps := []OperatorCredential{
+		{Token: "op-tok-1", OperatorID: "alice@ops"},
+		{Token: "op-tok-2", OperatorID: "bob@ops"},
+	}
+	if !reflect.DeepEqual(got.OperatorTokens, wantOps) {
+		t.Fatalf("OperatorTokens = %+v, want %+v", got.OperatorTokens, wantOps)
+	}
+	if got.DemoClientToken != "demo-tok-123" {
+		t.Fatalf("DemoClientToken = %q, want %q", got.DemoClientToken, "demo-tok-123")
+	}
+	wantTools := []string{"transfer_funds", "modify_infra"}
+	if !reflect.DeepEqual(got.ProtectedTools, wantTools) {
+		t.Fatalf("ProtectedTools = %+v, want %+v", got.ProtectedTools, wantTools)
+	}
+	wantOrigins := []string{"http://localhost:5173", "http://127.0.0.1:5173"}
+	if !reflect.DeepEqual(got.CORSOrigins, wantOrigins) {
+		t.Fatalf("CORSOrigins = %+v, want %+v", got.CORSOrigins, wantOrigins)
+	}
+
+	clearConfigEnv(t)
+	t.Setenv("BREAKER_PROTECTED_TOOLS", " , , ")
+	t.Setenv("CORS_ORIGINS", " , ")
+	emptyLists, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyLists.ProtectedTools != nil || emptyLists.CORSOrigins != nil {
+		t.Fatalf("expected nil for empty comma lists, got ProtectedTools=%v CORSOrigins=%v", emptyLists.ProtectedTools, emptyLists.CORSOrigins)
+	}
+}
+
+func TestLoadRejectsInvalidOperatorTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"invalid json", `[`},
+		{"empty token", `[{"token":" ","operator_id":"alice@ops"}]`},
+		{"duplicate token", `[{"token":"same","operator_id":"a"},{"token":"same","operator_id":"b"}]`},
+		{"empty operator_id", `[{"token":"tok","operator_id":" "}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearConfigEnv(t)
+			t.Setenv("BREAKER_OPERATOR_TOKENS", tc.raw)
+			if _, err := Load(); err == nil {
+				t.Fatalf("Load() accepted invalid BREAKER_OPERATOR_TOKENS (%s)", tc.name)
 			}
 		})
 	}

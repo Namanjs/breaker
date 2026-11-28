@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
-	"slices"
 	"time"
 )
 
@@ -130,14 +128,6 @@ func (m *ManagementClient) applyOps(ctx context.Context, doc *EnvironmentDocumen
 		}
 		switch op.Type {
 		case SetEnvironmentDefault:
-			if op.FeatureName == ExperimentTransferFlag && value == nil {
-				state, _ := (policyTarget{feature: ExperimentTransferFlag}).state(doc)
-				current, ok := state.Value.(string)
-				if !ok {
-					return result, fmt.Errorf("%s has no string default policy", ExperimentTransferFlag)
-				}
-				value = &current
-			}
 			_, err = m.EnsureFeature(ctx, doc.Project.ID, doc.APIKey, op.FeatureName, op.Enabled, value)
 		case UpsertSegmentOverride, RemoveSegmentOverride:
 			featureID := doc.FeatureStates[findFeatureState(doc.FeatureStates, op.FeatureName)].Feature.ID
@@ -155,23 +145,8 @@ func (m *ManagementClient) applyOps(ctx context.Context, doc *EnvironmentDocumen
 		expected[policyTarget{op.FeatureName, op.SegmentName}] = expectedState{op, value}
 	}
 
-	initial := doc
 	_, latest, err := m.edge.waitForDocument(ctx, 8*time.Second, func(doc *EnvironmentDocument) bool {
 		for target, want := range expected {
-			if target.feature == ExperimentTransferFlag && target.segment == "" {
-				beforeState, _ := target.state(initial)
-				afterState, _ := target.state(doc)
-				if len(beforeState.MultivariateValues) != len(afterState.MultivariateValues) {
-					return false
-				}
-				for _, want := range beforeState.MultivariateValues {
-					if !slices.ContainsFunc(afterState.MultivariateValues, func(actual multivariateValue) bool {
-						return want.Percentage == actual.Percentage && reflect.DeepEqual(want.Option, actual.Option)
-					}) {
-						return false
-					}
-				}
-			}
 			state, exists := target.state(doc)
 			if want.op.Type == RemoveSegmentOverride {
 				if exists {

@@ -384,7 +384,7 @@ func mockEdge(t *testing.T) (*flagsmith.EdgeClient, func(), *atomic.Int64) {
 	on, err := flagsmith.PatchEnvironmentDocument(fixture, []flagsmith.PolicyOp{{
 		Type: flagsmith.UpsertSegmentOverride, FeatureName: "policy_transfer_funds", SegmentName: "standard_accounts",
 		Enabled: true, Priority: 1, RemoteConfig: json.RawMessage(`{"max_amount":50,"fallback_message":"Send standard transfers to finance-ops."}`),
-	}, {Type: flagsmith.SetEnvironmentDefault, FeatureName: "tool_modify_infra", Enabled: true}})
+	}})
 	requireOK(t, err)
 	off, err := flagsmith.PatchEnvironmentDocument(on, []flagsmith.PolicyOp{{
 		Type: flagsmith.SetEnvironmentDefault, FeatureName: "tool_transfer_funds", Enabled: false,

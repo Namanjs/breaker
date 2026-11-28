@@ -8,12 +8,11 @@ import (
 )
 
 type ToolDecision struct {
-	Decision          string
-	Flag              string
-	Snapshot          any
-	Reason            string
-	BlockResponse     map[string]any
-	ExperimentVariant string `json:"experiment_variant,omitempty"`
+	Decision      string
+	Flag          string
+	Snapshot      any
+	Reason        string
+	BlockResponse map[string]any
 }
 
 func EvaluateToolPolicy(tool string, eval *EvalResult, evalErr error, hidden bool, count int, args, traits map[string]any, summary *EnvironmentSummary) ToolDecision {
@@ -38,45 +37,27 @@ func EvaluateToolPolicy(tool string, eval *EvalResult, evalErr error, hidden boo
 	if hasKill {
 		result.setPolicy(killFlag, kill)
 	}
-	// The kill switch wins first. A matched VIP override wins over any
-	// experiment, which in turn wins over the ordinary resolved tool policy.
+	// The kill switch wins first. A matched VIP override wins over the
+	// ordinary resolved tool policy.
 	policyFlag := "policy_" + tool
 	flag := flags[policyFlag]
-	var experimentCap *int
 	var policy ToolPolicyConfig
 	var snapshot any
 	var matches []string
 	if eval != nil {
 		matches = eval.MatchedSegments
 	}
-	vip := protectedVIPOverride(summary, policyFlag, matches)
-	if experiment := flags[ExperimentTransferFlag]; tool == "transfer_funds" &&
-		traits[ExperimentCohortTrait] == ExperimentTransferCohort && experiment.Enabled {
-		variant, err := experiment.ExperimentPolicy()
-		switch {
-		case err != nil && vip == nil:
-			return result.invalid(ExperimentTransferFlag, experiment)
-		case err == nil:
-			result.ExperimentVariant = variant.VariantName
-			if vip == nil {
-				policyFlag, flag = ExperimentTransferFlag, experiment
-				policy, snapshot, experimentCap = variant.ToolPolicyConfig, variant, variant.MaxActionsPerRun
-			}
-		}
-	}
-	if vip != nil {
+	if vip := protectedVIPOverride(summary, policyFlag, matches); vip != nil {
 		flag = vip.FlagEval
 	}
 
 	if flag.Enabled {
-		if snapshot == nil {
-			var err error
-			policy, err = flag.ToolPolicy()
-			if err != nil {
-				return result.invalid(policyFlag, flag)
-			}
-			snapshot = policy
+		var err error
+		policy, err = flag.ToolPolicy()
+		if err != nil {
+			return result.invalid(policyFlag, flag)
 		}
+		snapshot = policy
 		result.setPolicy(policyFlag, snapshot)
 		env, _ := traits["env"].(string)
 		env = strings.ToLower(strings.TrimSpace(env))
@@ -94,11 +75,10 @@ func EvaluateToolPolicy(tool string, eval *EvalResult, evalErr error, hidden boo
 		}
 	}
 
-	// Apply the stricter positive action cap after the selected tool policy.
+	// Apply the positive action cap after the selected tool policy.
 	const capFlag = "agent_guardrails"
 	if tool != "send_message" {
 		limit := 0
-		limitFlag := capFlag
 		if guard := flags[capFlag]; guard.Enabled {
 			config, err := guard.AgentGuardrails()
 			if err != nil {
@@ -109,16 +89,11 @@ func EvaluateToolPolicy(tool string, eval *EvalResult, evalErr error, hidden boo
 				result.setPolicy(capFlag, config)
 			}
 		}
-		if experimentCap != nil && *experimentCap > 0 && (limit == 0 || *experimentCap < limit) {
-			limit, limitFlag = *experimentCap, ExperimentTransferFlag
-		}
 		if limit > 0 && count >= limit {
-			if limitFlag == capFlag {
-				result.setPolicy(capFlag, AgentGuardrailsConfig{MaxActionsPerRun: limit})
-			}
+			result.setPolicy(capFlag, AgentGuardrailsConfig{MaxActionsPerRun: limit})
 			message := "The run reached its action limit. Send a final message or escalate."
 			return result.block("BLOCKED_RATE_LIMIT", message, map[string]any{
-				"message": message, "flag": limitFlag, "max_actions_per_run": limit,
+				"message": message, "flag": capFlag, "max_actions_per_run": limit,
 			})
 		}
 	}
@@ -152,12 +127,6 @@ func (d ToolDecision) block(decision, reason string, body map[string]any) ToolDe
 	body["blocked"], body["decision"] = true, decision
 	d.BlockResponse = body
 	return d
-}
-
-// ExperimentIdentity keeps cohort assignment stable across executions of the same account.
-func ExperimentIdentity(recordID string) string {
-	// This prefix gives the fixed workload an even split in the fixture and demo environment.
-	return "exp-cohort-354-" + recordID
 }
 
 func ScopedIdentity(agentID, taskID, runID string) string {

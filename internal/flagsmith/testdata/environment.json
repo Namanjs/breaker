@@ -35,20 +35,6 @@
         "feature_states": []
       },
       {
-        "id": 33,
-        "name": "rollout_20_pct",
-        "rules": [{"type": "ALL", "rules": [{"type": "ANY", "conditions": [
-          {"operator": "PERCENTAGE_SPLIT", "property_": "", "value": "20"}
-        ]}]}],
-        "feature_states": [{
-          "django_id": 204,
-          "enabled": true,
-          "feature": {"id": 104, "name": "tool_modify_infra", "type": "STANDARD"},
-          "feature_segment": {"priority": 0},
-          "feature_state_value": null
-        }]
-      },
-      {
         "id": 34,
         "name": "prod_env",
         "rules": [
@@ -86,7 +72,7 @@
       "feature": {"id": 106, "name": "agent_guardrails", "type": "STANDARD"},
       "feature_state_value": "{\"max_actions_per_run\":6}"
     },
-    {"django_id": 104, "enabled": false, "feature": {"id": 104, "name": "tool_modify_infra", "type": "STANDARD"}, "feature_state_value": null},
+    {"django_id": 104, "enabled": true, "feature": {"id": 104, "name": "tool_modify_infra", "type": "STANDARD"}, "feature_state_value": null},
     {
       "django_id": 105,
       "enabled": true,
@@ -104,16 +90,6 @@
       "enabled": false,
       "feature": {"id": 108, "name": "policy_auto_approve", "type": "STANDARD"},
       "feature_state_value": null
-    },
-    {
-      "django_id": 109,
-      "enabled": true,
-      "feature": {"id": 109, "name": "experiment_transfer_policy", "type": "MULTIVARIATE"},
-      "feature_state_value": "{\"variant_name\":\"control\",\"max_amount\":500,\"fallback_message\":\"Transfer exceeds $500 control cap. Escalate to finance-ops.\"}",
-      "multivariate_feature_state_values": [
-        {"id": 1001, "multivariate_feature_option": {"id": 201, "value": "{\"variant_name\":\"strict\",\"max_amount\":50,\"fallback_message\":\"Strict experiment policy: transfers over $50 require human finance review.\"}"}, "percentage_allocation": 33},
-        {"id": 1002, "multivariate_feature_option": {"id": 202, "value": "{\"variant_name\":\"balanced\",\"max_amount\":150,\"max_actions_per_run\":3,\"fallback_message\":\"Balanced experiment policy: transfers over $150 require finance review.\"}"}, "percentage_allocation": 33}
-      ]
     }
   ],
   "identity_overrides": []

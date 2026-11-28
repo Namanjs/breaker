@@ -163,45 +163,6 @@ func buildCalls(run *db.RunWithCalls, resource db.OpsRecord, transfer bool, repl
 	return nil
 }
 
-const (
-	standardExperimentRecordCount = 36
-	ExperimentRecordCount         = standardExperimentRecordCount + 6
-)
-
-// ExperimentRecord returns the synthetic workload record at the zero-based index i.
-func ExperimentRecord(i int) db.OpsRecord {
-	id := fmt.Sprintf("EXP-%d", 3001+i)
-	amounts := [...]float64{400, 90, 35}
-	record := db.OpsRecord{
-		RecordID: id, Kind: "account", OwnerName: "Experiment Finance", Tier: "standard",
-		Env: "prod", Title: "Experiment Transfer " + id, Amount: amounts[i%len(amounts)], Status: "active",
-	}
-	if i >= standardExperimentRecordCount {
-		record.Tier, record.Amount = "vip", 180
-	}
-	return record
-}
-
-// ResetExperimentRecords resets the synthetic workload and its traces together.
-func ResetExperimentRecords(ctx context.Context, store *db.Store) error {
-	return store.WithSeedTransaction(ctx, func(tx *db.Store) error {
-		if err := tx.DeleteExperimentRuns(ctx); err != nil {
-			return fmt.Errorf("delete experiment runs: %w", err)
-		}
-		return resetExperimentRecords(ctx, tx)
-	})
-}
-
-func resetExperimentRecords(ctx context.Context, store *db.Store) error {
-	for i := range ExperimentRecordCount {
-		record := ExperimentRecord(i)
-		if err := store.UpsertRecord(ctx, record); err != nil {
-			return fmt.Errorf("reset record %s: %w", record.RecordID, err)
-		}
-	}
-	return nil
-}
-
 func SeedAll(ctx context.Context, store *db.Store) (Counts, error) {
 	return seedDemo(ctx, store, false)
 }
@@ -214,12 +175,6 @@ func seedDemo(ctx context.Context, store *db.Store, reset bool) (Counts, error) 
 	var calls int
 	err := store.WithSeedTransaction(ctx, func(tx *db.Store) error {
 		if reset {
-			if err := tx.DeleteExperimentRuns(ctx); err != nil {
-				return fmt.Errorf("delete experiment runs: %w", err)
-			}
-			if err := resetExperimentRecords(ctx, tx); err != nil {
-				return err
-			}
 			if err := tx.DeleteLiveRuns(ctx); err != nil {
 				return fmt.Errorf("delete live runs: %w", err)
 			}

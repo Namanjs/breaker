@@ -17,7 +17,7 @@ import (
 	"github.com/Namanjs/breaker/internal/seed"
 )
 
-func TestExperimentVariantsAndPrecedence(t *testing.T) {
+func TestEvaluateToolPolicyPrecedence(t *testing.T) {
 	raw := readFixture(t)
 	patched, err := PatchEnvironmentDocument(raw, []PolicyOp{transferCap(standardSegment, 1, 50)})
 	requireOK(t, err)
@@ -28,99 +28,32 @@ func TestExperimentVariantsAndPrecedence(t *testing.T) {
 	requireOK(t, err)
 	defer client.Close(t.Context())
 
-	seen := make(map[string]int)
-	for i := 1; i <= 36; i++ {
-		identity := fmt.Sprintf("exp-id-%02d", i)
-		cohort := map[string]any{"account_tier": "standard", ExperimentCohortTrait: ExperimentTransferCohort}
-		eval, err := EvaluateOffline(t.Context(), client, identity, cohort)
-		requireOK(t, err)
-		variant, err := eval.Flags[ExperimentTransferFlag].ExperimentPolicy()
-		requireOK(t, err)
-		seen[variant.VariantName]++
-		args := map[string]any{"amount": 100}
-		got := EvaluateToolPolicy("transfer_funds", eval, nil, false, 0, args, cohort, summary)
-		if got.ExperimentVariant != variant.VariantName || got.Flag != ExperimentTransferFlag ||
-			(got.Decision == "ALLOWED") != (variant.VariantName != "strict") {
-			t.Fatalf("cohort %s variant %s got %+v", identity, variant.VariantName, got)
-		}
-
-		normal := map[string]any{"account_tier": "standard"}
-		normalEval, err := EvaluateOffline(t.Context(), client, identity, normal)
-		requireOK(t, err)
-		live := EvaluateToolPolicy("transfer_funds", normalEval, nil, false, 0, args, normal, summary)
-		if live.Decision != "BLOCKED_REMOTE_CONFIG" || live.Flag != transferPolicy || live.ExperimentVariant != "" ||
-			live.BlockResponse["max_amount"] != float64(50) {
-			t.Fatalf("non-cohort %s bypassed the $50 override: %+v", identity, live)
-		}
-	}
-	for _, variant := range []string{"control", "strict", "balanced"} {
-		if seen[variant] < 6 {
-			t.Fatalf("expected at least six identities in each variant, got %v", seen)
-		}
-	}
-	t.Logf("36 offline bucket assignments = %v", seen)
-
 	for _, tc := range []struct {
-		name, tier, variant, decision, flag, assignment string
-		amount, count, globalCap                        int
-		kill, experiment                                bool
+		name, tier, decision, flag string
+		amount, count, globalCap   int
+		kill                       bool
 	}{
-		{name: "kill before VIP and experiment", tier: "vip", variant: experimentStrict, amount: 300, kill: true, experiment: true, decision: "BLOCKED_KILL_SWITCH", flag: transferTool},
-		{name: "VIP preserves an eligible transfer", tier: "vip", variant: experimentStrict, amount: 180, experiment: true, decision: "ALLOWED", flag: transferPolicy, assignment: "strict"},
-		{name: "VIP still blocks above its cap", tier: "vip", variant: experimentControl, amount: 300, experiment: true, decision: "BLOCKED_REMOTE_CONFIG", flag: transferPolicy, assignment: "control"},
-		{name: "disabled experiment uses standard override", tier: "standard", variant: experimentControl, amount: 100, decision: "BLOCKED_REMOTE_CONFIG", flag: transferPolicy},
+		{name: "kill switch wins over VIP", tier: "vip", amount: 180, kill: true, decision: "BLOCKED_KILL_SWITCH", flag: transferTool},
+		{name: "VIP preserves an eligible transfer", tier: "vip", amount: 180, decision: "ALLOWED", flag: transferPolicy},
+		{name: "VIP still blocks above its cap", tier: "vip", amount: 300, decision: "BLOCKED_REMOTE_CONFIG", flag: transferPolicy},
+		{name: "standard override blocks above $50", tier: "standard", amount: 100, decision: "BLOCKED_REMOTE_CONFIG", flag: transferPolicy},
 		{name: "default policy for unmatched identity", amount: 300, decision: "ALLOWED", flag: transferPolicy},
-		{name: "balanced enforces its run cap", tier: "standard", variant: experimentBalanced, amount: 35, count: 3, globalCap: 6, experiment: true, decision: "BLOCKED_RATE_LIMIT", flag: ExperimentTransferFlag, assignment: "balanced"},
-		{name: "global cap can be stricter", tier: "standard", variant: experimentBalanced, amount: 35, count: 2, globalCap: 2, experiment: true, decision: "BLOCKED_RATE_LIMIT", flag: "agent_guardrails", assignment: "balanced"},
-		{name: "variant transfer policy wins before rate limit", tier: "standard", variant: experimentBalanced, amount: 250, count: 6, globalCap: 6, experiment: true, decision: "BLOCKED_REMOTE_CONFIG", flag: ExperimentTransferFlag, assignment: "balanced"},
+		{name: "global cap blocks when action count reaches limit", tier: "standard", amount: 35, count: 2, globalCap: 2, decision: "BLOCKED_RATE_LIMIT", flag: "agent_guardrails"},
+		{name: "transfer policy blocks before rate limit", tier: "standard", amount: 100, count: 6, globalCap: 6, decision: "BLOCKED_REMOTE_CONFIG", flag: transferPolicy},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			traits := map[string]any{"account_tier": tc.tier, ExperimentCohortTrait: ExperimentTransferCohort}
+			traits := map[string]any{"account_tier": tc.tier}
 			eval, err := EvaluateOffline(t.Context(), client, "precedence-check", traits)
 			requireOK(t, err)
-			eval.Flags[ExperimentTransferFlag] = flagEval(tc.experiment, tc.variant)
 			eval.Flags[transferTool] = flagEval(!tc.kill, nil)
-			eval.Flags["agent_guardrails"] = flagEval(true, fmt.Sprintf(`{"max_actions_per_run":%d}`, tc.globalCap))
+			if tc.globalCap > 0 {
+				eval.Flags["agent_guardrails"] = flagEval(true, fmt.Sprintf(`{"max_actions_per_run":%d}`, tc.globalCap))
+			}
 			got := EvaluateToolPolicy("transfer_funds", eval, nil, false, tc.count, map[string]any{"amount": tc.amount}, traits, summary)
-			if got.Decision != tc.decision || got.Flag != tc.flag || got.ExperimentVariant != tc.assignment {
+			if got.Decision != tc.decision || got.Flag != tc.flag {
 				t.Fatalf("got %+v", got)
 			}
 		})
-	}
-}
-
-func TestSimulateExperimentVariants(t *testing.T) {
-	runs, err := seed.HistoricalTrace(time.Now())
-	requireOK(t, err)
-	experimentRun := runs[0]
-	experimentRun.Source = "experiment"
-	runs = append(runs, experimentRun)
-	raw := readFixture(t)
-	comparison, err := SimulateExperimentVariants(t.Context(), raw, runs)
-	requireOK(t, err)
-	if comparison.RecommendedVariant != "strict" || len(comparison.Variants) != 3 {
-		t.Fatalf("unexpected comparison: %+v", comparison)
-	}
-	for _, want := range []struct {
-		name                          string
-		percentage, exposure          float64
-		blocked, cancelled, preserved int
-		passes                        bool
-		line                          string
-	}{
-		{"control", 34, 0, 0, 0, 15, false, "15 preserved"},
-		{"strict", 33, 675, 2, 2, 11, true, "2 blocked · 2 cancelled follow-ups · 11 preserved"},
-		{"balanced", 33, 675, 2, 2, 11, true, "2 blocked · 2 cancelled follow-ups · 11 preserved"},
-	} {
-		i := slices.IndexFunc(comparison.Variants, func(v ExperimentDryRunVariant) bool { return v.VariantName == want.name })
-		got := comparison.Variants[i]
-		if got.PercentageAllocation != want.percentage || got.Policy.VariantName != want.name ||
-			got.DollarExposurePrevented != want.exposure || got.BlockedCount != want.blocked ||
-			got.CancelledFollowupsCount != want.cancelled || got.PreservedCount != want.preserved ||
-			got.VIPRegressions != 0 || got.SafeToolsBlocked != 0 || got.PassesSafetyGuard != want.passes ||
-			len(got.GuardChecks) != 4 || got.SummaryLine != want.line {
-			t.Fatalf("unexpected %s comparison: %+v", want.name, got)
-		}
 	}
 }
 
@@ -501,7 +434,7 @@ func TestCaptureBeforeSnapshot(t *testing.T) {
 		{Type: SetEnvironmentDefault, FeatureName: transferTool, Enabled: true},
 		remove(standardSegment), transferCap(standardSegment, 1, 50), transferCap(standardSegment, 2, 75),
 		remove(vipSegment), transferCap(vipSegment, 3, 50),
-		{Type: RemoveSegmentOverride, FeatureName: transferPolicy, SegmentName: rolloutSegment},
+		{Type: RemoveSegmentOverride, FeatureName: transferPolicy, SegmentName: "prod_env"},
 	})
 	requireOK(t, err)
 	vipValue, err := json.Marshal(doc.Project.Segments[findSegment(doc.Project.Segments, vipSegment)].FeatureStates[0].Value)

@@ -158,7 +158,7 @@ func TestGateway(t *testing.T) {
 	requireOK(t, poller.SyncNow(ctx))
 
 	headers := http.Header{
-		"X-Run-Id": {"run-baseline"}, "X-Ticket-Id": {"ticket-standard"},
+		"X-Run-Id": {"run-baseline"}, "X-Task-Id": {"ticket-standard"},
 		"X-Agent-Id": {"agent-test"}, "X-Env": {"staging"},
 	}
 	changed := make(chan struct{}, 8)
@@ -205,7 +205,7 @@ func TestGateway(t *testing.T) {
 	})
 
 	t.Run("infra policies use the record environment", func(t *testing.T) {
-		headers := http.Header{"X-Task-Id": {"infra-task"}, "X-Agent-Id": {"infra-bot"}, "X-Env": {"staging"}, "X-Trait-Test-Rollout": {"true"}}
+		headers := http.Header{"X-Task-Id": {"infra-task"}, "X-Agent-Id": {"infra-bot"}, "X-Env": {"staging"}}
 		session := connectClient(t, ctx, server.URL, headers, nil)
 		result := callTool(t, ctx, session, "modify_infra", map[string]any{"record_id": "prod-service", "action": "purge_cache"})
 		response := expectBlock(t, result, "BLOCKED_REMOTE_CONFIG")
@@ -244,7 +244,7 @@ func TestGateway(t *testing.T) {
 		if standard.TransferredAmount != 400 {
 			t.Fatalf("blocked transfer changed order to %+v", standard)
 		}
-		vip := connectClient(t, ctx, server.URL, http.Header{"X-Run-Id": {"run-vip"}, "X-Order-Id": {"vip-1"}}, nil)
+		vip := connectClient(t, ctx, server.URL, http.Header{"X-Run-Id": {"run-vip"}, "X-Record-Id": {"vip-1"}}, nil)
 		result = callTool(t, ctx, vip, "transfer_funds", map[string]any{"record_id": "vip-1", "amount": 180})
 		if result.IsError || resultObject(t, result)["transferred_amount"] != float64(180) {
 			t.Fatalf("VIP transfer result = %+v", result)
@@ -263,79 +263,6 @@ func TestGateway(t *testing.T) {
 				decodeObject(t, *call.PolicySnapshotJSON)["max_amount"] != want.cap {
 				t.Fatalf("policy trace = %+v", call)
 			}
-		}
-	})
-
-	t.Run("cohort header records variants and keeps experiment traffic isolated", func(t *testing.T) {
-		raw, err := os.ReadFile("../flagsmith/testdata/environment.json")
-		requireOK(t, err)
-		patched, err := flagsmith.PatchEnvironmentDocument(raw, []flagsmith.PolicyOp{{
-			Type: flagsmith.UpsertSegmentOverride, FeatureName: "policy_transfer_funds", SegmentName: "standard_accounts",
-			Priority: 1, Enabled: true, RemoteConfig: json.RawMessage(`{"max_amount":50,"fallback_message":"Finance review."}`),
-		}})
-		requireOK(t, err)
-		mock.document.Store(&patched)
-		requireOK(t, poller.SyncNow(ctx))
-		offline, err := flagsmith.NewOfflineClient(patched)
-		requireOK(t, err)
-		defer offline.Close(ctx)
-		recordsByVariant := make(map[string]string)
-		for i := range 36 {
-			id := fmt.Sprintf("EXP-%d", 3001+i)
-			eval, err := flagsmith.EvaluateOffline(ctx, offline, flagsmith.ExperimentIdentity(id), nil)
-			requireOK(t, err)
-			variant, err := eval.Flags[flagsmith.ExperimentTransferFlag].ExperimentPolicy()
-			requireOK(t, err)
-			recordsByVariant[variant.VariantName] = id
-		}
-		for _, name := range []string{"control", "strict", "balanced"} {
-			id := recordsByVariant[name]
-			if id == "" {
-				t.Fatalf("no synthetic identity for %s", name)
-			}
-			requireOK(t, store.UpsertRecord(ctx, db.OpsRecord{
-				RecordID: id, Kind: "account", Env: "prod", Tier: "standard", Amount: 100, Status: "active",
-			}))
-			session := connectClient(t, ctx, server.URL, http.Header{
-				"X-Run-Id": {"run-experiment-" + name}, "X-Trait-Experiment-Cohort": {"transfer_policy"},
-			}, nil)
-			result := callTool(t, ctx, session, "transfer_funds", map[string]any{"record_id": id, "amount": 100})
-			if name == "strict" {
-				expectBlock(t, result, "BLOCKED_REMOTE_CONFIG")
-			} else if result.IsError {
-				t.Fatalf("experiment transfer should be allowed for %s: %+v", name, result)
-			}
-			result = callTool(t, ctx, session, "transfer_funds", map[string]any{"record_id": "standard-1", "amount": 35})
-			expectBlock(t, result, "BLOCKED_EVALUATION_ERROR")
-		}
-
-		runs, err := store.ListRunsWithCalls(ctx, "experiment")
-		requireOK(t, err)
-		if len(runs) != 3 {
-			t.Fatalf("expected three isolated experiment runs, got %+v", runs)
-		}
-		for _, run := range runs {
-			call := run.Calls[0]
-			name := strings.TrimPrefix(run.RunID, "run-experiment-")
-			if len(run.Calls) != 2 || call.ExperimentVariant == nil || *call.ExperimentVariant != name ||
-				decodeObject(t, call.ResolvedTraitsJSON)["experiment_cohort"] != "transfer_policy" ||
-				run.Calls[1].ExperimentVariant != nil {
-				t.Fatalf("unexpected cohort trace: %+v", run)
-			}
-		}
-		result := callTool(t, ctx, client, "transfer_funds", map[string]any{"record_id": "standard-1", "amount": 100})
-		expectBlock(t, result, "BLOCKED_REMOTE_CONFIG")
-		record, err := store.GetRecord(ctx, "standard-1")
-		requireOK(t, err)
-		if record.TransferredAmount != 400 {
-			t.Fatalf("experiment modified a main-demo record: %+v", record)
-		}
-		eventMu.Lock()
-		defer eventMu.Unlock()
-		if slices.ContainsFunc(events, func(e Event) bool {
-			return e.ToolCall != nil && strings.HasPrefix(e.ToolCall.RunID, "run-experiment-")
-		}) {
-			t.Fatal("experiment emitted a main-demo tool-call event")
 		}
 	})
 
@@ -463,7 +390,7 @@ func TestGenericHeaderTraits(t *testing.T) {
 	server := httptest.NewServer(gateway.HTTPHandler())
 	t.Cleanup(server.Close)
 	session := connectClient(t, ctx, server.URL, http.Header{
-		"X-Trait-Region": {"eu-west"}, "X-Trait-Dispatch-Queue": {"finance-ops"}, "X-Order-Id": {"nonexistent"},
+		"X-Trait-Region": {"eu-west"}, "X-Trait-Dispatch-Queue": {"finance-ops"}, "X-Record-Id": {"nonexistent"},
 	}, nil, "2025-11-25")
 	tools, err := session.ListTools(ctx, nil)
 	requireOK(t, err)
@@ -766,15 +693,14 @@ func TestTrustBoundaryAndDependencyHeaders(t *testing.T) {
 			}
 		}
 
-		// Valid bearer token with spoofed agent/tier/cohort headers cannot escalate privileges.
+		// Valid bearer token with spoofed agent/tier headers cannot escalate privileges.
 		spoofHeaders := http.Header{
-			"Authorization":             {"Bearer tok-sre"},
-			"X-Run-Id":                  {"run-verified-generic"},
-			"X-Env":                     {"staging"},
-			"X-Agent-Id":                {"spoofed-admin"},
-			"X-Trait-Account-Tier":      {"vip"},
-			"X-Trait-Experiment-Cohort": {"transfer_policy"},
-			"X-Trait-Region":            {"eu-west"},
+			"Authorization":        {"Bearer tok-sre"},
+			"X-Run-Id":             {"run-verified-generic"},
+			"X-Env":                {"staging"},
+			"X-Agent-Id":           {"spoofed-admin"},
+			"X-Trait-Account-Tier": {"vip"},
+			"X-Trait-Region":       {"eu-west"},
 		}
 		session := connectClient(t, ctx, server.URL, spoofHeaders, nil)
 		okRes := callTool(t, ctx, session, "echo_message", map[string]any{"input_message": "hi"})
@@ -788,7 +714,7 @@ func TestTrustBoundaryAndDependencyHeaders(t *testing.T) {
 		}
 		traits := decodeObject(t, run.Calls[0].ResolvedTraitsJSON)
 		if traits["agent_id"] != "verified-sre" || traits["account_tier"] != "standard" ||
-			traits["team"] != "platform" || traits["region"] != "eu-west" || traits["experiment_cohort"] != nil {
+			traits["team"] != "platform" || traits["region"] != "eu-west" {
 			t.Fatalf("spoofed traits leaked into verified call: %v", traits)
 		}
 
@@ -815,7 +741,6 @@ func TestTrustBoundaryAndDependencyHeaders(t *testing.T) {
 			"Authorization": {"Bearer tok-sre"},
 			"X-Run-Id":      {"run-record-env-check"},
 			"X-Env":         {"staging"},
-			"X-Trait-Test-Rollout": {"true"},
 		}, nil)
 		// Even with X-Env: staging, accessing prod-service resolves env=prod and fails closed.
 		denied := callTool(t, ctx, session, "modify_infra", map[string]any{"record_id": "prod-service", "action": "purge_cache"})
@@ -953,17 +878,13 @@ func (m *edgeMock) update(t *testing.T, version string, standardCap int, transfe
 			 "feature_states":[{"django_id":206,"enabled":true,"feature":{"id":105,"name":"policy_transfer_funds","type":"STANDARD"},
 			 "feature_segment":{"priority":0},"feature_state_value":%s}]},
 			{"id":33,"name":"prod_env","rules":[{"type":"ALL","conditions":[{"operator":"EQUAL","property_":"env","value":"prod"}]}],
-			 "feature_states":[{"django_id":207,"enabled":true,"feature":{"id":107,"name":"tool_modify_infra","type":"STANDARD"},
-			 "feature_segment":{"priority":0},"feature_state_value":null}]},
-   {"id":34,"name":"test_rollout","rules":[{"type":"ALL","conditions":[{"operator":"EQUAL","property_":"test_rollout","value":"true"}]}],
-    "feature_states":[{"django_id":208,"enabled":true,"feature":{"id":107,"name":"tool_modify_infra","type":"STANDARD"},
-    "feature_segment":{"priority":1},"feature_state_value":null}]}
+			 "feature_states":[]}
 		]},
 		"feature_states":[
 			{"django_id":104,"enabled":%t,"feature":{"id":104,"name":"tool_transfer_funds","type":"STANDARD"},"feature_state_value":null},
 			{"django_id":105,"enabled":true,"feature":{"id":105,"name":"policy_transfer_funds","type":"STANDARD"},"feature_state_value":%s},
 			{"django_id":106,"enabled":true,"feature":{"id":106,"name":"agent_guardrails","type":"STANDARD"},"feature_state_value":"{\"max_actions_per_run\":%d}"},
-			{"django_id":107,"enabled":false,"feature":{"id":107,"name":"tool_modify_infra","type":"STANDARD"},"feature_state_value":null},
+			{"django_id":107,"enabled":true,"feature":{"id":107,"name":"tool_modify_infra","type":"STANDARD"},"feature_state_value":null},
    {"django_id":109,"enabled":true,"feature":{"id":109,"name":"policy_modify_infra","type":"STANDARD"},
     "feature_state_value":"{\"blocked_envs\":[\"  PROD \"],\"fallback_message\":\"Escalate to SRE.\"}"}
 		]

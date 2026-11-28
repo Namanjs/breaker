@@ -29,31 +29,21 @@ func BaselineRevisionHash(doc *EnvironmentDocument) string {
 	slices.SortStableFunc(overrides, func(a, b FeatureOverride) int {
 		return cmp.Or(cmp.Compare(a.FeatureName, b.FeatureName), cmp.Compare(a.SegmentName, b.SegmentName), cmp.Compare(a.Priority, b.Priority))
 	})
-	variants := make([]ExperimentVariantSummary, len(summary.ExperimentVariants))
-	for i, variant := range summary.ExperimentVariants {
-		variant.RawConfig = canonicalRawJSON(variant.RawConfig)
-		variants[i] = variant
-	}
-	slices.SortStableFunc(variants, func(a, b ExperimentVariantSummary) int {
-		return cmp.Compare(a.VariantName, b.VariantName)
-	})
 
 	payload := struct {
-		ProjectID          int                        `json:"project_id"`
-		EnvironmentID      int                        `json:"environment_id"`
-		UpdatedAt          string                     `json:"updated_at"`
-		Flags              map[string]FlagEval        `json:"flags"`
-		Segments           []SegmentSummary           `json:"segments"`
-		Overrides          []FeatureOverride          `json:"overrides"`
-		ExperimentVariants []ExperimentVariantSummary `json:"experiment_variants"`
+		ProjectID     int                 `json:"project_id"`
+		EnvironmentID int                 `json:"environment_id"`
+		UpdatedAt     string              `json:"updated_at"`
+		Flags         map[string]FlagEval `json:"flags"`
+		Segments      []SegmentSummary    `json:"segments"`
+		Overrides     []FeatureOverride   `json:"overrides"`
 	}{
-		ProjectID:          summary.ProjectID,
-		EnvironmentID:      summary.EnvironmentID,
-		UpdatedAt:          summary.UpdatedAt,
-		Flags:              summary.Flags,
-		Segments:           segments,
-		Overrides:          overrides,
-		ExperimentVariants: variants,
+		ProjectID:     summary.ProjectID,
+		EnvironmentID: summary.EnvironmentID,
+		UpdatedAt:     summary.UpdatedAt,
+		Flags:         summary.Flags,
+		Segments:      segments,
+		Overrides:     overrides,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
@@ -61,7 +51,7 @@ func BaselineRevisionHash(doc *EnvironmentDocument) string {
 }
 
 // TraceFingerprint computes a deterministic SHA-256 fingerprint over the
-// ordered non-experiment runs and calls included in dry-run replay.
+// ordered runs and calls included in dry-run replay.
 func TraceFingerprint(runs []db.RunWithCalls) string {
 	type canonicalCall struct {
 		ID             int64           `json:"id"`
@@ -91,9 +81,6 @@ func TraceFingerprint(runs []db.RunWithCalls) string {
 
 	entries := make([]canonicalRun, 0, len(ordered))
 	for _, run := range ordered {
-		if run.Source == "experiment" {
-			continue
-		}
 		calls := slices.Clone(run.Calls)
 		slices.SortStableFunc(calls, func(a, b db.ToolCall) int {
 			return cmp.Or(cmp.Compare(a.StepIndex, b.StepIndex), cmp.Compare(a.ID, b.ID))

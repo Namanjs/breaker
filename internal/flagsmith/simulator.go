@@ -88,9 +88,6 @@ func Simulate(ctx context.Context, rawDoc []byte, runs []db.RunWithCalls, ops []
 		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.RunID, b.RunID))
 	})
 	for _, run := range ordered {
-		if run.Source == "experiment" {
-			continue
-		}
 		calls := slices.Clone(run.Calls)
 		slices.SortStableFunc(calls, func(a, b db.ToolCall) int {
 			return cmp.Or(cmp.Compare(a.StepIndex, b.StepIndex), cmp.Compare(a.ID, b.ID))
@@ -219,108 +216,6 @@ func Simulate(ctx context.Context, rawDoc []byte, runs []db.RunWithCalls, ops []
 	}
 	report.SummaryLine = report.summaryLine()
 	return report, nil
-}
-
-type ExperimentDryRunComparison struct {
-	Variants           []ExperimentDryRunVariant `json:"variants"`
-	RecommendedVariant string                    `json:"recommended_variant,omitempty"`
-}
-
-type ExperimentDryRunVariant struct {
-	VariantName             string                  `json:"variant_name"`
-	PercentageAllocation    float64                 `json:"percentage_allocation"`
-	Policy                  ExperimentVariantPolicy `json:"policy"`
-	BlockedCount            int                     `json:"blocked_count"`
-	CancelledFollowupsCount int                     `json:"cancelled_followups_count"`
-	PreservedCount          int                     `json:"preserved_count"`
-	VIPRegressions          int                     `json:"vip_regressions"`
-	SafeToolsBlocked        int                     `json:"safe_tools_blocked"`
-	DollarExposurePrevented float64                 `json:"dollar_exposure_prevented"`
-	PassesSafetyGuard       bool                    `json:"passes_safety_guard"`
-	GuardChecks             []GuardCheck            `json:"guard_checks"`
-	SummaryLine             string                  `json:"summary_line"`
-}
-
-func SimulateExperimentVariants(ctx context.Context, rawDoc []byte, runs []db.RunWithCalls) (*ExperimentDryRunComparison, error) {
-	doc, err := parseEnvironmentDocument(rawDoc)
-	if err != nil {
-		return nil, err
-	}
-	state, ok := (policyTarget{feature: ExperimentTransferFlag}).state(doc)
-	if !ok {
-		return nil, fmt.Errorf("environment is missing %s", ExperimentTransferFlag)
-	}
-	variants, err := state.experimentVariants()
-	if err != nil {
-		return nil, fmt.Errorf("load experiment variants: %w", err)
-	}
-	runs = slices.DeleteFunc(slices.Clone(runs), func(run db.RunWithCalls) bool {
-		return run.Source != "seeded" && run.Source != "live"
-	})
-	// Strict wins an exact tie with Balanced. Sort by name-independent policy
-	// order so Flagsmith's ordering of allocations cannot change the result.
-	order := []string{"control", "strict", "balanced"}
-	slices.SortFunc(variants, func(a, b ExperimentVariantSummary) int {
-		return cmp.Compare(slices.Index(order, a.VariantName), slices.Index(order, b.VariantName))
-	})
-
-	globalCap := doc.Summary().Flags["agent_guardrails"]
-	comparison := &ExperimentDryRunComparison{}
-	var best ExperimentDryRunVariant
-	for _, variant := range variants {
-		policy := variant.Policy
-		config, err := json.Marshal(policy.ToolPolicyConfig)
-		if err != nil {
-			return nil, err
-		}
-		ops := []PolicyOp{{
-			Type: UpsertSegmentOverride, FeatureName: transferPolicy, SegmentName: standardSegment,
-			Priority: 1, Enabled: true, RemoteConfig: config,
-		}}
-		if cap := policy.MaxActionsPerRun; cap != nil && *cap > 0 {
-			config := AgentGuardrailsConfig{MaxActionsPerRun: *cap}
-			if globalCap.Enabled {
-				current, err := globalCap.AgentGuardrails()
-				if err != nil {
-					return nil, err
-				}
-				if current.MaxActionsPerRun > 0 {
-					config.MaxActionsPerRun = min(config.MaxActionsPerRun, current.MaxActionsPerRun)
-				}
-			}
-			raw, err := json.Marshal(config)
-			if err != nil {
-				return nil, err
-			}
-			ops = append(ops, PolicyOp{Type: SetEnvironmentDefault, FeatureName: "agent_guardrails", Enabled: true, RemoteConfig: raw})
-		}
-		report, err := Simulate(ctx, rawDoc, runs, ops)
-		if err != nil {
-			return nil, fmt.Errorf("simulate %s: %w", variant.VariantName, err)
-		}
-		guard := EvaluateAutoApproveGuard(doc, report, ops, nil)
-		result := ExperimentDryRunVariant{
-			VariantName: variant.VariantName, PercentageAllocation: variant.PercentageAllocation, Policy: policy,
-			BlockedCount: report.BlockedCount, CancelledFollowupsCount: report.CancelledFollowupsCount,
-			PreservedCount: report.PreservedCount, VIPRegressions: guard.ProtectedBlocked,
-			SafeToolsBlocked: guard.SafeToolsBlocked, PassesSafetyGuard: guard.Eligible, GuardChecks: guard.Checks,
-			SummaryLine: report.SummaryLine,
-		}
-		for _, item := range report.Items {
-			if item.ToolName == "transfer_funds" && item.Outcome == "blocked" {
-				result.DollarExposurePrevented += item.RequestedAmount
-			}
-		}
-		if result.PassesSafetyGuard && (best.VariantName == "" || cmp.Or(
-			cmp.Compare(result.DollarExposurePrevented, best.DollarExposurePrevented),
-			cmp.Compare(result.PreservedCount, best.PreservedCount),
-		) > 0) {
-			best = result
-		}
-		comparison.Variants = append(comparison.Variants, result)
-	}
-	comparison.RecommendedVariant = best.VariantName
-	return comparison, nil
 }
 
 func decodeReplayObject(raw json.RawMessage) (map[string]any, error) {

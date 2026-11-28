@@ -172,7 +172,7 @@ func TestStore(t *testing.T) {
 		}
 	})
 
-	t.Run("experiment source isolation after upgrading the legacy check", func(t *testing.T) {
+	t.Run("migration upgrades legacy schema and enforces source isolation", func(t *testing.T) {
 		_, err := store.executor().Exec(ctx, `ALTER TABLE agent_runs DROP CONSTRAINT agent_runs_source_valid;
 			ALTER TABLE agent_runs ADD CONSTRAINT agent_runs_source_check CHECK (source IN ('seeded','live'));
 			ALTER TABLE tool_calls DROP COLUMN dependency_kind, DROP COLUMN depends_on_step`)
@@ -180,30 +180,28 @@ func TestStore(t *testing.T) {
 		requireOK(t, store.Migrate(ctx))
 		requireOK(t, store.Migrate(ctx))
 
-		run := AgentRun{RunID: "experiment-1", Source: "experiment", RecordID: "EXP-3001"}
-		variant := "balanced"
-		call := ToolCall{ToolName: "transfer_funds", Decision: "ALLOWED", ExperimentVariant: &variant,
+		run := AgentRun{RunID: "live-check-1", Source: "live", RecordID: "REC-1001", Status: "running"}
+		call := ToolCall{ToolName: "transfer_funds", Decision: "ALLOWED",
 			ArgumentsJSON: json.RawMessage("{}"), ResolvedTraitsJSON: json.RawMessage("{}"), ResponseJSON: json.RawMessage("{}")}
 		requireOK(t, store.RecordRunToolCall(ctx, run, &call, func(count int) error { return nil }))
 		got, err := store.GetToolCall(ctx, call.ID)
 		requireOK(t, err)
-		if got.ExperimentVariant == nil || *got.ExperimentVariant != variant {
-			t.Fatalf("experiment variant did not round-trip: %+v", got)
+		if got.DependencyKind != "unknown" {
+			t.Fatalf("expected default dependency_kind=unknown, got %+v", got)
 		}
-		if err := store.UpsertAgentRun(ctx, AgentRun{RunID: run.RunID, Source: "live", Status: "running"}); err == nil {
+		if err := store.UpsertAgentRun(ctx, AgentRun{RunID: run.RunID, Source: "seeded", Status: "running"}); err == nil {
 			t.Fatal("run ID was reused across sources")
 		}
-		for source, want := range map[string]int{"": 1, "seeded": 1, "experiment": 1, "live": 0, "all": 2, "unknown": 0} {
+		for source, want := range map[string]int{"": 2, "seeded": 1, "live": 1, "all": 2, "unknown": 0} {
 			runs, err := store.ListRunsWithCalls(ctx, source)
 			requireOK(t, err)
-			if len(runs) != want || source == "experiment" && (runs[0].RunID != run.RunID ||
-				len(runs[0].Calls) != 1 || runs[0].Calls[0].ExperimentVariant == nil || *runs[0].Calls[0].ExperimentVariant != variant) {
+			if len(runs) != want {
 				t.Fatalf("source %q returned %+v, want %d runs", source, runs, want)
 			}
 		}
-		requireOK(t, store.DeleteExperimentRuns(ctx))
+		requireOK(t, store.DeleteLiveRuns(ctx))
 		if _, err := store.GetToolCall(ctx, call.ID); !errors.Is(err, pgx.ErrNoRows) {
-			t.Fatalf("deleted experiment tool call lookup = %v", err)
+			t.Fatalf("deleted live tool call lookup = %v", err)
 		}
 	})
 

@@ -45,7 +45,6 @@ type ToolCall struct {
 	ResolvedTraitsJSON json.RawMessage  `json:"resolved_traits_json"`
 	Decision           string           `json:"decision"`
 	BlockReason        *string          `json:"block_reason"`
-	ExperimentVariant  *string          `json:"experiment_variant,omitempty"`
 	MatchedFlag        *string          `json:"matched_flag"`
 	MatchedSegment     *string          `json:"matched_segment"`
 	PolicySnapshotJSON *json.RawMessage `json:"policy_snapshot_json"`
@@ -97,7 +96,7 @@ type PolicyReview struct {
 const recordColumns = "record_id, kind, owner_name, tier, env, title, amount, transferred_amount, status"
 const runColumns = "run_id, source, agent_id, env, record_id, tier, task_id, request_message, final_reply, status, created_at"
 const callColumns = `id, run_id, step_index, tool_name, arguments_json, resolved_traits_json, decision,
-	block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json, experiment_variant,
+	block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json,
 	dependency_kind, depends_on_step, created_at`
 const deploymentColumns = `id, prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
 	status, approval_mode, review_id, approved_by, created_at, rolled_back_at`
@@ -212,17 +211,17 @@ func (s *Store) InsertToolCall(ctx context.Context, call ToolCall) (int64, error
 	err := s.executor().QueryRow(ctx, `
 		INSERT INTO tool_calls (
 			run_id, step_index, tool_name, arguments_json, resolved_traits_json, decision,
-			block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json, experiment_variant,
+			block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json,
 			dependency_kind, depends_on_step
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING id`,
 		call.RunID, call.StepIndex, call.ToolName, call.ArgumentsJSON, call.ResolvedTraitsJSON, call.Decision,
-		call.BlockReason, call.MatchedFlag, call.MatchedSegment, call.PolicySnapshotJSON, call.ResponseJSON, call.ExperimentVariant,
+		call.BlockReason, call.MatchedFlag, call.MatchedSegment, call.PolicySnapshotJSON, call.ResponseJSON,
 		dependencyKind, call.DependsOnStep).Scan(&id)
 	return id, err
 }
 
-// ListRunsWithCalls defaults to the main demo sources. Use "all" to include experiment traffic.
+// ListRunsWithCalls lists runs with their calls, defaulting to the seeded and live sources.
 func (s *Store) ListRunsWithCalls(ctx context.Context, sourceFilter string) ([]RunWithCalls, error) {
 	return queryMany[RunWithCalls](ctx, s, `
 		SELECT `+runColumns+`,
@@ -241,11 +240,6 @@ func (s *Store) GetToolCall(ctx context.Context, id int64) (ToolCall, error) {
 
 func (s *Store) DeleteLiveRuns(ctx context.Context) error {
 	_, err := s.executor().Exec(ctx, "DELETE FROM agent_runs WHERE source = 'live'")
-	return err
-}
-
-func (s *Store) DeleteExperimentRuns(ctx context.Context) error {
-	_, err := s.executor().Exec(ctx, "DELETE FROM agent_runs WHERE source = 'experiment'")
 	return err
 }
 

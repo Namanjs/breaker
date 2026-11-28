@@ -27,6 +27,12 @@ type ClientCredential struct {
 	TrustedTraits map[string]any `json:"trusted_traits,omitempty"`
 }
 
+// OperatorCredential configures a verified operator bearer token and its identity.
+type OperatorCredential struct {
+	Token      string `json:"token"`
+	OperatorID string `json:"operator_id"`
+}
+
 type Config struct {
 	DatabaseURL        string
 	Port               int
@@ -37,6 +43,10 @@ type Config struct {
 	UpstreamCmd        string
 	Upstreams          []UpstreamSpec
 	ClientTokens       []ClientCredential
+	OperatorTokens     []OperatorCredential
+	DemoClientToken    string
+	ProtectedTools     []string
+	CORSOrigins        []string
 
 	LLMBaseURL        string
 	LLMAPIKey         string
@@ -67,6 +77,10 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	operatorTokens, err := parseOperatorTokens(os.Getenv("BREAKER_OPERATOR_TOKENS"))
+	if err != nil {
+		return Config{}, err
+	}
 
 	cfg := Config{
 		DatabaseURL:        envOr("DATABASE_URL", "postgres://breaker:breaker@localhost:5439/breaker?sslmode=disable"),
@@ -78,6 +92,10 @@ func Load() (Config, error) {
 		UpstreamCmd:        os.Getenv("UPSTREAM_CMD"),
 		Upstreams:          upstreams,
 		ClientTokens:       clientTokens,
+		OperatorTokens:     operatorTokens,
+		DemoClientToken:    strings.TrimSpace(os.Getenv("BREAKER_DEMO_CLIENT_TOKEN")),
+		ProtectedTools:     parseCommaList(os.Getenv("BREAKER_PROTECTED_TOOLS")),
+		CORSOrigins:        parseCommaList(os.Getenv("CORS_ORIGINS")),
 		LLMBaseURL:         envOr("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"),
 		LLMAPIKey:          envOr("LLM_API_KEY", strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))),
 		LLMModel:           envOr("LLM_MODEL", "gemini-3.5-flash-lite"),
@@ -155,6 +173,62 @@ func parseClientTokens(raw string) ([]ClientCredential, error) {
 		creds[i] = cred
 	}
 	return creds, nil
+}
+
+func parseOperatorTokens(raw string) ([]OperatorCredential, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var creds []OperatorCredential
+	if err := json.Unmarshal([]byte(trimmed), &creds); err != nil {
+		return nil, fmt.Errorf("parse BREAKER_OPERATOR_TOKENS: %w", err)
+	}
+	if len(creds) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(creds))
+	for i, cred := range creds {
+		cred.Token = strings.TrimSpace(cred.Token)
+		if cred.Token == "" {
+			return nil, fmt.Errorf("BREAKER_OPERATOR_TOKENS[%d]: token is required", i)
+		}
+		if _, exists := seen[cred.Token]; exists {
+			return nil, fmt.Errorf("BREAKER_OPERATOR_TOKENS[%d]: duplicate token", i)
+		}
+		seen[cred.Token] = struct{}{}
+
+		cred.OperatorID = strings.TrimSpace(cred.OperatorID)
+		if cred.OperatorID == "" {
+			return nil, fmt.Errorf("BREAKER_OPERATOR_TOKENS[%d]: operator_id is required", i)
+		}
+		creds[i] = cred
+	}
+	return creds, nil
+}
+
+func parseCommaList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		if _, exists := seen[item]; exists {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (c Config) RequireFlagsmithServerKey() error {

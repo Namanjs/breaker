@@ -173,9 +173,6 @@ func (m *ManagementClient) ensureFeature(ctx context.Context, projectID int, env
 			return 0, fmt.Errorf("get options for %q: %w", name, err)
 		}
 	}
-	if name == ExperimentTransferFlag && feature.Type != "MULTIVARIATE" {
-		return 0, fmt.Errorf("feature %q must be MULTIVARIATE", name)
-	}
 	statesPath := "/environments/" + url.PathEscape(envKey) + "/featurestates/"
 	states, err := listManagement[managementState](ctx, m, fmt.Sprintf("%s?feature=%d", statesPath, feature.ID))
 	if err != nil {
@@ -215,8 +212,6 @@ func (m *ManagementClient) ensureFeature(ctx context.Context, projectID int, env
 			}
 			if state.Version != "" {
 				err = m.publishVersion(ctx, state.Environment, feature.ID, versionChanges{Update: []versionState{entry}})
-			} else if name == ExperimentTransferFlag {
-				err = m.request(ctx, http.MethodPatch, fmt.Sprintf("%s%s%d/", m.url, featureStatesPath, state.ID), entry, nil)
 			} else {
 				update := map[string]any{"enabled": enabled, "feature_state_value": value}
 				err = m.request(ctx, http.MethodPut, fmt.Sprintf("%s%s%d/", m.url, statesPath, state.ID), update, nil)
