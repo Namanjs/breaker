@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS policy_reviews (
     ops_json JSONB NOT NULL,
     baseline_env_revision TEXT NOT NULL,
     trace_fingerprint TEXT NOT NULL,
+    reviewed_call_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
     report_json JSONB NOT NULL,
     report_hash TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'superseded', 'rejected')),
@@ -116,6 +117,9 @@ CREATE TABLE IF NOT EXISTS policy_reviews (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     decided_at TIMESTAMPTZ NULL
 );
+
+ALTER TABLE policy_reviews
+    ADD COLUMN IF NOT EXISTS reviewed_call_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_policy_reviews_created ON policy_reviews(created_at DESC, id DESC);
 

@@ -28,7 +28,15 @@ type reviewDriftResponse struct {
 	DryRun             *flagsmith.DryRunReport `json:"dry_run"`
 }
 
+type operatorIDContextKey struct{}
+
 func operatorID(r *http.Request, explicit string) string {
+	if authed, ok := r.Context().Value(operatorIDContextKey{}).(string); ok {
+		if v := strings.TrimSpace(authed); v != "" {
+			return v
+		}
+		return "operator"
+	}
 	if v := strings.TrimSpace(explicit); v != "" {
 		return v
 	}
@@ -143,45 +151,44 @@ func (s *Server) approveReview(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "cannot decode review operations")
 		return
 	}
+	s.verifyAndApproveReview(w, r, &review, review.Prompt, review.Summary, review.Rationale, ops, reviewedBy)
+}
+
+func (s *Server) verifyAndApproveReview(
+	w http.ResponseWriter, r *http.Request, review *db.PolicyReview,
+	prompt, summary, rationale string, ops []flagsmith.PolicyOp, reviewedBy string,
+) {
 	proposal := flagsmith.PolicyProposal{
-		Summary:   review.Summary,
-		Rationale: review.Rationale,
+		Summary:   summary,
+		Rationale: rationale,
 		Ops:       ops,
 	}
 
-	raw, doc, runs := s.replayInputs(w, r.Context())
+	raw, doc, frozenRuns := s.replayFrozenInputs(w, r.Context(), review.ReviewedCallIDs)
 	if doc == nil {
 		return
 	}
-	freshReport := simulateInputs(w, r.Context(), raw, doc, runs, ops)
+	freshReport := simulateInputs(w, r.Context(), raw, doc, frozenRuns, ops)
 	if freshReport == nil {
 		return
 	}
 	freshBaseline := flagsmith.BaselineRevisionHash(doc)
-	freshTraceFP := flagsmith.TraceFingerprint(runs)
+	freshTraceFP := flagsmith.TraceFingerprint(frozenRuns)
 	freshReportHash, err := flagsmith.ReviewReportHash(freshBaseline, freshTraceFP, ops, freshReport)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "cannot hash dry-run report")
 		return
 	}
 	if freshBaseline != review.BaselineEnvRevision || freshTraceFP != review.TraceFingerprint || freshReportHash != review.ReportHash {
-		s.supersedeAndRespondDrift(w, r.Context(), &review, review.Prompt, review.Summary, review.Rationale, ops, doc, runs, freshReport)
+		s.supersedeWithCurrentTraces(w, r.Context(), review, prompt, summary, rationale, ops)
 		return
 	}
 
 	deployment, result, approvedReview, drifted, ok := s.applyAndPersistReviewed(
-		w, r, review.Prompt, proposal, freshReport, "human_approved", freshBaseline, &review.ID, reviewedBy,
+		w, r, prompt, proposal, freshReport, "human_approved", freshBaseline, &review.ID, reviewedBy,
 	)
 	if drifted {
-		raw2, doc2, runs2 := s.replayInputs(w, r.Context())
-		if doc2 == nil {
-			return
-		}
-		freshReport2 := simulateInputs(w, r.Context(), raw2, doc2, runs2, ops)
-		if freshReport2 == nil {
-			return
-		}
-		s.supersedeAndRespondDrift(w, r.Context(), &review, review.Prompt, review.Summary, review.Rationale, ops, doc2, runs2, freshReport2)
+		s.supersedeWithCurrentTraces(w, r.Context(), review, prompt, summary, rationale, ops)
 		return
 	}
 	if !ok {
@@ -193,6 +200,34 @@ func (s *Server) approveReview(w http.ResponseWriter, r *http.Request) {
 		"apply_result": result,
 		"dry_run":      freshReport,
 	})
+}
+
+func (s *Server) supersedeWithCurrentTraces(
+	w http.ResponseWriter,
+	ctx context.Context,
+	oldReview *db.PolicyReview,
+	prompt, summary, rationale string,
+	ops []flagsmith.PolicyOp,
+) {
+	raw, doc, runs := s.replayInputs(w, ctx)
+	if doc == nil {
+		return
+	}
+	freshReport := simulateInputs(w, ctx, raw, doc, runs, ops)
+	if freshReport == nil {
+		return
+	}
+	s.supersedeAndRespondDrift(w, ctx, oldReview, prompt, summary, rationale, ops, doc, runs, freshReport)
+}
+
+func collectReviewedCallIDs(runs []db.RunWithCalls) []int64 {
+	ids := make([]int64, 0)
+	for _, run := range runs {
+		for _, call := range run.Calls {
+			ids = append(ids, call.ID)
+		}
+	}
+	return ids
 }
 
 func buildReviewRecord(
@@ -223,6 +258,7 @@ func buildReviewRecord(
 		OpsJSON:             opsJSON,
 		BaselineEnvRevision: baselineRev,
 		TraceFingerprint:    traceFP,
+		ReviewedCallIDs:     collectReviewedCallIDs(runs),
 		ReportJSON:          reportJSON,
 		ReportHash:          reportHash,
 		Status:              "pending",

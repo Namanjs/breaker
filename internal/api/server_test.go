@@ -20,6 +20,7 @@ import (
 	"time"
 
 	flagsmithSDK "github.com/Flagsmith/flagsmith-go-client/v5"
+	"github.com/Namanjs/breaker/internal/config"
 	"github.com/Namanjs/breaker/internal/copilot"
 	"github.com/Namanjs/breaker/internal/db"
 	"github.com/Namanjs/breaker/internal/flagsmith"
@@ -184,12 +185,31 @@ func TestConsoleAPI(t *testing.T) {
 	t.Run("apply_persist_and_revert", func(t *testing.T) {
 		events, unsubscribe := broker.Subscribe()
 		defer unsubscribe()
+
+		// Direct unreviewed apply without review_id must be rejected.
+		var missingReviewErr map[string]string
+		request(t, handler, "POST", "/api/policies/apply",
+			`{"prompt":"Stop transfers","summary":"Disable transfers","rationale":"Emergency pause","ops":`+killOps+`}`,
+			400, &missingReviewErr)
+		if !strings.Contains(missingReviewErr["error"], "review_id is required") {
+			t.Fatalf("unexpected missing review_id error: %+v", missingReviewErr)
+		}
+
+		var createdReview struct {
+			Review db.PolicyReview `json:"review"`
+		}
+		request(t, handler, "POST", "/api/reviews",
+			`{"prompt":"Stop transfers","summary":"Disable transfers","rationale":"Emergency pause","ops":`+killOps+`}`,
+			200, &createdReview)
+
 		var applied struct {
+			Review     db.PolicyReview        `json:"review"`
 			Deployment db.PolicyDeployment    `json:"deployment"`
 			Result     flagsmith.ApplyResult  `json:"apply_result"`
 			DryRun     flagsmith.DryRunReport `json:"dry_run"`
 		}
-		const body = `{"prompt":"Stop transfers","summary":"Disable transfers","rationale":"Emergency pause","ops":` + killOps + `}`
+		body := fmt.Sprintf(`{"review_id":%d,"prompt":"Stop transfers","summary":"Disable transfers","rationale":"Emergency pause","ops":%s}`,
+			createdReview.Review.ID, killOps)
 		request(t, handler, "POST", "/api/policies/apply", body, 200, &applied)
 		id := applied.Deployment.ID
 		stored, err := store.GetPolicyDeployment(t.Context(), id)
@@ -198,7 +218,9 @@ func TestConsoleAPI(t *testing.T) {
 		requireOK(t, json.Unmarshal(stored.BeforeSnapshotJSON, &before))
 		var report flagsmith.DryRunReport
 		requireOK(t, json.Unmarshal(stored.WhatIfSummaryJSON, &report))
-		if stored.Status != "applied" || stored.ApprovalMode != "human_approved" || stored.Prompt != "Stop transfers" || len(before) != 1 || !before[0].Enabled ||
+		if stored.Status != "applied" || stored.ApprovalMode != "human_approved" || stored.Prompt != "Stop transfers" ||
+			stored.ReviewID == nil || *stored.ReviewID != createdReview.Review.ID ||
+			len(before) != 1 || !before[0].Enabled ||
 			report.BlockedCount != 4 || applied.DryRun.BlockedCount != report.BlockedCount || !applied.Result.Synced ||
 			applied.Result.Summary.Flags["tool_transfer_funds"].Enabled {
 			t.Fatal("expected persisted snapshot and simulation, with transfer disabled")
@@ -936,7 +958,8 @@ func TestPolicyReviewsAndDriftSafety(t *testing.T) {
 	rev1 := createResp.Review
 	if rev1.Status != "pending" || rev1.ReportHash != dryRunResp.Review.ReportHash ||
 		rev1.BaselineEnvRevision != dryRunResp.Review.BaselineEnvRevision ||
-		rev1.TraceFingerprint != dryRunResp.Review.TraceFingerprint {
+		rev1.TraceFingerprint != dryRunResp.Review.TraceFingerprint ||
+		len(rev1.ReviewedCallIDs) != 15 {
 		t.Fatalf("unexpected created review: %+v", rev1)
 	}
 
@@ -978,8 +1001,14 @@ func TestPolicyReviewsAndDriftSafety(t *testing.T) {
 	// Approving a superseded review must return 409 Conflict without creating another review.
 	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", rev1.ID), `{"reviewed_by":"naman@ops"}`, 409, nil)
 
-	// 3. Mid-review trace drift -> insert a new live tool call while freshReview is open -> 409 REVIEW_DRIFTED.
+	// 3. Unrelated new live traffic (both a new run AND a new step on an existing reviewed run)
+	// must NOT cause 409 REVIEW_DRIFTED because the review froze exact tool-call IDs.
 	fresh1 := *flagDrift.FreshReview
+	seededRuns, err := store.ListRecentRunsWithCalls(t.Context(), "seeded", 1)
+	requireOK(t, err)
+	if len(seededRuns) == 0 {
+		t.Fatal("expected seeded runs")
+	}
 	requireOK(t, store.UpsertAgentRun(t.Context(), db.AgentRun{
 		RunID: "live-drift-1", Source: "live", AgentID: "finance-bot", Env: "prod",
 		RecordID: "REC-2002", Tier: "standard", TaskID: "task-drift-1", RequestMessage: "Transfer $400", Status: "completed",
@@ -991,24 +1020,15 @@ func TestPolicyReviewsAndDriftSafety(t *testing.T) {
 		ResponseJSON:       json.RawMessage(`{}`), DependencyKind: "independent",
 	})
 	requireOK(t, err)
+	_, err = store.InsertToolCall(t.Context(), db.ToolCall{
+		RunID: seededRuns[0].RunID, StepIndex: 99, ToolName: "transfer_funds", Decision: "ALLOWED",
+		ArgumentsJSON:      json.RawMessage(`{"record_id":"REC-2002","amount":400}`),
+		ResolvedTraitsJSON: json.RawMessage(`{"agent_id":"finance-bot","env":"prod","account_tier":"standard","amount":400}`),
+		ResponseJSON:       json.RawMessage(`{}`), DependencyKind: "independent",
+	})
+	requireOK(t, err)
 
-	writesBefore = writeCount()
-	var traceDrift reviewDriftResponse
-	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", fresh1.ID), `{"reviewed_by":"naman@ops"}`, 409, &traceDrift)
-	if traceDrift.Code != "REVIEW_DRIFTED" || traceDrift.SupersededReviewID == nil || *traceDrift.SupersededReviewID != fresh1.ID ||
-		traceDrift.FreshReview == nil || traceDrift.FreshReview.Status != "pending" ||
-		traceDrift.FreshReview.BaselineEnvRevision != fresh1.BaselineEnvRevision ||
-		traceDrift.FreshReview.TraceFingerprint == fresh1.TraceFingerprint ||
-		traceDrift.FreshReview.ReportHash == fresh1.ReportHash ||
-		traceDrift.DryRun == nil || traceDrift.DryRun.BlockedCount != 3 {
-		t.Fatalf("unexpected trace drift response: %+v", traceDrift)
-	}
-	if writeCount() != writesBefore {
-		t.Fatalf("expected 0 Flagsmith writes on trace drift, got %d", writeCount()-writesBefore)
-	}
-
-	// 4. Approve the fresh review cleanly with reviewed_by: "naman@ops".
-	fresh2 := *traceDrift.FreshReview
+	// 4. Approve fresh1 cleanly despite new live traffic; frozen report still has BlockedCount == 2.
 	events, unsubscribe := broker.Subscribe()
 	defer unsubscribe()
 	var approvedResp struct {
@@ -1017,18 +1037,44 @@ func TestPolicyReviewsAndDriftSafety(t *testing.T) {
 		ApplyResult flagsmith.ApplyResult  `json:"apply_result"`
 		DryRun      flagsmith.DryRunReport `json:"dry_run"`
 	}
-	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", fresh2.ID), `{"reviewed_by":"naman@ops"}`, 200, &approvedResp)
+	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", fresh1.ID), `{"reviewed_by":"naman@ops"}`, 200, &approvedResp)
 	if approvedResp.Review.Status != "approved" || approvedResp.Review.ReviewedBy == nil || *approvedResp.Review.ReviewedBy != "naman@ops" ||
 		approvedResp.Review.DeploymentID == nil || *approvedResp.Review.DeploymentID != approvedResp.Deployment.ID ||
-		approvedResp.Deployment.ReviewID == nil || *approvedResp.Deployment.ReviewID != fresh2.ID ||
+		approvedResp.Deployment.ReviewID == nil || *approvedResp.Deployment.ReviewID != fresh1.ID ||
 		approvedResp.Deployment.ApprovedBy != "naman@ops" || !approvedResp.ApplyResult.Synced ||
-		approvedResp.DryRun.BlockedCount != 3 {
+		approvedResp.DryRun.BlockedCount != 2 {
 		t.Fatalf("unexpected approve response: %+v", approvedResp)
 	}
 	assertEvent(t, events, "policy_applied", approvedResp.Deployment.ID)
 
 	// Re-approving an already-approved review returns 409 Conflict.
-	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", fresh2.ID), `{"reviewed_by":"other@ops"}`, 409, nil)
+	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", fresh1.ID), `{"reviewed_by":"other@ops"}`, 409, nil)
+
+	// 4b. Vanishing/mutating an underlying frozen call STILL triggers 409 REVIEW_DRIFTED.
+	var vanishCreate struct {
+		Review db.PolicyReview `json:"review"`
+	}
+	request(t, handler, "POST", "/api/reviews",
+		`{"prompt":"Kill switch check","summary":"Pause transfers","rationale":"Test vanished call drift","ops":`+killOps+`}`,
+		200, &vanishCreate)
+	if len(vanishCreate.Review.ReviewedCallIDs) != 17 {
+		t.Fatalf("expected 17 frozen call IDs, got %d", len(vanishCreate.Review.ReviewedCallIDs))
+	}
+	requireOK(t, store.DeleteLiveRuns(t.Context()))
+	writesBefore = writeCount()
+	var traceDrift reviewDriftResponse
+	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", vanishCreate.Review.ID), `{"reviewed_by":"naman@ops"}`, 409, &traceDrift)
+	if traceDrift.Code != "REVIEW_DRIFTED" || traceDrift.SupersededReviewID == nil || *traceDrift.SupersededReviewID != vanishCreate.Review.ID ||
+		traceDrift.FreshReview == nil || traceDrift.FreshReview.Status != "pending" ||
+		traceDrift.FreshReview.BaselineEnvRevision != vanishCreate.Review.BaselineEnvRevision ||
+		traceDrift.FreshReview.TraceFingerprint == vanishCreate.Review.TraceFingerprint ||
+		traceDrift.FreshReview.ReportHash == vanishCreate.Review.ReportHash ||
+		len(traceDrift.FreshReview.ReviewedCallIDs) != 16 {
+		t.Fatalf("unexpected vanished-call drift response: %+v", traceDrift)
+	}
+	if writeCount() != writesBefore {
+		t.Fatalf("expected 0 Flagsmith writes on trace drift, got %d", writeCount()-writesBefore)
+	}
 
 	// 5. Verify X-Operator-Id header fallback and POST /api/policies/apply with review_id / expected_report_hash.
 	var reviewForApply struct {
@@ -1141,5 +1187,180 @@ func TestPolicyReviewsAndDriftSafety(t *testing.T) {
 	if len(remainingReviews) != 0 || len(remainingDeployments) != 0 {
 		t.Fatalf("expected demo reset to clear reviews and deployments, got %d reviews, %d deployments",
 			len(remainingReviews), len(remainingDeployments))
+	}
+}
+
+func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
+	store := isolatedStore(t)
+	_, err := seed.SeedAll(t.Context(), store)
+	requireOK(t, err)
+	edgeURL := mockFlagsmith(t)
+	edge := flagsmith.NewEdgeClient(edgeURL, "fixture-server")
+	broker := NewSSEBroker()
+	defer broker.Close()
+
+	server := &Server{
+		Store:      store,
+		Edge:       edge,
+		Management: flagsmith.NewManagementClient(edgeURL, "fixture-org", edge),
+		Broker:     broker,
+		Gateway: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+		}),
+		CORSOrigins: []string{"http://localhost:5173"},
+		OperatorTokens: []config.OperatorCredential{
+			{Token: "op-token-cto", OperatorID: "cto@ops"},
+			{Token: "op-token-sre", OperatorID: "sre@ops"},
+		},
+	}
+	handler := server.Handler()
+
+	doReq := func(method, path, token, body string, extraHeaders map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", token)
+		}
+		for k, v := range extraHeaders {
+			req.Header.Set(k, v)
+		}
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		return res
+	}
+
+	// /healthz and /mcp stay outside operator auth.
+	if res := doReq(http.MethodGet, "/healthz", "", "", nil); res.Code != http.StatusOK {
+		t.Fatalf("GET /healthz without auth returned %d, want 200", res.Code)
+	}
+	if res := doReq(http.MethodPost, "/mcp", "", "", nil); res.Code != http.StatusAccepted {
+		t.Fatalf("POST /mcp without operator auth returned %d, want 202", res.Code)
+	}
+	// CORS preflight on /api/* succeeds without Authorization so browsers can attach Bearer tokens.
+	if res := doReq(http.MethodOptions, "/api/reviews", "", "", map[string]string{"Origin": "http://localhost:5173"}); res.Code != http.StatusNoContent {
+		t.Fatalf("OPTIONS /api/reviews returned %d, want 204", res.Code)
+	}
+
+	protectedRoutes := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/traces", ""},
+		{http.MethodGet, "/api/events", ""},
+		{http.MethodGet, "/api/records", ""},
+		{http.MethodGet, "/api/deployments", ""},
+		{http.MethodGet, "/api/flagsmith/state", ""},
+		{http.MethodGet, "/api/reviews", ""},
+		{http.MethodGet, "/api/reviews/1", ""},
+		{http.MethodGet, "/api/demo/status", ""},
+		{http.MethodPost, "/api/reviews", `{"ops":` + capOps + `}`},
+		{http.MethodPost, "/api/reviews/1/approve", `{}`},
+		{http.MethodPost, "/api/dry-run", `{"ops":` + capOps + `}`},
+		{http.MethodPost, "/api/policies/apply", `{"review_id":1}`},
+		{http.MethodPost, "/api/policies/1/revert", ""},
+		{http.MethodPost, "/api/assistant/draft", `{"prompt":"Cap transfers"}`},
+		{http.MethodPost, "/api/demo/run-batch", ""},
+		{http.MethodPost, "/api/demo/reset", ""},
+	}
+	for _, route := range protectedRoutes {
+		for _, badAuth := range []string{"", "Basic dXNlcjpwYXNz", "Bearer invalid-token"} {
+			res := doReq(route.method, route.path, badAuth, route.body, nil)
+			if res.Code != http.StatusUnauthorized || res.Header().Get("WWW-Authenticate") != "Bearer" {
+				t.Fatalf("%s %s with auth=%q returned %d (WWW-Authenticate=%q), want 401 Bearer",
+					route.method, route.path, badAuth, res.Code, res.Header().Get("WWW-Authenticate"))
+			}
+		}
+	}
+
+	// Authenticated SSE stream works.
+	sseSrv := httptest.NewServer(handler)
+	defer sseSrv.Close()
+	sseCtx, sseCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer sseCancel()
+	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, sseSrv.URL+"/api/events", nil)
+	requireOK(t, err)
+	sseReq.Header.Set("Authorization", "Bearer op-token-cto")
+	sseResp, err := sseSrv.Client().Do(sseReq)
+	requireOK(t, err)
+	sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK || sseResp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("authenticated GET /api/events returned %d (%s)", sseResp.StatusCode, sseResp.Header.Get("Content-Type"))
+	}
+
+	// Authenticated GET /api/traces with limit works.
+	tracesRes := doReq(http.MethodGet, "/api/traces?limit=2", "Bearer op-token-cto", "", nil)
+	if tracesRes.Code != http.StatusOK {
+		t.Fatalf("GET /api/traces?limit=2 returned %d: %s", tracesRes.Code, tracesRes.Body)
+	}
+	var boundedTraces []db.RunWithCalls
+	requireOK(t, json.Unmarshal(tracesRes.Body.Bytes(), &boundedTraces))
+	if len(boundedTraces) != 2 {
+		t.Fatalf("expected 2 bounded traces, got %d", len(boundedTraces))
+	}
+
+	// POST /api/policies/apply rejects missing review_id with 400 Bad Request.
+	missingRevRes := doReq(http.MethodPost, "/api/policies/apply", "Bearer op-token-cto", `{"ops":`+killOps+`}`, nil)
+	if missingRevRes.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/policies/apply without review_id returned %d, want 400: %s", missingRevRes.Code, missingRevRes.Body)
+	}
+
+	// Create review and approve via /api/reviews/{id}/approve with spoofed reviewed_by & X-Operator-Id.
+	createRes := doReq(http.MethodPost, "/api/reviews", "Bearer op-token-cto",
+		`{"prompt":"Cap transfers","summary":"Cap $50","rationale":"Auth test","ops":`+capOps+`}`, nil)
+	if createRes.Code != http.StatusOK {
+		t.Fatalf("POST /api/reviews returned %d: %s", createRes.Code, createRes.Body)
+	}
+	var created struct {
+		Review db.PolicyReview `json:"review"`
+	}
+	requireOK(t, json.Unmarshal(createRes.Body.Bytes(), &created))
+
+	approveRes := doReq(http.MethodPost, fmt.Sprintf("/api/reviews/%d/approve", created.Review.ID),
+		"Bearer op-token-cto", `{"reviewed_by":"fake-cto"}`, map[string]string{"X-Operator-Id": "fake-cto"})
+	if approveRes.Code != http.StatusOK {
+		t.Fatalf("POST /api/reviews/{id}/approve returned %d: %s", approveRes.Code, approveRes.Body)
+	}
+	var approved struct {
+		Review     db.PolicyReview     `json:"review"`
+		Deployment db.PolicyDeployment `json:"deployment"`
+	}
+	requireOK(t, json.Unmarshal(approveRes.Body.Bytes(), &approved))
+	if approved.Review.ReviewedBy == nil || *approved.Review.ReviewedBy != "cto@ops" || approved.Deployment.ApprovedBy != "cto@ops" {
+		t.Fatalf("expected server-derived operator cto@ops, got review=%+v deployment=%+v", approved.Review.ReviewedBy, approved.Deployment.ApprovedBy)
+	}
+
+	// Create another review and approve via /api/policies/apply with second credential & spoofed identity.
+	createRes2 := doReq(http.MethodPost, "/api/reviews", "Bearer op-token-sre",
+		`{"prompt":"Kill switch","summary":"Disable transfers","rationale":"Auth apply test","ops":`+killOps+`}`, nil)
+	if createRes2.Code != http.StatusOK {
+		t.Fatalf("POST /api/reviews (2) returned %d: %s", createRes2.Code, createRes2.Body)
+	}
+	var created2 struct {
+		Review db.PolicyReview `json:"review"`
+	}
+	requireOK(t, json.Unmarshal(createRes2.Body.Bytes(), &created2))
+
+	applyRes := doReq(http.MethodPost, "/api/policies/apply", "Bearer op-token-sre",
+		fmt.Sprintf(`{"review_id":%d,"reviewed_by":"fake-cto"}`, created2.Review.ID),
+		map[string]string{"X-Operator-Id": "fake-cto"})
+	if applyRes.Code != http.StatusOK {
+		t.Fatalf("POST /api/policies/apply with review_id returned %d: %s", applyRes.Code, applyRes.Body)
+	}
+	var applied struct {
+		Review     db.PolicyReview     `json:"review"`
+		Deployment db.PolicyDeployment `json:"deployment"`
+	}
+	requireOK(t, json.Unmarshal(applyRes.Body.Bytes(), &applied))
+	if applied.Review.ReviewedBy == nil || *applied.Review.ReviewedBy != "sre@ops" || applied.Deployment.ApprovedBy != "sre@ops" {
+		t.Fatalf("expected server-derived operator sre@ops, got review=%+v deployment=%+v", applied.Review.ReviewedBy, applied.Deployment.ApprovedBy)
+	}
+
+	// Revert succeeds with valid token.
+	revertRes := doReq(http.MethodPost, fmt.Sprintf("/api/policies/%d/revert", applied.Deployment.ID), "Bearer op-token-sre", "", nil)
+	if revertRes.Code != http.StatusOK {
+		t.Fatalf("POST /api/policies/{id}/revert returned %d: %s", revertRes.Code, revertRes.Body)
 	}
 }

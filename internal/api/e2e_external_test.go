@@ -620,7 +620,7 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 		}
 		httpJSONRequest(t, apiClient, http.MethodPost, httpServer.URL+"/api/reviews", body, http.StatusOK, &resp)
 		review1 = resp.Review
-		if review1.ID == 0 || review1.Status != "pending" {
+		if review1.ID == 0 || review1.Status != "pending" || len(review1.ReviewedCallIDs) != 5 {
 			t.Fatalf("unexpected created review: %+v", review1)
 		}
 

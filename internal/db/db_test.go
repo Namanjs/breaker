@@ -248,6 +248,7 @@ func TestStore(t *testing.T) {
 			OpsJSON:             json.RawMessage(`[{"type":"upsert_segment_override","feature_name":"policy_transfer_funds"}]`),
 			BaselineEnvRevision: "base-rev-1",
 			TraceFingerprint:    "trace-fp-1",
+			ReviewedCallIDs:     []int64{101, 102},
 			ReportJSON:          json.RawMessage(`{"total_calls":15,"blocked_count":2}`),
 			ReportHash:          "report-hash-1",
 		}
@@ -258,11 +259,13 @@ func TestStore(t *testing.T) {
 		requireOK(t, err)
 		if got1.ID != rev1ID || got1.Status != "pending" || got1.BaselineEnvRevision != "base-rev-1" ||
 			got1.TraceFingerprint != "trace-fp-1" || got1.ReportHash != "report-hash-1" ||
+			len(got1.ReviewedCallIDs) != 2 || got1.ReviewedCallIDs[0] != 101 || got1.ReviewedCallIDs[1] != 102 ||
 			got1.ReviewedBy != nil || got1.SupersededByReviewID != nil || got1.DeploymentID != nil || got1.DecidedAt != nil {
 			t.Fatalf("GetPolicyReview(rev1) = %+v", got1)
 		}
 
 		rev2 := rev1
+		rev2.ReviewedCallIDs = nil
 		rev2.BaselineEnvRevision = "base-rev-2"
 		rev2.ReportHash = "report-hash-2"
 		rev2ID, err := store.InsertPolicyReview(ctx, rev2)
@@ -329,6 +332,56 @@ func TestStore(t *testing.T) {
 		requireOK(t, err)
 		if len(remaining) != 0 {
 			t.Fatalf("expected 0 reviews after DeletePolicyReviews, got %+v", remaining)
+		}
+	})
+
+	t.Run("ListRunsByCallIDs freezes exact calls across new runs and new steps", func(t *testing.T) {
+		requireOK(t, store.DeleteLiveRuns(ctx))
+		requireOK(t, store.DeleteSeededRuns(ctx))
+
+		t1 := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+		t2 := t1.Add(time.Minute)
+		t3 := t2.Add(time.Minute)
+		requireOK(t, store.UpsertAgentRun(ctx, AgentRun{RunID: "freeze-run-1", Source: "live", Status: "running", CreatedAt: t1}))
+		requireOK(t, store.UpsertAgentRun(ctx, AgentRun{RunID: "freeze-run-2", Source: "live", Status: "completed", CreatedAt: t2}))
+
+		makeCall := func(runID string, step int, tool string) int64 {
+			id, err := store.InsertToolCall(ctx, ToolCall{
+				RunID: runID, StepIndex: step, ToolName: tool, Decision: "ALLOWED",
+				ArgumentsJSON: json.RawMessage(`{}`), ResolvedTraitsJSON: json.RawMessage(`{}`), ResponseJSON: json.RawMessage(`{}`),
+			})
+			requireOK(t, err)
+			return id
+		}
+		c1 := makeCall("freeze-run-1", 1, "read_data")
+		c2 := makeCall("freeze-run-1", 2, "transfer_funds")
+		c3 := makeCall("freeze-run-2", 1, "send_message")
+
+		frozenIDs := []int64{c1, c2, c3}
+
+		// Add both a brand-new run and a brand-new step onto an existing frozen run.
+		requireOK(t, store.UpsertAgentRun(ctx, AgentRun{RunID: "freeze-run-3", Source: "live", Status: "completed", CreatedAt: t3}))
+		_ = makeCall("freeze-run-3", 1, "transfer_funds")
+		_ = makeCall("freeze-run-1", 3, "send_message")
+
+		recent2, err := store.ListRecentRunsWithCalls(ctx, "", 2)
+		requireOK(t, err)
+		if len(recent2) != 2 || recent2[0].RunID != "freeze-run-3" || recent2[1].RunID != "freeze-run-2" {
+			t.Fatalf("ListRecentRunsWithCalls(2) = %+v", recent2)
+		}
+
+		frozen, err := store.ListRunsByCallIDs(ctx, frozenIDs)
+		requireOK(t, err)
+		if len(frozen) != 2 ||
+			frozen[0].RunID != "freeze-run-2" || len(frozen[0].Calls) != 1 || frozen[0].Calls[0].ID != c3 ||
+			frozen[1].RunID != "freeze-run-1" || len(frozen[1].Calls) != 2 || frozen[1].Calls[0].ID != c1 || frozen[1].Calls[1].ID != c2 {
+			t.Fatalf("ListRunsByCallIDs() returned unexpected runs/calls: %+v", frozen)
+		}
+
+		empty, err := store.ListRunsByCallIDs(ctx, nil)
+		requireOK(t, err)
+		if empty == nil || len(empty) != 0 {
+			t.Fatalf("ListRunsByCallIDs(nil) = %+v, want empty slice", empty)
 		}
 	})
 }

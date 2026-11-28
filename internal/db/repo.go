@@ -83,6 +83,7 @@ type PolicyReview struct {
 	OpsJSON              json.RawMessage `json:"ops_json"`
 	BaselineEnvRevision  string          `json:"baseline_env_revision"`
 	TraceFingerprint     string          `json:"trace_fingerprint"`
+	ReviewedCallIDs      []int64         `json:"reviewed_call_ids"`
 	ReportJSON           json.RawMessage `json:"report_json"`
 	ReportHash           string          `json:"report_hash"`
 	Status               string          `json:"status"`
@@ -93,6 +94,11 @@ type PolicyReview struct {
 	DecidedAt            *time.Time      `json:"decided_at,omitempty"`
 }
 
+const (
+	MaxReplayRuns  = 200
+	MaxReplayCalls = 2000
+)
+
 const recordColumns = "record_id, kind, owner_name, tier, env, title, amount, transferred_amount, status"
 const runColumns = "run_id, source, agent_id, env, record_id, tier, task_id, request_message, final_reply, status, created_at"
 const callColumns = `id, run_id, step_index, tool_name, arguments_json, resolved_traits_json, decision,
@@ -101,7 +107,7 @@ const callColumns = `id, run_id, step_index, tool_name, arguments_json, resolved
 const deploymentColumns = `id, prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
 	status, approval_mode, review_id, approved_by, created_at, rolled_back_at`
 const reviewColumns = `id, prompt, summary, rationale, ops_json, baseline_env_revision, trace_fingerprint,
-	report_json, report_hash, status, reviewed_by, superseded_by_review_id, deployment_id, created_at, decided_at`
+	reviewed_call_ids, report_json, report_hash, status, reviewed_by, superseded_by_review_id, deployment_id, created_at, decided_at`
 
 func (s *Store) UpsertRecord(ctx context.Context, record OpsRecord) error {
 	return s.insertRecord(ctx, record, `DO UPDATE SET
@@ -221,9 +227,18 @@ func (s *Store) InsertToolCall(ctx context.Context, call ToolCall) (int64, error
 	return id, err
 }
 
-// ListRunsWithCalls lists runs with their calls, defaulting to the seeded and live sources.
+// ListRunsWithCalls lists recent runs with their calls, bounded by MaxReplayRuns.
 func (s *Store) ListRunsWithCalls(ctx context.Context, sourceFilter string) ([]RunWithCalls, error) {
-	return queryMany[RunWithCalls](ctx, s, `
+	return s.ListRecentRunsWithCalls(ctx, sourceFilter, MaxReplayRuns)
+}
+
+// ListRecentRunsWithCalls lists up to maxRuns recent runs with their calls,
+// defaulting to the seeded and live sources.
+func (s *Store) ListRecentRunsWithCalls(ctx context.Context, sourceFilter string, maxRuns int) ([]RunWithCalls, error) {
+	if maxRuns <= 0 {
+		maxRuns = MaxReplayRuns
+	}
+	runs, err := queryMany[RunWithCalls](ctx, s, `
 		SELECT `+runColumns+`,
 			COALESCE((
 				SELECT jsonb_agg(to_jsonb(call) ORDER BY call.step_index, call.id)
@@ -231,7 +246,35 @@ func (s *Store) ListRunsWithCalls(ctx context.Context, sourceFilter string) ([]R
 			), '[]'::jsonb) AS calls
 		FROM agent_runs AS run
 		WHERE $1 = 'all' OR ($1 = '' AND run.source IN ('seeded', 'live')) OR run.source = $1
-		ORDER BY run.created_at DESC, run.run_id`, sourceFilter)
+		ORDER BY run.created_at DESC, run.run_id
+		LIMIT $2`, sourceFilter, maxRuns)
+	if err == nil && runs == nil {
+		runs = []RunWithCalls{}
+	}
+	return runs, err
+}
+
+// ListRunsByCallIDs returns only the exact frozen tool_calls identified by callIDs,
+// grouped into their parent runs and ordered identically to ListRecentRunsWithCalls.
+func (s *Store) ListRunsByCallIDs(ctx context.Context, callIDs []int64) ([]RunWithCalls, error) {
+	if len(callIDs) == 0 {
+		return []RunWithCalls{}, nil
+	}
+	runs, err := queryMany[RunWithCalls](ctx, s, `
+		SELECT `+runColumns+`, matched.calls
+		FROM agent_runs AS run
+		JOIN (
+			SELECT call.run_id AS matched_run_id,
+				jsonb_agg(to_jsonb(call) ORDER BY call.step_index, call.id) AS calls
+			FROM tool_calls AS call
+			WHERE call.id = ANY($1)
+			GROUP BY call.run_id
+		) AS matched ON matched.matched_run_id = run.run_id
+		ORDER BY run.created_at DESC, run.run_id`, callIDs)
+	if err == nil && runs == nil {
+		runs = []RunWithCalls{}
+	}
+	return runs, err
 }
 
 func (s *Store) GetToolCall(ctx context.Context, id int64) (ToolCall, error) {
@@ -275,15 +318,19 @@ func (s *Store) InsertPolicyReview(ctx context.Context, review PolicyReview) (in
 	if status == "" {
 		status = "pending"
 	}
+	reviewedCallIDs := review.ReviewedCallIDs
+	if reviewedCallIDs == nil {
+		reviewedCallIDs = []int64{}
+	}
 	var id int64
 	err := s.executor().QueryRow(ctx, `
 		INSERT INTO policy_reviews (
 			prompt, summary, rationale, ops_json, baseline_env_revision, trace_fingerprint,
-			report_json, report_hash, status, reviewed_by, superseded_by_review_id, deployment_id, decided_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+			reviewed_call_ids, report_json, report_hash, status, reviewed_by, superseded_by_review_id, deployment_id, decided_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		RETURNING id`,
 		review.Prompt, review.Summary, review.Rationale, review.OpsJSON, review.BaselineEnvRevision,
-		review.TraceFingerprint, review.ReportJSON, review.ReportHash, status, review.ReviewedBy,
+		review.TraceFingerprint, reviewedCallIDs, review.ReportJSON, review.ReportHash, status, review.ReviewedBy,
 		review.SupersededByReviewID, review.DeploymentID, review.DecidedAt).Scan(&id)
 	return id, err
 }
