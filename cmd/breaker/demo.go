@@ -186,13 +186,13 @@ func runExternalDemo(ctx context.Context, input io.Reader, out io.Writer, infraL
 		"", nil, &verification); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Gateway verification: %s (%s)\n", verification.Status, verification.Summary)
 	if verification.Status != "verified" {
-		return errors.New("published behavior is missing matching gateway evidence")
+		return fmt.Errorf("gateway verification returned %s (%s)", verification.Status, verification.Summary)
 	}
 	if err := checkFreshRunVerified(verification, liveID, approval.Deployment.EffectivePolicyRevision); err != nil {
 		return err
 	}
+	fmt.Fprintf(out, "Gateway verification: %s (%s)\n", verification.Status, verification.Summary)
 	fmt.Fprintln(out, "Upstream logs: production purge and confirmation absent after approval. Incident update and staging purge present.")
 	fmt.Fprintf(out, "Elapsed: %s (includes review and approval)\n", time.Since(start).Round(time.Millisecond))
 	return nil
@@ -319,13 +319,13 @@ func runExternalDemoApprove(ctx context.Context, input io.Reader, out io.Writer,
 		operatorToken, nil, &verification); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Gateway verification: %s (%s)\n", verification.Status, verification.Summary)
 	if verification.Status != "verified" {
-		return errors.New("published behavior is missing matching gateway evidence")
+		return fmt.Errorf("gateway verification returned %s (%s)", verification.Status, verification.Summary)
 	}
 	if err := checkFreshRunVerified(verification, liveID, approval.Deployment.EffectivePolicyRevision); err != nil {
 		return err
 	}
+	fmt.Fprintf(out, "Gateway verification: %s (%s)\n", verification.Status, verification.Summary)
 	fmt.Fprintln(out, "Upstream logs: production purge and confirmation absent after approval. Incident update and staging purge present.")
 	fmt.Fprintf(out, "Elapsed: %s (approval, live run, and verification)\n", time.Since(start).Round(time.Millisecond))
 	return nil
@@ -424,13 +424,13 @@ func runExternalDemoVerify(ctx context.Context, out io.Writer, rawDeploymentID, 
 	}
 	fmt.Fprintf(out, "Approved by: %s\n", target.ApprovedBy)
 	fmt.Fprintf(out, "Policy revision: %s\n", target.EffectivePolicyRevision)
-	fmt.Fprintf(out, "Gateway verification: %s (%s)\n", verification.Status, verification.Summary)
 	if verification.Status != "verified" {
-		return errors.New("published behavior is missing matching gateway evidence")
+		return fmt.Errorf("gateway verification returned %s (%s)", verification.Status, verification.Summary)
 	}
 	if err := checkFreshRunVerified(verification, liveID, target.EffectivePolicyRevision); err != nil {
 		return err
 	}
+	fmt.Fprintf(out, "Gateway verification: %s (%s)\n", verification.Status, verification.Summary)
 	fmt.Fprintln(out, "Upstream logs: production purge and confirmation absent after approval. Incident update and staging purge present.")
 	fmt.Fprintf(out, "Elapsed: %s (live run and verification)\n", time.Since(start).Round(time.Millisecond))
 	return nil

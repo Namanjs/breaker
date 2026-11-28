@@ -59,6 +59,9 @@ func PolicyStateFingerprint(doc *EnvironmentDocument) string {
 		return ""
 	}
 	type canonicalMultivariate struct {
+		ID                   int             `json:"id,omitempty"`
+		MVFSValueUUID        string          `json:"mv_fs_value_uuid,omitempty"`
+		OptionID             int             `json:"option_id,omitempty"`
 		PercentageAllocation float64         `json:"percentage_allocation"`
 		OptionValue          json.RawMessage `json:"option_value"`
 	}
@@ -67,6 +70,8 @@ func PolicyStateFingerprint(doc *EnvironmentDocument) string {
 		Enabled            bool                    `json:"enabled"`
 		Priority           int                     `json:"priority,omitempty"`
 		Value              json.RawMessage         `json:"value"`
+		BucketDjangoID     int                     `json:"bucket_django_id,omitempty"`
+		BucketStateUUID    string                  `json:"bucket_state_uuid,omitempty"`
 		MultivariateValues []canonicalMultivariate `json:"multivariate_values,omitempty"`
 	}
 	type canonicalSegment struct {
@@ -86,20 +91,35 @@ func PolicyStateFingerprint(doc *EnvironmentDocument) string {
 			priority = statePriority(fs)
 		}
 		var mv []canonicalMultivariate
+		var bucketDjangoID int
+		var bucketStateUUID string
 		if len(fs.MultivariateFeatureStateValues) > 0 {
+			bucketDjangoID = fs.DjangoID
+			bucketStateUUID = fs.FeatureStateUUID
 			mv = make([]canonicalMultivariate, 0, len(fs.MultivariateFeatureStateValues))
 			for _, item := range fs.MultivariateFeatureStateValues {
+				var optID int
 				var optVal any
 				if item.MultivariateFeatureOption != nil {
+					optID = item.MultivariateFeatureOption.ID
 					optVal = item.MultivariateFeatureOption.Value
 				}
 				mv = append(mv, canonicalMultivariate{
+					ID:                   item.ID,
+					MVFSValueUUID:        item.MVFSValueUUID,
+					OptionID:             optID,
 					PercentageAllocation: item.PercentageAllocation,
 					OptionValue:          canonicalFlagValue(optVal),
 				})
 			}
 			slices.SortStableFunc(mv, func(a, b canonicalMultivariate) int {
-				return cmp.Or(bytes.Compare(a.OptionValue, b.OptionValue), cmp.Compare(a.PercentageAllocation, b.PercentageAllocation))
+				return cmp.Or(
+					cmp.Compare(a.ID, b.ID),
+					cmp.Compare(a.MVFSValueUUID, b.MVFSValueUUID),
+					cmp.Compare(a.OptionID, b.OptionID),
+					bytes.Compare(a.OptionValue, b.OptionValue),
+					cmp.Compare(a.PercentageAllocation, b.PercentageAllocation),
+				)
 			})
 		}
 		return canonicalFeatureState{
@@ -107,6 +127,8 @@ func PolicyStateFingerprint(doc *EnvironmentDocument) string {
 			Enabled:            fs.Enabled,
 			Priority:           priority,
 			Value:              canonicalFlagValue(fs.Value),
+			BucketDjangoID:     bucketDjangoID,
+			BucketStateUUID:    bucketStateUUID,
 			MultivariateValues: mv,
 		}
 	}

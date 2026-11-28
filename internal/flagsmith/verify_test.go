@@ -247,13 +247,24 @@ func TestPolicyStateFingerprintIgnoresTimestampAndCoversSegmentRules(t *testing.
 		t.Fatal("PolicyStateFingerprint failed to detect identity override change")
 	}
 
-	// Changing multivariate_feature_state_values MUST change PolicyStateFingerprint.
+	// Changing multivariate_feature_state_values or swapping variant IDs MUST change PolicyStateFingerprint.
 	doc5, err := parseEnvironmentDocument(raw1)
 	requireOK(t, err)
 	doc5.FeatureStates[0].MultivariateFeatureStateValues = []MultivariateFeatureStateValue{
-		{PercentageAllocation: 50, MultivariateFeatureOption: &MultivariateFeatureOption{Value: "variant-a"}},
+		{ID: 10, MVFSValueUUID: "mv-1", PercentageAllocation: 50, MultivariateFeatureOption: &MultivariateFeatureOption{ID: 100, Value: "variant-a"}},
+		{ID: 20, MVFSValueUUID: "mv-2", PercentageAllocation: 50, MultivariateFeatureOption: &MultivariateFeatureOption{ID: 200, Value: "variant-b"}},
 	}
 	if PolicyStateFingerprint(doc1) == PolicyStateFingerprint(doc5) {
 		t.Fatal("PolicyStateFingerprint failed to detect multivariate allocation change")
+	}
+
+	doc6, err := parseEnvironmentDocument(raw1)
+	requireOK(t, err)
+	doc6.FeatureStates[0].MultivariateFeatureStateValues = []MultivariateFeatureStateValue{
+		{ID: 20, MVFSValueUUID: "mv-2", PercentageAllocation: 50, MultivariateFeatureOption: &MultivariateFeatureOption{ID: 100, Value: "variant-a"}},
+		{ID: 10, MVFSValueUUID: "mv-1", PercentageAllocation: 50, MultivariateFeatureOption: &MultivariateFeatureOption{ID: 200, Value: "variant-b"}},
+	}
+	if PolicyStateFingerprint(doc5) == PolicyStateFingerprint(doc6) {
+		t.Fatal("PolicyStateFingerprint failed to detect swapped multivariate variant IDs")
 	}
 }

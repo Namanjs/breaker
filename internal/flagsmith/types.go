@@ -47,6 +47,8 @@ type Feature struct {
 }
 
 type FeatureState struct {
+	DjangoID                       int                             `json:"django_id,omitempty"`
+	FeatureStateUUID               string                          `json:"featurestate_uuid,omitempty"`
 	Feature                        Feature                         `json:"feature"`
 	Enabled                        bool                            `json:"enabled"`
 	Value                          any                             `json:"feature_state_value"`
@@ -55,11 +57,14 @@ type FeatureState struct {
 }
 
 type MultivariateFeatureStateValue struct {
+	ID                        int                        `json:"id,omitempty"`
+	MVFSValueUUID             string                     `json:"mv_fs_value_uuid,omitempty"`
 	PercentageAllocation      float64                    `json:"percentage_allocation"`
 	MultivariateFeatureOption *MultivariateFeatureOption `json:"multivariate_feature_option,omitempty"`
 }
 
 type MultivariateFeatureOption struct {
+	ID    int `json:"id,omitempty"`
 	Value any `json:"value"`
 }
 

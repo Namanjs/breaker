@@ -1293,8 +1293,10 @@ func TestExternalDemoTwoPersonCLI(t *testing.T) {
 	// demo verify MUST fail instead of claiming verified from earlier runs under the old revision.
 	mock.setFlag(t, flagsmith.AutoApproveFlag, true, nil)
 	requireOK(t, poller.SyncNow(t.Context()))
-	if out, err := runCLI("bob-approver-tok", "", "demo", "verify", depID, baselineID, infraLog, notifyLog); err == nil || !strings.Contains(out, "was not verified under deployment revision") {
-		t.Fatalf("expected demo verify to fail when fresh run is on a newer revision, got err=%v\n%s", err, out)
+	if out, err := runCLI("bob-approver-tok", "", "demo", "verify", depID, baselineID, infraLog, notifyLog); err == nil ||
+		!strings.Contains(out, "was not verified under deployment revision") ||
+		strings.Contains(out, "Gateway verification: verified") {
+		t.Fatalf("expected demo verify to fail without printing verified when fresh run is on a newer revision, got err=%v\n%s", err, out)
 	}
 
 	// If Flagsmith policy drifts off, demo verify must refuse BEFORE attempting a prod purge.
