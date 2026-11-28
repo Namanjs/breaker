@@ -47,8 +47,10 @@ type upstreamSession struct {
 }
 
 type resolvedUpstream struct {
-	name    string
-	command []string
+	name       string
+	command    []string
+	env        map[string]string
+	isStoreMCP bool
 }
 
 type Gateway struct {
@@ -116,6 +118,7 @@ func NewGateway(ctx context.Context, cfg config.Config, store *db.Store, edge *f
 	toolOwner := make(map[string]string)
 	for _, spec := range specs {
 		cmd := exec.Command(spec.command[0], spec.command[1:]...)
+		cmd.Env = buildUpstreamEnv(spec, cfg.DatabaseURL)
 		cmd.Stderr = os.Stderr
 		client := sdk.NewClient(&sdk.Implementation{Name: "breaker-upstream", Version: "1.0.0"}, nil)
 		session, err := client.Connect(ctx, &sdk.CommandTransport{Command: cmd}, nil)
@@ -171,7 +174,7 @@ func resolveUpstreamSpecs(cfg config.Config) ([]resolvedUpstream, error) {
 			if err != nil || len(parts) == 0 || parts[0] == "" {
 				return nil, fmt.Errorf("UPSTREAMS[%d] (%s): command must be an executable followed by optional quoted arguments", i, name)
 			}
-			resolved = append(resolved, resolvedUpstream{name: name, command: parts})
+			resolved = append(resolved, resolvedUpstream{name: name, command: parts, env: spec.Env})
 		}
 		return resolved, nil
 	}
@@ -182,7 +185,47 @@ func resolveUpstreamSpecs(cfg config.Config) ([]resolvedUpstream, error) {
 		}
 		return []resolvedUpstream{{name: "upstream", command: parts}}, nil
 	}
-	return []resolvedUpstream{{name: "store-mcp", command: []string{os.Args[0], "store-mcp"}}}, nil
+	return []resolvedUpstream{{name: "store-mcp", command: []string{os.Args[0], "store-mcp"}, isStoreMCP: true}}, nil
+}
+
+// buildUpstreamEnv enforces credential inheritance isolation by giving child MCP
+// subprocesses only an allowlisted non-secret runtime environment plus explicit
+// per-upstream overrides (or DATABASE_URL for the built-in store-mcp).
+func buildUpstreamEnv(spec resolvedUpstream, databaseURL string) []string {
+	allowlist := []string{
+		"PATH", "HOME", "TMPDIR", "USER", "LANG", "LC_ALL", "TZ",
+		"GOCACHE", "GOPATH", "GOMODCACHE", "SYSTEMROOT",
+	}
+	values := make(map[string]string, len(allowlist)+len(spec.env)+1)
+	for _, key := range allowlist {
+		if val, ok := os.LookupEnv(key); ok {
+			values[key] = val
+		}
+	}
+	if spec.isStoreMCP {
+		dbURL := strings.TrimSpace(databaseURL)
+		if dbURL == "" {
+			dbURL = config.DatabaseURLFromEnv()
+		}
+		values["DATABASE_URL"] = dbURL
+	} else {
+		for k, v := range spec.env {
+			key := strings.TrimSpace(k)
+			if key != "" && !strings.Contains(key, "=") {
+				values[key] = v
+			}
+		}
+	}
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+values[k])
+	}
+	return out
 }
 
 func validateClientTokens(creds []config.ClientCredential) ([]config.ClientCredential, error) {

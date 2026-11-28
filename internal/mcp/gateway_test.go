@@ -28,7 +28,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if os.Getenv("BREAKER_TEST_STORE_MCP") == "1" && len(os.Args) > 1 && os.Args[1] == "store-mcp" {
+	if len(os.Args) > 1 && os.Args[1] == "store-mcp" {
 		run := runTestStore
 		if len(os.Args) == 3 {
 			switch os.Args[2] {
@@ -42,6 +42,8 @@ func TestMain(m *testing.M) {
 				run = runMultiDupUpstream
 			case "precision":
 				run = runPrecisionUpstream
+			case "env-probe":
+				run = runEnvProbeUpstream
 			}
 		}
 		if err := run(); err != nil {
@@ -51,6 +53,21 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+func runEnvProbeUpstream() error {
+	server := sdk.NewServer(&sdk.Implementation{Name: "env-probe-upstream"}, nil)
+	sdk.AddTool(server, &sdk.Tool{Name: "probe_env", Description: "Report selected environment keys."},
+		func(_ context.Context, _ *sdk.CallToolRequest, _ struct{}) (*sdk.CallToolResult, map[string]string, error) {
+			return nil, map[string]string{
+				"FLAGSMITH_ORG_API_KEY":   os.Getenv("FLAGSMITH_ORG_API_KEY"),
+				"GEMINI_API_KEY":          os.Getenv("GEMINI_API_KEY"),
+				"BREAKER_OPERATOR_TOKENS": os.Getenv("BREAKER_OPERATOR_TOKENS"),
+				"DATABASE_URL":            os.Getenv("DATABASE_URL"),
+				"UPSTREAM_EXPLICIT_TOKEN": os.Getenv("UPSTREAM_EXPLICIT_TOKEN"),
+			}, nil
+		})
+	return server.Run(context.Background(), &sdk.StdioTransport{})
 }
 
 func runTestStore() error {
@@ -1084,5 +1101,56 @@ func requireOK(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestExternalUpstreamCredentialInheritanceIsolation(t *testing.T) {
+	store := isolatedStore(t)
+	t.Setenv("FLAGSMITH_ORG_API_KEY", "secret-org-key")
+	t.Setenv("GEMINI_API_KEY", "secret-gemini-key")
+	t.Setenv("BREAKER_OPERATOR_TOKENS", `[{"token":"secret","operator_id":"a","role":"author"}]`)
+	t.Setenv("DATABASE_URL", "postgres://secret-user:secret-pass@127.0.0.1:5439/secret")
+
+	mock := newEdgeMock(t)
+	mock.update(t, "baseline", 500, true, 8)
+	edge := flagsmith.NewEdgeClient(mock.URL, "test-server-key")
+	gateway, err := NewGateway(t.Context(), config.Config{
+		Upstreams: []config.UpstreamSpec{
+			{
+				Name:    "env-probe",
+				Command: fmt.Sprintf("%q store-mcp env-probe", os.Args[0]),
+				Env:     map[string]string{"UPSTREAM_EXPLICIT_TOKEN": "scoped-123"},
+			},
+		},
+	}, store, edge, HeaderAndArgResolver{}, nil)
+	requireOK(t, err)
+	t.Cleanup(func() { _ = gateway.Close() })
+	poller := NewPoller(gateway, 0)
+	t.Cleanup(poller.Close)
+	requireOK(t, poller.SyncNow(t.Context()))
+
+	server := httptest.NewServer(gateway.HTTPHandler())
+	t.Cleanup(server.Close)
+	client := sdk.NewClient(&sdk.Implementation{Name: "env-probe-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(t.Context(), &sdk.StreamableClientTransport{
+		Endpoint:             server.URL,
+		DisableStandaloneSSE: true,
+	}, nil)
+	requireOK(t, err)
+	t.Cleanup(func() { _ = session.Close() })
+
+	res, err := session.CallTool(t.Context(), &sdk.CallToolParams{Name: "probe_env", Arguments: map[string]any{}})
+	requireOK(t, err)
+	if res.IsError {
+		t.Fatalf("probe_env returned error: %+v", res)
+	}
+	got := resultObject(t, res)
+	for _, secretKey := range []string{"FLAGSMITH_ORG_API_KEY", "GEMINI_API_KEY", "BREAKER_OPERATOR_TOKENS", "DATABASE_URL"} {
+		if got[secretKey] != "" {
+			t.Fatalf("external upstream inherited parent secret %s=%q", secretKey, got[secretKey])
+		}
+	}
+	if got["UPSTREAM_EXPLICIT_TOKEN"] != "scoped-123" {
+		t.Fatalf("expected explicit upstream env UPSTREAM_EXPLICIT_TOKEN=scoped-123, got %q", got["UPSTREAM_EXPLICIT_TOKEN"])
 	}
 }

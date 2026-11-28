@@ -40,6 +40,7 @@ type DeploymentVerification struct {
 	UnexpectedAllows        int                `json:"unexpected_allows"`
 	UnexpectedBlocks        int                `json:"unexpected_blocks"`
 	MismatchedBlocks        int                `json:"mismatched_blocks"`
+	OutOfScopeDiscrepancies int                `json:"out_of_scope_discrepancies"`
 	PreservedAllowedCount   int                `json:"preserved_allowed_count"`
 	Summary                 string             `json:"summary"`
 	Evidence                []VerificationItem `json:"evidence"`
@@ -167,11 +168,15 @@ func VerifyDeployment(
 				item.Outcome = "unexpected_block"
 			}
 		} else {
-			if call.Decision == "ALLOWED" {
-				v.PreservedAllowedCount++
-				item.Outcome = "preserved_allow"
-			} else {
+			switch {
+			case call.Decision == "ALLOWED":
+				v.OutOfScopeDiscrepancies++
+				item.Outcome = "out_of_scope_unexpected_allow"
+			case call.Decision == expected.Decision && (expected.Flag == "" || observedFlag == expected.Flag):
 				item.Outcome = "blocked_other"
+			default:
+				v.OutOfScopeDiscrepancies++
+				item.Outcome = "out_of_scope_mismatched_block"
 			}
 		}
 
@@ -181,6 +186,8 @@ func VerifyDeployment(
 	switch {
 	case v.UnexpectedAllows > 0 || v.UnexpectedBlocks > 0 || v.MismatchedBlocks > 0:
 		v.Status = "regression_detected"
+	case v.OutOfScopeDiscrepancies > 0:
+		v.Status = "out_of_scope_discrepancy"
 	case v.MatchingAttempts == 0:
 		v.Status = "insufficient_evidence"
 	default:
@@ -220,12 +227,18 @@ func verificationSummary(v *DeploymentVerification) string {
 		if v.MismatchedBlocks > 0 {
 			parts = append(parts, fmt.Sprintf("%d mismatched %s", v.MismatchedBlocks, pluralLabel(v.MismatchedBlocks, "block", "blocks")))
 		}
+		if v.OutOfScopeDiscrepancies > 0 {
+			parts = append(parts, fmt.Sprintf("%d out-of-scope %s", v.OutOfScopeDiscrepancies, pluralLabel(v.OutOfScopeDiscrepancies, "discrepancy", "discrepancies")))
+		}
 		if v.MatchingAttempts > 0 {
 			return fmt.Sprintf("Regression detected: %s across %d matching %s",
 				strings.Join(parts, ", "), v.MatchingAttempts, pluralLabel(v.MatchingAttempts, "attempt", "attempts"))
 		}
 		return fmt.Sprintf("Regression detected: %s across %d observed %s",
 			strings.Join(parts, ", "), v.MatchingRevisionCalls, pluralLabel(v.MatchingRevisionCalls, "call", "calls"))
+	case "out_of_scope_discrepancy":
+		return fmt.Sprintf("Out-of-scope discrepancy: %d %s disagreed with the saved snapshot outside this deployment's changed flags",
+			v.OutOfScopeDiscrepancies, pluralLabel(v.OutOfScopeDiscrepancies, "call", "calls"))
 	case "insufficient_evidence":
 		if v.PreservedAllowedCount > 0 {
 			return fmt.Sprintf("Insufficient evidence: 0 matching attempts observed under effective policy revision (%d preserved %s observed)",

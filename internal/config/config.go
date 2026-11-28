@@ -13,10 +13,18 @@ import (
 	"github.com/kballard/go-shellquote"
 )
 
+const defaultDatabaseURL = "postgres://breaker:breaker@localhost:5439/breaker?sslmode=disable"
+
+// DatabaseURLFromEnv returns DATABASE_URL without loading .env, for isolated child processes.
+func DatabaseURLFromEnv() string {
+	return envOr("DATABASE_URL", defaultDatabaseURL)
+}
+
 // UpstreamSpec configures a named stdio MCP upstream server.
 type UpstreamSpec struct {
-	Name    string `json:"name"`
-	Command string `json:"command"`
+	Name    string            `json:"name"`
+	Command string            `json:"command"`
+	Env     map[string]string `json:"env,omitempty"`
 }
 
 // ClientCredential configures a verified bearer token and its server-bound identity/traits.
@@ -148,6 +156,17 @@ func parseUpstreams(raw string) ([]UpstreamSpec, error) {
 		parts, err := shellquote.Split(spec.Command)
 		if err != nil || len(parts) == 0 || parts[0] == "" {
 			return nil, fmt.Errorf("UPSTREAMS[%d] (%s): command must be an executable followed by optional quoted arguments", i, spec.Name)
+		}
+		if len(spec.Env) > 0 {
+			cleaned := make(map[string]string, len(spec.Env))
+			for k, v := range spec.Env {
+				key := strings.TrimSpace(k)
+				if key == "" || strings.Contains(key, "=") {
+					return nil, fmt.Errorf("UPSTREAMS[%d] (%s): invalid env key %q", i, spec.Name, k)
+				}
+				cleaned[key] = v
+			}
+			spec.Env = cleaned
 		}
 		specs[i] = spec
 	}

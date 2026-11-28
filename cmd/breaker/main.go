@@ -35,6 +35,8 @@ Commands:
   demo propose       Run baseline traffic and draft a review (author token)
   demo approve <review-id> <baseline-run-id> <infra.jsonl> <notify.jsonl>
                      Inspect, approve, rerun, and verify a review (approver token)
+  demo verify <deployment-id> <baseline-run-id> <infra.jsonl> <notify.jsonl>
+                     Rerun post-publish live workflow and verification on an applied deployment
   verify-flagsmith   Verify Flagsmith configuration
   help, -h           Show this help
 `
@@ -77,6 +79,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 			err = runExternalDemoPropose(ctx, stdout)
 		case len(args) == 6 && args[1] == "approve":
 			err = runExternalDemoApprove(ctx, os.Stdin, stdout, args[2], args[3], args[4], args[5])
+		case len(args) == 6 && args[1] == "verify":
+			err = runExternalDemoVerify(ctx, stdout, args[2], args[3], args[4], args[5])
 		case len(args) == 3:
 			err = runExternalDemo(ctx, os.Stdin, stdout, args[1], args[2])
 		default:
@@ -163,14 +167,29 @@ func runSetupCommand(ctx context.Context, command string, dbOnly, external bool,
 }
 
 func runServerCommand(ctx context.Context, command string) error {
+	if command == "store-mcp" {
+		// Database-only startup: avoid loading .env so store-mcp never inherits unrelated secrets.
+		store, err := db.New(ctx, config.DatabaseURLFromEnv())
+		if err != nil {
+			return err
+		}
+		defer store.Close()
+		if err := store.Migrate(ctx); err != nil {
+			return err
+		}
+		err = mcp.RunStoreServer(ctx, store)
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
+		return err
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
-	if command == "serve" {
-		if err := cfg.RequireFlagsmithServerKey(); err != nil {
-			return err
-		}
+	if err := cfg.RequireFlagsmithServerKey(); err != nil {
+		return err
 	}
 
 	store, err := db.New(ctx, cfg.DatabaseURL)
@@ -179,13 +198,6 @@ func runServerCommand(ctx context.Context, command string) error {
 	}
 	defer store.Close()
 	if err := store.Migrate(ctx); err != nil {
-		return err
-	}
-	if command == "store-mcp" {
-		err := mcp.RunStoreServer(ctx, store)
-		if errors.Is(err, context.Canceled) {
-			return nil
-		}
 		return err
 	}
 	return serve(ctx, cfg, store)

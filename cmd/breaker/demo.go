@@ -53,6 +53,34 @@ func connectDemoMCP(ctx context.Context, base, clientToken string) (*sdk.ClientS
 	return session, nil
 }
 
+func preflightDemoMCP(ctx context.Context, base, clientToken string) (*sdk.ClientSession, error) {
+	session, err := connectDemoMCP(ctx, base, clientToken)
+	if err != nil {
+		return nil, err
+	}
+	required := map[string]bool{
+		"purge_cache":          false,
+		"send_confirmation":    false,
+		"post_incident_update": false,
+	}
+	for tool, err := range session.Tools(ctx, nil) {
+		if err != nil {
+			_ = session.Close()
+			return nil, fmt.Errorf("list Breaker MCP tools: %w", err)
+		}
+		if _, wanted := required[tool.Name]; wanted {
+			required[tool.Name] = true
+		}
+	}
+	for name, ok := range required {
+		if !ok {
+			_ = session.Close()
+			return nil, fmt.Errorf("required demo MCP tool %q is not available", name)
+		}
+	}
+	return session, nil
+}
+
 func printReviewPreview(out io.Writer, review db.PolicyReview, report flagsmith.DryRunReport, checks []flagsmith.GuardCheck, baselineID string) {
 	fmt.Fprintf(out, "\nReview #%d · %s\n", review.ID, review.Summary)
 	if strings.TrimSpace(review.ProposedBy) != "" {
@@ -102,7 +130,7 @@ func runExternalDemo(ctx context.Context, input io.Reader, out io.Writer, infraL
 		return errors.New("set BREAKER_DEMO_CLIENT_TOKEN to a client credential")
 	}
 	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
-	session, err := connectDemoMCP(ctx, base, cfg.DemoClientToken)
+	session, err := preflightDemoMCP(ctx, base, cfg.DemoClientToken)
 	if err != nil {
 		return err
 	}
@@ -180,7 +208,7 @@ func runExternalDemoPropose(ctx context.Context, out io.Writer) error {
 		return errors.New("set BREAKER_DEMO_CLIENT_TOKEN to a client credential")
 	}
 	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
-	session, err := connectDemoMCP(ctx, base, cfg.DemoClientToken)
+	session, err := preflightDemoMCP(ctx, base, cfg.DemoClientToken)
 	if err != nil {
 		return err
 	}
@@ -250,6 +278,11 @@ func runExternalDemoApprove(ctx context.Context, input io.Reader, out io.Writer,
 	if err := checkDemoLogs(infraLog, notifyLog, baselineID, ""); err != nil {
 		return err
 	}
+	session, err := preflightDemoMCP(ctx, base, cfg.DemoClientToken)
+	if err != nil {
+		return err
+	}
+	defer session.Close()
 	printReviewPreview(out, review, report, nil, baselineID)
 	if err := readApprovalConfirmation(ctx, input, out); err != nil {
 		return err
@@ -268,14 +301,10 @@ func runExternalDemoApprove(ctx context.Context, input io.Reader, out io.Writer,
 	fmt.Fprintf(out, "Proposed by: %s\n", approval.Deployment.ProposedBy)
 	fmt.Fprintf(out, "Approved by: %s\n", approval.Deployment.ApprovedBy)
 	fmt.Fprintf(out, "Policy revision: %s\n", approval.Deployment.EffectivePolicyRevision)
+	fmt.Fprintf(out, "Rerun verification: BREAKER_OPERATOR_TOKEN=<approver-token> breaker demo verify %d %s %s %s\n",
+		approval.Deployment.ID, baselineID, infraLog, notifyLog)
 
-	session, err := connectDemoMCP(ctx, base, cfg.DemoClientToken)
-	if err != nil {
-		return err
-	}
-	defer session.Close()
-
-	liveID := strings.TrimSuffix(baselineID, "-before") + "-after"
+	liveID := "breaker-demo-" + strings.ToLower(rand.Text()) + "-after"
 	if err := runCacheWorkflow(ctx, session, out, liveID, true); err != nil {
 		return err
 	}
@@ -293,6 +322,125 @@ func runExternalDemoApprove(ctx context.Context, input io.Reader, out io.Writer,
 	}
 	fmt.Fprintln(out, "Upstream logs: production purge and confirmation absent after approval. Incident update and staging purge present.")
 	fmt.Fprintf(out, "Elapsed: %s (approval, live run, and verification)\n", time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+func runExternalDemoVerify(ctx context.Context, out io.Writer, rawDeploymentID, baselineID, infraLog, notifyLog string) error {
+	deploymentID, err := strconv.ParseInt(strings.TrimSpace(rawDeploymentID), 10, 64)
+	if err != nil || deploymentID < 1 {
+		return errors.New("deployment-id must be a positive integer")
+	}
+	baselineID = strings.TrimSpace(baselineID)
+	if baselineID == "" {
+		return errors.New("baseline-run-id is required")
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	operatorToken := strings.TrimSpace(os.Getenv("BREAKER_OPERATOR_TOKEN"))
+	if len(cfg.OperatorTokens) > 0 && operatorToken == "" {
+		return errors.New("set BREAKER_OPERATOR_TOKEN to an operator credential")
+	}
+	if len(cfg.ClientTokens) > 0 && cfg.DemoClientToken == "" {
+		return errors.New("set BREAKER_DEMO_CLIENT_TOKEN to a client credential")
+	}
+	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
+	start := time.Now()
+
+	var deployments []db.PolicyDeployment
+	if err := demoAPI(ctx, http.MethodGet, base+"/api/deployments", operatorToken, nil, &deployments); err != nil {
+		return err
+	}
+	var target *db.PolicyDeployment
+	for i := range deployments {
+		if deployments[i].ID == deploymentID {
+			target = &deployments[i]
+			break
+		}
+	}
+	if target == nil {
+		return fmt.Errorf("deployment #%d not found", deploymentID)
+	}
+	if target.Status != "applied" || target.EffectivePolicyRevision == "" {
+		return fmt.Errorf("deployment #%d is %s and cannot be verified", deploymentID, target.Status)
+	}
+	if target.ReviewID == nil || *target.ReviewID <= 0 {
+		return fmt.Errorf("deployment #%d has no linked review", deploymentID)
+	}
+
+	var review db.PolicyReview
+	if err := demoAPI(ctx, http.MethodGet, fmt.Sprintf("%s/api/reviews/%d", base, *target.ReviewID), operatorToken, nil, &review); err != nil {
+		return err
+	}
+	var report flagsmith.DryRunReport
+	if len(review.ReportJSON) > 0 {
+		if err := json.Unmarshal(review.ReportJSON, &report); err != nil {
+			return fmt.Errorf("decode review report: %w", err)
+		}
+	}
+	if err := checkDemoPreview(review.OpsJSON, report.Items, baselineID); err != nil {
+		return fmt.Errorf("deployment #%d baseline mismatch: %w", deploymentID, err)
+	}
+	if err := checkDemoLogs(infraLog, notifyLog, baselineID, ""); err != nil {
+		return err
+	}
+
+	var envSummary flagsmith.EnvironmentSummary
+	if err := demoAPI(ctx, http.MethodGet, base+"/api/flagsmith/state", operatorToken, nil, &envSummary); err != nil {
+		return err
+	}
+	if err := checkActiveProdPurgeBlock(envSummary); err != nil {
+		return err
+	}
+
+	session, err := preflightDemoMCP(ctx, base, cfg.DemoClientToken)
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+
+	liveID := "breaker-demo-" + strings.ToLower(rand.Text()) + "-after"
+	if err := runCacheWorkflow(ctx, session, out, liveID, true); err != nil {
+		return err
+	}
+	if err := checkDemoLogs(infraLog, notifyLog, baselineID, liveID); err != nil {
+		return err
+	}
+	var verification flagsmith.DeploymentVerification
+	if err := demoAPI(ctx, http.MethodGet, fmt.Sprintf("%s/api/deployments/%d/verify", base, deploymentID),
+		operatorToken, nil, &verification); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "\nDeployment #%d\n", target.ID)
+	if strings.TrimSpace(target.ProposedBy) != "" {
+		fmt.Fprintf(out, "Proposed by: %s\n", target.ProposedBy)
+	}
+	fmt.Fprintf(out, "Approved by: %s\n", target.ApprovedBy)
+	fmt.Fprintf(out, "Policy revision: %s\n", target.EffectivePolicyRevision)
+	fmt.Fprintf(out, "Gateway verification: %s (%s)\n", verification.Status, verification.Summary)
+	if verification.Status != "verified" {
+		return errors.New("published behavior is missing matching gateway evidence")
+	}
+	fmt.Fprintln(out, "Upstream logs: production purge and confirmation absent after approval. Incident update and staging purge present.")
+	fmt.Fprintf(out, "Elapsed: %s (live run and verification)\n", time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+func checkActiveProdPurgeBlock(summary flagsmith.EnvironmentSummary) error {
+	flag, ok := summary.Flags["policy_purge_cache"]
+	if !ok || !flag.Enabled || flag.Value == nil {
+		return errors.New("policy_purge_cache is not active in Flagsmith; refusing to run production purge")
+	}
+	raw, ok := flag.Value.(string)
+	if !ok {
+		return errors.New("policy_purge_cache has unexpected non-string value in Flagsmith; refusing to run production purge")
+	}
+	var cfg flagsmith.ToolPolicyConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil || len(cfg.BlockedEnvs) != 1 ||
+		cfg.BlockedEnvs[0] != "prod" || cfg.MaxAmount != nil || len(cfg.ArgRules) != 0 {
+		return errors.New("policy_purge_cache drifted from expected prod block; refusing to run production purge")
+	}
 	return nil
 }
 

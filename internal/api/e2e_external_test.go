@@ -1144,10 +1144,16 @@ func TestExternalDemoTwoPersonCLI(t *testing.T) {
 	store := isolatedStore(t)
 	mock := newExternalMockFlagsmith(t)
 	edge := flagsmith.NewEdgeClient(mock.URL(), "fixture-server")
-	gateway, err := mcp.NewGateway(t.Context(), config.Config{Upstreams: []config.UpstreamSpec{
-		{Name: "infra", Command: shellquote.Join(infra, "--log", infraLog)},
-		{Name: "notify", Command: shellquote.Join(notify, "--log", notifyLog)},
-	}}, store, edge, mcp.HeaderAndArgResolver{}, nil)
+	clientTokensJSON := `[{"token":"demo-mcp-client-tok","agent_id":"demo-infra","allowed_envs":["prod","staging"]}]`
+	gateway, err := mcp.NewGateway(t.Context(), config.Config{
+		Upstreams: []config.UpstreamSpec{
+			{Name: "infra", Command: shellquote.Join(infra, "--log", infraLog)},
+			{Name: "notify", Command: shellquote.Join(notify, "--log", notifyLog)},
+		},
+		ClientTokens: []config.ClientCredential{
+			{Token: "demo-mcp-client-tok", AgentID: "demo-infra", AllowedEnvs: []string{"prod", "staging"}},
+		},
+	}, store, edge, mcp.HeaderAndArgResolver{}, nil)
 	requireOK(t, err)
 	t.Cleanup(func() { requireOK(t, gateway.Close()) })
 	poller := mcp.NewPoller(gateway, 0)
@@ -1175,7 +1181,7 @@ func TestExternalDemoTwoPersonCLI(t *testing.T) {
 	t.Cleanup(server.Close)
 	_, port, _ := strings.Cut(server.URL, "127.0.0.1:")
 
-	runCLI := func(token, input string, args ...string) (string, error) {
+	runCLIWithClient := func(token, clientTok, input string, args ...string) (string, error) {
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, breaker, args...)
@@ -1184,10 +1190,15 @@ func TestExternalDemoTwoPersonCLI(t *testing.T) {
 			"PORT=" + port,
 			"BREAKER_OPERATOR_TOKENS=" + opTokensJSON,
 			"BREAKER_OPERATOR_TOKEN=" + token,
+			"BREAKER_CLIENT_TOKENS=" + clientTokensJSON,
+			"BREAKER_DEMO_CLIENT_TOKEN=" + clientTok,
 		}
 		cmd.Stdin = strings.NewReader(input)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
+	}
+	runCLI := func(token, input string, args ...string) (string, error) {
+		return runCLIWithClient(token, "demo-mcp-client-tok", input, args...)
 	}
 
 	// Single-operator demo fails fast when role tokens are configured.
@@ -1240,6 +1251,10 @@ func TestExternalDemoTwoPersonCLI(t *testing.T) {
 			t.Fatalf("expected preflight error %q before approval, got %v\n%s", tc.want, err, out)
 		}
 	}
+	// Wrong MCP client token must fail preflight before prompting or publishing.
+	if out, err := runCLIWithClient("bob-approver-tok", "wrong-client-tok", "approve\n", "demo", "approve", reviewID, baselineID, infraLog, notifyLog); err == nil || strings.Contains(out, "Type approve") || strings.Contains(out, "Published deployment") {
+		t.Fatalf("expected bad MCP client token to fail before approval, got err=%v\n%s", err, out)
+	}
 	pending, err := store.GetPolicyReview(t.Context(), reviews[0].ID)
 	requireOK(t, err)
 	beforeDeployments, err := store.ListPolicyDeployments(t.Context())
@@ -1254,13 +1269,33 @@ func TestExternalDemoTwoPersonCLI(t *testing.T) {
 		!strings.Contains(bobOut, "Proposed by: alice@ops") ||
 		!strings.Contains(bobOut, "Approved by: bob@ops") ||
 		!strings.Contains(bobOut, "Policy revision: ") ||
+		!strings.Contains(bobOut, "Rerun verification:") ||
 		!strings.Contains(bobOut, "Gateway verification: verified") ||
 		!strings.Contains(bobOut, "Upstream logs:") {
 		t.Fatalf("two-person demo approve failed: %v\n%s", err, bobOut)
 	}
 	deployments, err := store.ListPolicyDeployments(t.Context())
 	requireOK(t, err)
-	if len(deployments) != 1 || deployments[0].ProposedBy != "alice@ops" || deployments[0].ApprovedBy != "bob@ops" {
+	if len(deployments) != 1 || deployments[0].ProposedBy != "alice@ops" || deployments[0].ApprovedBy != "bob@ops" || deployments[0].PublishedAt == nil {
 		t.Fatalf("unexpected deployment identities: %+v", deployments)
+	}
+	depID := fmt.Sprint(deployments[0].ID)
+
+	// Retry verification twice with fresh run IDs without re-approving.
+	for attempt := 1; attempt <= 2; attempt++ {
+		verifyOut, err := runCLI("bob-approver-tok", "", "demo", "verify", depID, baselineID, infraLog, notifyLog)
+		if err != nil || !strings.Contains(verifyOut, "Gateway verification: verified") || !strings.Contains(verifyOut, "Approved by: bob@ops") {
+			t.Fatalf("demo verify attempt %d failed: %v\n%s", attempt, err, verifyOut)
+		}
+	}
+
+	// If Flagsmith policy drifts off, demo verify must refuse BEFORE attempting a prod purge.
+	infraCountBeforeDrift := len(readJSONLLog(t, infraLog))
+	mock.setFlag(t, "policy_purge_cache", false, nil)
+	if out, err := runCLI("bob-approver-tok", "", "demo", "verify", depID, baselineID, infraLog, notifyLog); err == nil || !strings.Contains(out, "not active in Flagsmith") {
+		t.Fatalf("expected demo verify to refuse when rule is inactive, got err=%v\n%s", err, out)
+	}
+	if got := len(readJSONLLog(t, infraLog)); got != infraCountBeforeDrift {
+		t.Fatalf("demo verify executed upstream tool calls after drift: before=%d after=%d", infraCountBeforeDrift, got)
 	}
 }

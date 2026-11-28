@@ -55,7 +55,11 @@ func (s *Server) verifyDeployment(w http.ResponseWriter, r *http.Request) {
 	var observed []db.ObservedCall
 	truncated := false
 	if deployment.EffectivePolicyRevision != "" {
-		observed, err = s.Store.ListLiveCallsByRevisionSince(r.Context(), deployment.CreatedAt,
+		since := deployment.CreatedAt
+		if deployment.PublishedAt != nil {
+			since = *deployment.PublishedAt
+		}
+		observed, err = s.Store.ListLiveCallsByRevisionSince(r.Context(), since,
 			deployment.EffectivePolicyRevision, db.MaxReplayCalls+1)
 		if err != nil {
 			fail(w, http.StatusInternalServerError, "post-deployment calls unavailable")

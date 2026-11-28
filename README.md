@@ -10,6 +10,8 @@ An agent purges a production cache, confirms the purge, and posts a separate inc
 
 Use Go 1.27+, Docker Compose, a fresh Flagsmith demo environment, and a Gemini API key. Copy `.env.example` to `.env` and set `FLAGSMITH_SERVER_KEY` (a server-side SDK key for that environment), `FLAGSMITH_ORG_API_KEY`, and `GEMINI_API_KEY`. Setup writes the six demo flag defaults in the selected environment, so use an environment dedicated to this walkthrough.
 
+### 1. Shared setup
+
 Run these commands from the checkout root in Bash:
 
 ```sh
@@ -25,22 +27,15 @@ go build -o "$demo_dir/notify" ./cmd/example-notify-mcp
 export UPSTREAMS="[{\"name\":\"infra\",\"command\":\"$demo_dir/infra --log $demo_dir/infra.jsonl\"},{\"name\":\"notify\",\"command\":\"$demo_dir/notify --log $demo_dir/notify.jsonl\"}]"
 
 "$demo_dir/breaker" setup --external
-"$demo_dir/breaker" serve &
-breaker_pid=$!
-trap 'kill "$breaker_pid" 2>/dev/null || true' EXIT
-# With a custom PORT, replace 3001 with that value.
-curl --fail --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:3001/healthz
-"$demo_dir/breaker" demo "$demo_dir/infra.jsonl" "$demo_dir/notify.jsonl"
-kill "$breaker_pid"
 ```
 
 If a fresh Cloud server-side key cannot fetch the environment document from Edge, retry after propagation. If Edge still returns `403`, set `FLAGSMITH_EDGE_URL=https://api.flagsmith.com/api/v1` for this demo and rerun setup.
 
 When bearer authentication is configured on `/mcp`, set `BREAKER_DEMO_CLIENT_TOKEN` to a client credential with access to both `prod` and `staging`.
 
-### Two-person approval walkthrough (Author + Approver)
+### 2A. Two-person approval walkthrough (Author + Approver, recommended)
 
-To enforce separation of duties, configure role-based operator tokens before starting `breaker serve`:
+Configure role-based operator tokens before starting `breaker serve`:
 
 ```sh
 export BREAKER_OPERATOR_TOKENS='[
@@ -48,6 +43,11 @@ export BREAKER_OPERATOR_TOKENS='[
   {"token":"alice-approver-tok","operator_id":"alice@ops","role":"approver"},
   {"token":"bob-approver-tok","operator_id":"bob@ops","role":"approver"}
 ]'
+"$demo_dir/breaker" serve &
+breaker_pid=$!
+trap 'kill "$breaker_pid" 2>/dev/null || true' EXIT
+# With a custom PORT, replace 3001 with that value.
+curl --fail --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:3001/healthz
 ```
 
 1. **Author** runs baseline traffic and drafts a frozen review:
@@ -62,14 +62,34 @@ export BREAKER_OPERATOR_TOKENS='[
    ```sh
    BREAKER_OPERATOR_TOKEN=bob-approver-tok "$demo_dir/breaker" demo approve <review-id> <baseline-run-id> "$demo_dir/infra.jsonl" "$demo_dir/notify.jsonl"
    ```
+4. **Retry verification without re-approving** (optional, uses a fresh post-approval run ID after verifying the rule is still active):
+   ```sh
+   BREAKER_OPERATOR_TOKEN=bob-approver-tok "$demo_dir/breaker" demo verify <deployment-id> <baseline-run-id> "$demo_dir/infra.jsonl" "$demo_dir/notify.jsonl"
+   ```
 
-The driver runs the baseline through MCP, asks Gemini for a Flagsmith policy draft, and shows the exact operations and replay. Type `approve` to publish that review. The second MCP run should report:
+### 2B. Single-operator local walkthrough (Open mode)
+
+Instead of 2A, start `breaker serve` with `BREAKER_OPERATOR_TOKENS` unset:
+
+```sh
+unset BREAKER_OPERATOR_TOKENS
+"$demo_dir/breaker" serve &
+breaker_pid=$!
+trap 'kill "$breaker_pid" 2>/dev/null || true' EXIT
+curl --fail --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:3001/healthz
+"$demo_dir/breaker" demo "$demo_dir/infra.jsonl" "$demo_dir/notify.jsonl"
+kill "$breaker_pid"
+```
+
+The second MCP run in either mode should report:
 
 - The production purge was denied by `policy_purge_cache`.
 - The agent skipped its confirmation because the purge failed.
 - The independent incident update and staging purge reached their upstream servers.
 
-The command checks both JSONL files for those outcomes, reports the gateway's deployment verification, and prints the elapsed time including approval. For another clean run, use a new demo database and rerun setup in the dedicated demo environment to restore its baseline.
+The command checks both JSONL files for those outcomes, reports the gateway's deployment verification, and prints the elapsed time.
+
+**Demo reset:** To run again or switch between 2A and 2B, stop `breaker serve`, create a fresh database, rerun `"$demo_dir/breaker" setup --external` in the dedicated Flagsmith environment, and restart `breaker serve` with your chosen `BREAKER_OPERATOR_TOKENS` setting (changing operator roles always requires a server restart).
 
 ### Run the test without cloud credentials
 
@@ -220,9 +240,10 @@ This verifies gateway decisions for sampled calls. The standalone MCP servers' J
 
 Configure one or more stdio MCP upstreams in `.env` or environment variables:
 
-- **`UPSTREAMS`**: JSON array of `{"name": "...", "command": "..."}` entries. Takes precedence over `UPSTREAM_CMD`.
+- **`UPSTREAMS`**: JSON array of `{"name": "...", "command": "...", "env": {"KEY": "VAL"}}` entries. Takes precedence over `UPSTREAM_CMD`.
 - **`UPSTREAM_CMD`**: Single stdio server command string (named `upstream`).
-- **Default**: When both are unset, Breaker launches its built-in `store-mcp` (`./breaker store-mcp`) and attaches `RecordTraitResolver` for `ops_records` lookups.
+- **Default**: When both are unset, Breaker launches its built-in `store-mcp` (`./breaker store-mcp`) with a database-only startup path (no `.env` reload) and attaches `RecordTraitResolver` for `ops_records` lookups.
+- **Credential inheritance isolation**: Child MCP subprocesses receive only a minimal allowlisted runtime environment (`PATH`, `HOME`, `TMPDIR`, `USER`, `LANG`, `LC_ALL`, `TZ`, and Go cache vars when set) plus explicit per-upstream `env` overrides (or `DATABASE_URL` only for built-in `store-mcp`). Breaker's Flagsmith keys, Gemini key, and operator/client token definitions are not inherited by external upstreams. (Third-party executables running as the same OS user still require a separate trust decision.)
 
 At startup, Breaker connects to every configured upstream, discovers its tools (including `InputSchema` and `ToolAnnotations.ReadOnlyHint`), and **fails fast** if two upstreams share the same `name` or expose the same tool name (`duplicate tool name ... exposed by upstreams`). Incoming `tools/call` requests are routed directly to the upstream session that owns the tool.
 

@@ -142,6 +142,26 @@ func TestVerifyDeployment(t *testing.T) {
 		}
 	})
 
+	t.Run("out_of_scope_discrepancy when non-targeted flag predicts block but call was allowed", func(t *testing.T) {
+		// Deployment only changed policy_transfer_funds, while saved snapshot also blocks prod modify_infra.
+		observed := []ObservedCall{
+			makeCall(1, 1, "transfer_funds", "BLOCKED_REMOTE_CONFIG", transferPolicy, effectiveRev, `{"record_id":"REC-1","amount":200}`, `{"account_tier":"standard","env":"prod","amount":200}`),
+			makeCall(2, 2, "modify_infra", "ALLOWED", "", effectiveRev, `{"record_id":"SVC-1"}`, `{"account_tier":"standard","env":"prod"}`),
+		}
+		v, err := VerifyDeployment(t.Context(), rawDeployed, deployment, ops, observed)
+		requireOK(t, err)
+		if v.Status != "out_of_scope_discrepancy" ||
+			v.OutOfScopeDiscrepancies != 1 ||
+			v.PreservedAllowedCount != 0 ||
+			v.UnexpectedAllows != 0 ||
+			v.BlockedCount != 1 {
+			t.Fatalf("expected out_of_scope_discrepancy with 0 preserved allows, got: %+v", v)
+		}
+		if v.Evidence[1].Outcome != "out_of_scope_unexpected_allow" {
+			t.Fatalf("expected out_of_scope_unexpected_allow outcome, got: %+v", v.Evidence[1])
+		}
+	})
+
 	t.Run("surfaces upstream_error on ALLOWED gateway admissions", func(t *testing.T) {
 		okCall := makeCall(1, 1, "transfer_funds", "BLOCKED_REMOTE_CONFIG", transferPolicy, effectiveRev, `{"record_id":"REC-1","amount":200}`, `{"account_tier":"standard","env":"prod","amount":200}`)
 		errCall := makeCall(2, 2, "transfer_funds", "ALLOWED", transferPolicy, effectiveRev, `{"record_id":"REC-2","amount":25}`, `{"account_tier":"standard","env":"prod","amount":25}`)

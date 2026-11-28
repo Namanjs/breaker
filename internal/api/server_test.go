@@ -1365,13 +1365,14 @@ func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 		t.Fatalf("self-approval across two tokens returned %d, want 403: %s", res.Code, res.Body)
 	}
 
-	// Legacy review with no recorded author remains readable, but cannot be approved in role mode.
+	// Pre-existing open-mode review (even with a non-empty proposed_by string) lacks authenticated
+	// author provenance: it remains readable, but cannot be approved once role mode is enabled.
 	legacyID, err := store.InsertPolicyReview(t.Context(), db.PolicyReview{
 		Prompt: "Legacy", Summary: "Legacy review", Rationale: "Pre-role review",
 		OpsJSON: json.RawMessage(capOps), BaselineEnvRevision: created.Review.BaselineEnvRevision,
 		TraceFingerprint: created.Review.TraceFingerprint, ReviewedCallIDs: created.Review.ReviewedCallIDs,
 		ReportJSON: created.Review.ReportJSON, ReportHash: created.Review.ReportHash,
-		Status: "pending", ProposedBy: "",
+		Status: "pending", ProposedBy: "operator", AuthorAuthenticated: false,
 	})
 	requireOK(t, err)
 	if res := doReq(http.MethodGet, fmt.Sprintf("/api/reviews/%d", legacyID),
@@ -1380,7 +1381,7 @@ func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 	}
 	if res := doReq(http.MethodPost, fmt.Sprintf("/api/reviews/%d/approve", legacyID),
 		"Bearer op-token-bob-approver", `{}`, nil); res.Code != http.StatusConflict {
-		t.Fatalf("approve legacy review without author returned %d, want 409: %s", res.Code, res.Body)
+		t.Fatalf("approve pre-existing open-mode review returned %d, want 409: %s", res.Code, res.Body)
 	}
 
 	// Second operator (Bob) approves Alice's review with spoofed reviewed_by & X-Operator-Id.

@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS policy_reviews (
     report_hash TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'superseded', 'rejected')),
     proposed_by TEXT NOT NULL DEFAULT '',
+    author_authenticated BOOLEAN NOT NULL DEFAULT FALSE,
     reviewed_by TEXT,
     superseded_by_review_id BIGINT NULL REFERENCES policy_reviews(id),
     deployment_id BIGINT NULL REFERENCES policy_deployments(id),
@@ -124,7 +125,8 @@ CREATE TABLE IF NOT EXISTS policy_reviews (
 
 ALTER TABLE policy_reviews
     ADD COLUMN IF NOT EXISTS reviewed_call_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
-    ADD COLUMN IF NOT EXISTS proposed_by TEXT NOT NULL DEFAULT '';
+    ADD COLUMN IF NOT EXISTS proposed_by TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS author_authenticated BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_policy_reviews_created ON policy_reviews(created_at DESC, id DESC);
 
@@ -133,4 +135,5 @@ ALTER TABLE policy_deployments
     ADD COLUMN IF NOT EXISTS proposed_by TEXT NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS approved_by TEXT NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS effective_policy_revision TEXT NOT NULL DEFAULT '',
-    ADD COLUMN IF NOT EXISTS deployed_env_json JSONB NULL;
+    ADD COLUMN IF NOT EXISTS deployed_env_json JSONB NULL,
+    ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ NULL;

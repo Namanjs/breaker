@@ -266,3 +266,26 @@ func TestLoadRejectsInvalidOperatorTokens(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadUpstreamEnvValidation(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("UPSTREAMS", `[{"name":"infra","command":"./infra","env":{"API_KEY":"k1"}}]`)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Upstreams) != 1 || got.Upstreams[0].Env["API_KEY"] != "k1" {
+		t.Fatalf("unexpected upstreams: %+v", got.Upstreams)
+	}
+
+	for _, raw := range []string{
+		`[{"name":"infra","command":"./infra","env":{"":"v"}}]`,
+		`[{"name":"infra","command":"./infra","env":{"BAD=KEY":"v"}}]`,
+	} {
+		clearConfigEnv(t)
+		t.Setenv("UPSTREAMS", raw)
+		if _, err := Load(); err == nil {
+			t.Fatalf("Load() accepted invalid upstream env %s", raw)
+		}
+	}
+}

@@ -199,9 +199,10 @@ func (s *Server) draft(w http.ResponseWriter, r *http.Request) {
 		}
 		var review *db.PolicyReview
 		if s.Store != nil {
+			proposedBy, authorAuthed := authenticatedAuthor(r)
 			review, err = buildAndPersistReview(
 				r.Context(), s.Store, prompt, result.Proposal.Summary, result.Proposal.Rationale,
-				result.Proposal.Ops, doc, runs, result.DryRun, operatorID(r, ""),
+				result.Proposal.Ops, doc, runs, result.DryRun, proposedBy, authorAuthed,
 			)
 			if err != nil {
 				fail(w, http.StatusInternalServerError, "could not persist policy review")

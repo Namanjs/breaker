@@ -37,6 +37,15 @@ type authenticatedOperator struct {
 
 type operatorContextKey struct{}
 
+func authenticatedAuthor(r *http.Request) (string, bool) {
+	if op, ok := r.Context().Value(operatorContextKey{}).(authenticatedOperator); ok {
+		if v := strings.TrimSpace(op.ID); v != "" {
+			return v, true
+		}
+	}
+	return "", false
+}
+
 func operatorID(r *http.Request, explicit string) string {
 	if op, ok := r.Context().Value(operatorContextKey{}).(authenticatedOperator); ok {
 		if v := strings.TrimSpace(op.ID); v != "" {
@@ -108,9 +117,10 @@ func (s *Server) createReview(w http.ResponseWriter, r *http.Request) {
 	if report == nil {
 		return
 	}
+	proposedBy, authorAuthed := authenticatedAuthor(r)
 	review, err := buildAndPersistReview(
 		r.Context(), s.Store, input.Prompt, input.Summary, input.Rationale,
-		input.Ops, doc, runs, report, operatorID(r, ""),
+		input.Ops, doc, runs, report, proposedBy, authorAuthed,
 	)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "could not persist policy review")
@@ -163,8 +173,8 @@ func (s *Server) approveReview(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(s.OperatorTokens) > 0 {
 		proposedBy := strings.TrimSpace(review.ProposedBy)
-		if proposedBy == "" {
-			fail(w, http.StatusConflict, "review has no recorded author and must be recreated before approval")
+		if !review.AuthorAuthenticated || proposedBy == "" {
+			fail(w, http.StatusConflict, "review has no authenticated author and must be recreated before approval")
 			return
 		}
 		if strings.EqualFold(strings.TrimSpace(reviewedBy), proposedBy) {
@@ -264,6 +274,7 @@ func buildReviewRecord(
 	runs []db.RunWithCalls,
 	report *flagsmith.DryRunReport,
 	proposedBy string,
+	authorAuthenticated bool,
 ) (db.PolicyReview, error) {
 	opsJSON, err := json.Marshal(ops)
 	if err != nil {
@@ -291,6 +302,7 @@ func buildReviewRecord(
 		ReportHash:          reportHash,
 		Status:              "pending",
 		ProposedBy:          strings.TrimSpace(proposedBy),
+		AuthorAuthenticated: authorAuthenticated,
 	}, nil
 }
 
@@ -303,8 +315,9 @@ func buildAndPersistReview(
 	runs []db.RunWithCalls,
 	report *flagsmith.DryRunReport,
 	proposedBy string,
+	authorAuthenticated bool,
 ) (*db.PolicyReview, error) {
-	rec, err := buildReviewRecord(prompt, summary, rationale, ops, doc, runs, report, proposedBy)
+	rec, err := buildReviewRecord(prompt, summary, rationale, ops, doc, runs, report, proposedBy, authorAuthenticated)
 	if err != nil {
 		return nil, err
 	}
@@ -330,10 +343,12 @@ func (s *Server) supersedeAndRespondDrift(
 	freshReport *flagsmith.DryRunReport,
 ) {
 	var proposedBy string
+	var authorAuthed bool
 	if oldReview != nil {
 		proposedBy = oldReview.ProposedBy
+		authorAuthed = oldReview.AuthorAuthenticated
 	}
-	freshRec, err := buildReviewRecord(prompt, summary, rationale, ops, doc, runs, freshReport, proposedBy)
+	freshRec, err := buildReviewRecord(prompt, summary, rationale, ops, doc, runs, freshReport, proposedBy, authorAuthed)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "cannot build updated policy review")
 		return
@@ -411,12 +426,14 @@ func (s *Server) applyAndPersistReviewed(
 		s.undoApply(w, r, result.BeforeOps, http.StatusInternalServerError, "cannot encode policy snapshot")
 		return nil, nil, nil, false, false
 	}
+	publishedAt := time.Now().UTC()
 	deploymentInput := db.PolicyDeployment{
 		Prompt: prompt, Summary: proposal.Summary, Rationale: proposal.Rationale,
 		OpsJSON: opsJSON, BeforeSnapshotJSON: before, WhatIfSummaryJSON: reportJSON,
 		Status: "applied", ApprovalMode: "human_approved", ReviewID: &reviewID,
 		ProposedBy: strings.TrimSpace(proposedBy), ApprovedBy: approvedBy,
 		EffectivePolicyRevision: result.PolicyRevision, DeployedEnvJSON: result.DeployedEnvJSON,
+		PublishedAt: &publishedAt,
 	}
 	var deployment db.PolicyDeployment
 	var approvedReview *db.PolicyReview
