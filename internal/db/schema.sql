@@ -74,11 +74,13 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     response_json JSONB NOT NULL,
     dependency_kind TEXT NOT NULL DEFAULT 'unknown' CHECK (dependency_kind IN ('dependent', 'independent', 'unknown')),
     depends_on_step INTEGER NULL,
+    policy_revision TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS dependency_kind TEXT NOT NULL DEFAULT 'unknown' CHECK (dependency_kind IN ('dependent', 'independent', 'unknown'));
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS depends_on_step INTEGER NULL;
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS policy_revision TEXT NOT NULL DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS idx_tool_calls_run_step ON tool_calls(run_id, step_index);
 
@@ -125,4 +127,5 @@ CREATE INDEX IF NOT EXISTS idx_policy_reviews_created ON policy_reviews(created_
 
 ALTER TABLE policy_deployments
     ADD COLUMN IF NOT EXISTS review_id BIGINT NULL REFERENCES policy_reviews(id),
-    ADD COLUMN IF NOT EXISTS approved_by TEXT NOT NULL DEFAULT '';
+    ADD COLUMN IF NOT EXISTS approved_by TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS effective_policy_revision TEXT NOT NULL DEFAULT '';

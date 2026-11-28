@@ -186,12 +186,15 @@ func TestGateway(t *testing.T) {
 		if run.Tier != "standard" || len(run.Calls) != 2 {
 			t.Fatalf("baseline trace = %+v", run)
 		}
+		_, syncedDoc, err := edge.FetchEnvironmentDocument(ctx)
+		requireOK(t, err)
+		wantRev := flagsmith.BaselineRevisionHash(syncedDoc)
 		for i, amount := range []float64{900, 400} {
 			call := run.Calls[i]
 			traits := decodeObject(t, call.ResolvedTraitsJSON)
-			if call.StepIndex != i+1 || call.Decision != "ALLOWED" || traits["amount"] != amount ||
+			if call.StepIndex != i+1 || call.Decision != "ALLOWED" || call.PolicyRevision != wantRev || traits["amount"] != amount ||
 				traits["account_tier"] != "standard" || traits["agent_id"] != "agent-test" || traits["env"] != "staging" {
-				t.Fatalf("call %d = %+v, traits = %v", i, call, traits)
+				t.Fatalf("call %d = %+v, traits = %v, wantRev = %q", i, call, traits, wantRev)
 			}
 		}
 		if decodeObject(t, run.Calls[1].ArgumentsJSON)["amount"] != float64(400) ||

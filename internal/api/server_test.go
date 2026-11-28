@@ -1046,6 +1046,9 @@ func TestPolicyReviewsAndDriftSafety(t *testing.T) {
 		t.Fatalf("unexpected approve response: %+v", approvedResp)
 	}
 	assertEvent(t, events, "policy_applied", approvedResp.Deployment.ID)
+	if approvedResp.Deployment.EffectivePolicyRevision == "" {
+		t.Fatalf("expected non-empty EffectivePolicyRevision on approved deployment: %+v", approvedResp.Deployment)
+	}
 
 	// Re-approving an already-approved review returns 409 Conflict.
 	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", fresh1.ID), `{"reviewed_by":"other@ops"}`, 409, nil)
@@ -1190,6 +1193,101 @@ func TestPolicyReviewsAndDriftSafety(t *testing.T) {
 	}
 }
 
+func TestDeploymentVerificationAPI(t *testing.T) {
+	store := isolatedStore(t)
+	_, err := seed.SeedAll(t.Context(), store)
+	requireOK(t, err)
+	edgeURL := mockFlagsmith(t)
+	edge := flagsmith.NewEdgeClient(edgeURL, "fixture-server")
+	broker := NewSSEBroker()
+	defer broker.Close()
+
+	server := &Server{
+		Store:      store,
+		Edge:       edge,
+		Management: flagsmith.NewManagementClient(edgeURL, "fixture-org", edge),
+		Broker:     broker,
+		Gateway:    http.NotFoundHandler(),
+	}
+	handler := server.Handler()
+
+	request(t, handler, "GET", "/api/deployments/0/verify", "", 400, nil)
+	request(t, handler, "GET", "/api/deployments/999999/verify", "", 404, nil)
+
+	var createResp struct {
+		Review db.PolicyReview `json:"review"`
+	}
+	request(t, handler, "POST", "/api/reviews",
+		`{"prompt":"Cap standard transfers","summary":"Standard $50 cap","rationale":"Verify API","ops":`+capOps+`}`,
+		200, &createResp)
+
+	var approvedResp struct {
+		Deployment db.PolicyDeployment `json:"deployment"`
+	}
+	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", createResp.Review.ID), `{"reviewed_by":"sre@ops"}`, 200, &approvedResp)
+	dep := approvedResp.Deployment
+	if dep.EffectivePolicyRevision == "" {
+		t.Fatalf("expected non-empty EffectivePolicyRevision on approved deployment: %+v", dep)
+	}
+
+	var preVerify flagsmith.DeploymentVerification
+	request(t, handler, "GET", fmt.Sprintf("/api/deployments/%d/verify", dep.ID), "", 200, &preVerify)
+	if preVerify.Status != "insufficient_evidence" || preVerify.MatchingAttempts != 0 ||
+		preVerify.EffectivePolicyRevision != dep.EffectivePolicyRevision {
+		t.Fatalf("unexpected pre-traffic verification: %+v", preVerify)
+	}
+
+	requireOK(t, store.UpsertAgentRun(t.Context(), db.AgentRun{
+		RunID: "live-verify-1", Source: "live", AgentID: "finance-bot", Env: "prod", Tier: "standard", Status: "completed",
+	}))
+	_, err = store.InsertToolCall(t.Context(), db.ToolCall{
+		RunID: "live-verify-1", StepIndex: 1, ToolName: "transfer_funds", Decision: "ALLOWED",
+		ArgumentsJSON:      json.RawMessage(`{"record_id":"REC-2002","amount":400}`),
+		ResolvedTraitsJSON: json.RawMessage(`{"agent_id":"finance-bot","env":"prod","account_tier":"standard","amount":400}`),
+		ResponseJSON:       json.RawMessage(`{}`), DependencyKind: "independent", PolicyRevision: "stale-rev",
+	})
+	requireOK(t, err)
+	_, err = store.InsertToolCall(t.Context(), db.ToolCall{
+		RunID: "live-verify-1", StepIndex: 2, ToolName: "transfer_funds", Decision: "BLOCKED_REMOTE_CONFIG",
+		ArgumentsJSON:      json.RawMessage(`{"record_id":"REC-2002","amount":400}`),
+		ResolvedTraitsJSON: json.RawMessage(`{"agent_id":"finance-bot","env":"prod","account_tier":"standard","amount":400}`),
+		ResponseJSON:       json.RawMessage(`{}`), DependencyKind: "independent", PolicyRevision: dep.EffectivePolicyRevision,
+	})
+	requireOK(t, err)
+	_, err = store.InsertToolCall(t.Context(), db.ToolCall{
+		RunID: "live-verify-1", StepIndex: 3, ToolName: "read_data", Decision: "ALLOWED",
+		ArgumentsJSON:      json.RawMessage(`{"record_id":"REC-2002"}`),
+		ResolvedTraitsJSON: json.RawMessage(`{"agent_id":"finance-bot","env":"prod","account_tier":"standard"}`),
+		ResponseJSON:       json.RawMessage(`{}`), DependencyKind: "independent", PolicyRevision: dep.EffectivePolicyRevision,
+	})
+	requireOK(t, err)
+
+	var postVerify flagsmith.DeploymentVerification
+	request(t, handler, "GET", fmt.Sprintf("/api/deployments/%d/verify", dep.ID), "", 200, &postVerify)
+	if postVerify.Status != "verified" || postVerify.UnattributedCalls != 1 ||
+		postVerify.MatchingRevisionCalls != 2 || postVerify.MatchingAttempts != 1 ||
+		postVerify.BlockedCount != 1 || postVerify.UnexpectedAllows != 0 || postVerify.PreservedAllowedCount != 1 {
+		t.Fatalf("unexpected post-traffic verification: %+v", postVerify)
+	}
+
+	// Regression check + rolled_back evaluation.
+	_, err = store.InsertToolCall(t.Context(), db.ToolCall{
+		RunID: "live-verify-1", StepIndex: 4, ToolName: "transfer_funds", Decision: "ALLOWED",
+		ArgumentsJSON:      json.RawMessage(`{"record_id":"REC-2002","amount":400}`),
+		ResolvedTraitsJSON: json.RawMessage(`{"agent_id":"finance-bot","env":"prod","account_tier":"standard","amount":400}`),
+		ResponseJSON:       json.RawMessage(`{}`), DependencyKind: "independent", PolicyRevision: dep.EffectivePolicyRevision,
+	})
+	requireOK(t, err)
+	request(t, handler, "POST", fmt.Sprintf("/api/policies/%d/revert", dep.ID), "", 200, nil)
+
+	var revertedVerify flagsmith.DeploymentVerification
+	request(t, handler, "GET", fmt.Sprintf("/api/deployments/%d/verify", dep.ID), "", 200, &revertedVerify)
+	if revertedVerify.DeploymentStatus != "rolled_back" || revertedVerify.Status != "regression_detected" ||
+		revertedVerify.MatchingAttempts != 2 || revertedVerify.BlockedCount != 1 || revertedVerify.UnexpectedAllows != 1 {
+		t.Fatalf("unexpected reverted verification: %+v", revertedVerify)
+	}
+}
+
 func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 	store := isolatedStore(t)
 	_, err := seed.SeedAll(t.Context(), store)
@@ -1252,6 +1350,7 @@ func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 		{http.MethodGet, "/api/events", ""},
 		{http.MethodGet, "/api/records", ""},
 		{http.MethodGet, "/api/deployments", ""},
+		{http.MethodGet, "/api/deployments/1/verify", ""},
 		{http.MethodGet, "/api/flagsmith/state", ""},
 		{http.MethodGet, "/api/reviews", ""},
 		{http.MethodGet, "/api/reviews/1", ""},

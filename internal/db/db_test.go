@@ -175,7 +175,8 @@ func TestStore(t *testing.T) {
 	t.Run("migration upgrades legacy schema and enforces source isolation", func(t *testing.T) {
 		_, err := store.executor().Exec(ctx, `ALTER TABLE agent_runs DROP CONSTRAINT agent_runs_source_valid;
 			ALTER TABLE agent_runs ADD CONSTRAINT agent_runs_source_check CHECK (source IN ('seeded','live'));
-			ALTER TABLE tool_calls DROP COLUMN dependency_kind, DROP COLUMN depends_on_step`)
+			ALTER TABLE tool_calls DROP COLUMN dependency_kind, DROP COLUMN depends_on_step, DROP COLUMN policy_revision;
+			ALTER TABLE policy_deployments DROP COLUMN effective_policy_revision`)
 		requireOK(t, err)
 		requireOK(t, store.Migrate(ctx))
 		requireOK(t, store.Migrate(ctx))
@@ -382,6 +383,80 @@ func TestStore(t *testing.T) {
 		requireOK(t, err)
 		if empty == nil || len(empty) != 0 {
 			t.Fatalf("ListRunsByCallIDs(nil) = %+v, want empty slice", empty)
+		}
+	})
+
+	t.Run("policy revision attribution and ListLiveCallsSince", func(t *testing.T) {
+		requireOK(t, store.DeleteLiveRuns(ctx))
+		requireOK(t, store.DeleteSeededRuns(ctx))
+
+		t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+		t1 := t0.Add(1 * time.Minute)
+		t2 := t0.Add(2 * time.Minute)
+		t3 := t0.Add(3 * time.Minute)
+
+		depID, err := store.InsertPolicyDeployment(ctx, PolicyDeployment{
+			Prompt: "Block prod purge", Summary: "Block prod", Rationale: "Safety",
+			OpsJSON: json.RawMessage(`[]`), BeforeSnapshotJSON: json.RawMessage(`[]`),
+			WhatIfSummaryJSON: json.RawMessage(`{}`), Status: "applied",
+			EffectivePolicyRevision: "rev-initial",
+		})
+		requireOK(t, err)
+		dep, err := store.GetPolicyDeployment(ctx, depID)
+		requireOK(t, err)
+		if dep.EffectivePolicyRevision != "rev-initial" {
+			t.Fatalf("effective_policy_revision = %q, want rev-initial", dep.EffectivePolicyRevision)
+		}
+		requireOK(t, store.UpdateDeploymentEffectiveRevision(ctx, depID, "rev-synced"))
+		dep, err = store.GetPolicyDeployment(ctx, depID)
+		requireOK(t, err)
+		if dep.EffectivePolicyRevision != "rev-synced" {
+			t.Fatalf("updated effective_policy_revision = %q, want rev-synced", dep.EffectivePolicyRevision)
+		}
+		if err := store.UpdateDeploymentEffectiveRevision(ctx, 9999999, "rev-x"); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("missing deployment update returned %v, want pgx.ErrNoRows", err)
+		}
+
+		requireOK(t, store.UpsertAgentRun(ctx, AgentRun{
+			RunID: "seeded-ignored", Source: "seeded", AgentID: "ops-agent", Env: "prod", Tier: "standard", Status: "completed", CreatedAt: t0,
+		}))
+		requireOK(t, store.UpsertAgentRun(ctx, AgentRun{
+			RunID: "live-since-1", Source: "live", AgentID: "ops-agent", Env: "prod", Tier: "standard", TaskID: "task-9", RecordID: "REC-9", Status: "completed", CreatedAt: t0,
+		}))
+
+		insertTimedCall := func(runID string, step int, tool, decision, rev string, createdAt time.Time) int64 {
+			var id int64
+			err := store.executor().QueryRow(ctx, `
+				INSERT INTO tool_calls (
+					run_id, step_index, tool_name, arguments_json, resolved_traits_json, decision,
+					response_json, dependency_kind, policy_revision, created_at
+				) VALUES ($1, $2, $3, '{}'::jsonb, '{}'::jsonb, $4, '{}'::jsonb, 'independent', $5, $6)
+				RETURNING id`, runID, step, tool, decision, rev, createdAt).Scan(&id)
+			requireOK(t, err)
+			return id
+		}
+
+		_ = insertTimedCall("seeded-ignored", 1, "purge_cache", "ALLOWED", "rev-synced", t2)
+		_ = insertTimedCall("live-since-1", 1, "purge_cache", "ALLOWED", "rev-old", t0)
+		c1 := insertTimedCall("live-since-1", 2, "purge_cache", "BLOCKED_REMOTE_CONFIG", "rev-synced", t1)
+		c2 := insertTimedCall("live-since-1", 3, "post_incident_update", "ALLOWED", "rev-synced", t2)
+		c3 := insertTimedCall("live-since-1", 4, "read_cache_status", "ALLOWED", "rev-synced", t3)
+
+		observed, err := store.ListLiveCallsSince(ctx, t1, 10)
+		requireOK(t, err)
+		if len(observed) != 3 || observed[0].ID != c1 || observed[1].ID != c2 || observed[2].ID != c3 {
+			t.Fatalf("ListLiveCallsSince() = %+v", observed)
+		}
+		if observed[0].PolicyRevision != "rev-synced" || observed[0].AgentID != "ops-agent" ||
+			observed[0].Env != "prod" || observed[0].Tier != "standard" ||
+			observed[0].TaskID != "task-9" || observed[0].RecordID != "REC-9" {
+			t.Fatalf("observed call missing run context or revision: %+v", observed[0])
+		}
+
+		bounded, err := store.ListLiveCallsSince(ctx, t1, 2)
+		requireOK(t, err)
+		if len(bounded) != 2 || bounded[0].ID != c1 || bounded[1].ID != c2 {
+			t.Fatalf("bounded ListLiveCallsSince(limit=2) = %+v", bounded)
 		}
 	})
 }

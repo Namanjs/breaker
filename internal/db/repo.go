@@ -51,6 +51,7 @@ type ToolCall struct {
 	ResponseJSON       json.RawMessage  `json:"response_json"`
 	DependencyKind     string           `json:"dependency_kind,omitempty"`
 	DependsOnStep      *int             `json:"depends_on_step,omitempty"`
+	PolicyRevision     string           `json:"policy_revision"`
 	CreatedAt          time.Time        `json:"created_at"`
 }
 
@@ -59,20 +60,30 @@ type RunWithCalls struct {
 	Calls []ToolCall `json:"calls"`
 }
 
+type ObservedCall struct {
+	ToolCall
+	AgentID  string `json:"agent_id"`
+	Env      string `json:"env"`
+	Tier     string `json:"tier"`
+	TaskID   string `json:"task_id"`
+	RecordID string `json:"record_id"`
+}
+
 type PolicyDeployment struct {
-	ID                 int64           `json:"id"`
-	Prompt             string          `json:"prompt"`
-	Summary            string          `json:"summary"`
-	Rationale          string          `json:"rationale"`
-	OpsJSON            json.RawMessage `json:"ops_json"`
-	BeforeSnapshotJSON json.RawMessage `json:"before_snapshot_json"`
-	WhatIfSummaryJSON  json.RawMessage `json:"what_if_summary_json"`
-	Status             string          `json:"status"`
-	ApprovalMode       string          `json:"approval_mode"`
-	ReviewID           *int64          `json:"review_id,omitempty"`
-	ApprovedBy         string          `json:"approved_by"`
-	CreatedAt          time.Time       `json:"created_at"`
-	RolledBackAt       *time.Time      `json:"rolled_back_at"`
+	ID                      int64           `json:"id"`
+	Prompt                  string          `json:"prompt"`
+	Summary                 string          `json:"summary"`
+	Rationale               string          `json:"rationale"`
+	OpsJSON                 json.RawMessage `json:"ops_json"`
+	BeforeSnapshotJSON      json.RawMessage `json:"before_snapshot_json"`
+	WhatIfSummaryJSON       json.RawMessage `json:"what_if_summary_json"`
+	Status                  string          `json:"status"`
+	ApprovalMode            string          `json:"approval_mode"`
+	ReviewID                *int64          `json:"review_id,omitempty"`
+	ApprovedBy              string          `json:"approved_by"`
+	EffectivePolicyRevision string          `json:"effective_policy_revision"`
+	CreatedAt               time.Time       `json:"created_at"`
+	RolledBackAt            *time.Time      `json:"rolled_back_at"`
 }
 
 type PolicyReview struct {
@@ -103,9 +114,9 @@ const recordColumns = "record_id, kind, owner_name, tier, env, title, amount, tr
 const runColumns = "run_id, source, agent_id, env, record_id, tier, task_id, request_message, final_reply, status, created_at"
 const callColumns = `id, run_id, step_index, tool_name, arguments_json, resolved_traits_json, decision,
 	block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json,
-	dependency_kind, depends_on_step, created_at`
+	dependency_kind, depends_on_step, policy_revision, created_at`
 const deploymentColumns = `id, prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
-	status, approval_mode, review_id, approved_by, created_at, rolled_back_at`
+	status, approval_mode, review_id, approved_by, effective_policy_revision, created_at, rolled_back_at`
 const reviewColumns = `id, prompt, summary, rationale, ops_json, baseline_env_revision, trace_fingerprint,
 	reviewed_call_ids, report_json, report_hash, status, reviewed_by, superseded_by_review_id, deployment_id, created_at, decided_at`
 
@@ -218,12 +229,12 @@ func (s *Store) InsertToolCall(ctx context.Context, call ToolCall) (int64, error
 		INSERT INTO tool_calls (
 			run_id, step_index, tool_name, arguments_json, resolved_traits_json, decision,
 			block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json,
-			dependency_kind, depends_on_step
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+			dependency_kind, depends_on_step, policy_revision
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		RETURNING id`,
 		call.RunID, call.StepIndex, call.ToolName, call.ArgumentsJSON, call.ResolvedTraitsJSON, call.Decision,
 		call.BlockReason, call.MatchedFlag, call.MatchedSegment, call.PolicySnapshotJSON, call.ResponseJSON,
-		dependencyKind, call.DependsOnStep).Scan(&id)
+		dependencyKind, call.DependsOnStep, call.PolicyRevision).Scan(&id)
 	return id, err
 }
 
@@ -281,6 +292,30 @@ func (s *Store) GetToolCall(ctx context.Context, id int64) (ToolCall, error) {
 	return queryOne[ToolCall](ctx, s, "SELECT "+callColumns+" FROM tool_calls WHERE id = $1", id)
 }
 
+// ListLiveCallsSince returns live tool calls with parent run context recorded at
+// or after since, ordered chronologically and bounded by limit.
+func (s *Store) ListLiveCallsSince(ctx context.Context, since time.Time, limit int) ([]ObservedCall, error) {
+	if limit <= 0 {
+		limit = MaxReplayCalls
+	}
+	calls, err := queryMany[ObservedCall](ctx, s, `
+		SELECT
+			call.id, call.run_id, call.step_index, call.tool_name, call.arguments_json,
+			call.resolved_traits_json, call.decision, call.block_reason, call.matched_flag,
+			call.matched_segment, call.policy_snapshot_json, call.response_json,
+			call.dependency_kind, call.depends_on_step, call.policy_revision, call.created_at,
+			run.agent_id, run.env, run.tier, run.task_id, run.record_id
+		FROM tool_calls AS call
+		JOIN agent_runs AS run ON run.run_id = call.run_id
+		WHERE run.source = 'live' AND call.created_at >= $1
+		ORDER BY call.created_at ASC, call.id ASC
+		LIMIT $2`, since, limit)
+	if err == nil && calls == nil {
+		calls = []ObservedCall{}
+	}
+	return calls, err
+}
+
 func (s *Store) DeleteLiveRuns(ctx context.Context) error {
 	_, err := s.executor().Exec(ctx, "DELETE FROM agent_runs WHERE source = 'live'")
 	return err
@@ -305,11 +340,11 @@ func (s *Store) InsertPolicyDeployment(ctx context.Context, deployment PolicyDep
 	err := s.executor().QueryRow(ctx, `
 		INSERT INTO policy_deployments (
 			prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
-			status, approval_mode, review_id, approved_by, rolled_back_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+			status, approval_mode, review_id, approved_by, effective_policy_revision, rolled_back_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		RETURNING id`, deployment.Prompt, deployment.Summary, deployment.Rationale, deployment.OpsJSON,
 		deployment.BeforeSnapshotJSON, deployment.WhatIfSummaryJSON, deployment.Status, approvalMode,
-		deployment.ReviewID, deployment.ApprovedBy, deployment.RolledBackAt).Scan(&id)
+		deployment.ReviewID, deployment.ApprovedBy, deployment.EffectivePolicyRevision, deployment.RolledBackAt).Scan(&id)
 	return id, err
 }
 
@@ -412,6 +447,17 @@ func (s *Store) ListPolicyDeployments(ctx context.Context) ([]PolicyDeployment, 
 
 func (s *Store) GetPolicyDeployment(ctx context.Context, id int64) (PolicyDeployment, error) {
 	return queryOne[PolicyDeployment](ctx, s, "SELECT "+deploymentColumns+" FROM policy_deployments WHERE id = $1", id)
+}
+
+func (s *Store) UpdateDeploymentEffectiveRevision(ctx context.Context, deploymentID int64, revision string) error {
+	result, err := s.executor().Exec(ctx, `
+		UPDATE policy_deployments
+		SET effective_policy_revision = $2
+		WHERE id = $1`, deploymentID, revision)
+	if err == nil && result.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	return err
 }
 
 func (s *Store) MarkDeploymentRolledBack(ctx context.Context, id int64) error {

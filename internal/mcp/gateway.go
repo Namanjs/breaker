@@ -76,6 +76,7 @@ type Gateway struct {
 	summary         *flagsmith.EnvironmentSummary
 	offline         *flagsmithSDK.Client
 	offlineDocument []byte
+	policyRevision  string
 }
 
 func NewGateway(ctx context.Context, cfg config.Config, store *db.Store, edge *flagsmith.EdgeClient, resolver TraitResolver, onEvent func(Event)) (*Gateway, error) {
@@ -380,6 +381,7 @@ func (g *Gateway) requireBearerAuth(next http.Handler) http.Handler {
 
 func (g *Gateway) SyncToolVisibility(doc *flagsmith.EnvironmentDocument) []ToolVisibilityChange {
 	summary := doc.Summary()
+	policyRevision := flagsmith.BaselineRevisionHash(doc)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !bytes.Equal(g.offlineDocument, doc.Raw) {
@@ -392,6 +394,7 @@ func (g *Gateway) SyncToolVisibility(doc *flagsmith.EnvironmentDocument) []ToolV
 		g.offlineDocument = bytes.Clone(doc.Raw)
 	}
 	g.summary = summary
+	g.policyRevision = policyRevision
 	var changes []ToolVisibilityChange
 	for _, name := range g.names {
 		flagName := "tool_" + name
@@ -538,8 +541,9 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 		}
 
 		g.mu.Lock()
-		hidden, summary, offline := g.hidden[call.ToolName], g.summary, g.offline
+		hidden, summary, offline, policyRevision := g.hidden[call.ToolName], g.summary, g.offline, g.policyRevision
 		g.mu.Unlock()
+		call.PolicyRevision = policyRevision
 		if eval != nil && len(eval.MatchedSegments) == 0 && offline != nil {
 			if local, err := flagsmith.EvaluateOffline(ctx, offline, identifier, traits); err == nil {
 				eval.MatchedSegments = local.MatchedSegments

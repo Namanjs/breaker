@@ -53,6 +53,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/traces", s.traces)
 	mux.HandleFunc("GET /api/records", s.records)
 	mux.HandleFunc("GET /api/deployments", s.deployments)
+	mux.HandleFunc("GET /api/deployments/{id}/verify", s.verifyDeployment)
 	mux.HandleFunc("GET /api/reviews", s.listReviews)
 	mux.HandleFunc("POST /api/reviews", s.createReview)
 	mux.HandleFunc("GET /api/reviews/{id}", s.getReview)

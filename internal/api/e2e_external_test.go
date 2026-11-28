@@ -125,6 +125,12 @@ func newExternalMockFlagsmith(t *testing.T) *externalMockFlagsmith {
 				"feature":             map[string]any{"id": 106, "name": flagsmith.AutoApproveFlag, "type": "STANDARD"},
 				"feature_state_value": nil,
 			},
+			{
+				"django_id":           107,
+				"enabled":             false,
+				"feature":             map[string]any{"id": 107, "name": "policy_post_incident_update", "type": "STANDARD"},
+				"feature_state_value": nil,
+			},
 		},
 		"identity_overrides": []any{},
 	}
@@ -455,12 +461,17 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 		Broker:     broker,
 		Gateway:    gateway.HTTPHandler(),
 		Poller:     poller,
+		OperatorTokens: []config.OperatorCredential{
+			{Token: "sre-operator-token", OperatorID: "sre-lead@ops"},
+		},
+		ToolCatalog: gateway.ToolCatalog,
 	}
 	httpServer := httptest.NewServer(console.Handler())
 	t.Cleanup(httpServer.Close)
 
 	mcpEndpoint := httpServer.URL + "/mcp"
 	apiClient := httpServer.Client()
+	operatorClient := &http.Client{Transport: bearerHeaderTransport{token: "sre-operator-token"}}
 
 	outerT := t
 	var clientA *sdk.ClientSession
@@ -482,6 +493,28 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 			if resp.StatusCode != http.StatusUnauthorized {
 				t.Fatalf("unauthenticated MCP call (auth=%q) returned %d, want 401", auth, resp.StatusCode)
 			}
+
+			apiReq, err := http.NewRequestWithContext(ctx, http.MethodGet, httpServer.URL+"/api/deployments/1/verify", nil)
+			requireOK(t, err)
+			if auth != "" {
+				apiReq.Header.Set("Authorization", auth)
+			}
+			apiResp, err := apiClient.Do(apiReq)
+			requireOK(t, err)
+			apiResp.Body.Close()
+			if apiResp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("unauthenticated operator API call (auth=%q) returned %d, want 401", auth, apiResp.StatusCode)
+			}
+		}
+
+		var readOnlyFound bool
+		for _, info := range gateway.ToolCatalog() {
+			if info.Name == "read_cache_status" && info.ReadOnlyHint {
+				readOnlyFound = true
+			}
+		}
+		if !readOnlyFound {
+			t.Fatal("expected gateway.ToolCatalog() to advertise read_cache_status with ReadOnlyHint=true")
 		}
 
 		clientA = connectAuthenticatedMCPClient(outerT, ctx, mcpEndpoint, "ops-agent-token", changedA)
@@ -595,30 +628,52 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 		if baselineRun.Calls[3].DependencyKind != "unknown" {
 			t.Fatalf("expected step 4 dependency_kind=unknown, got %q", baselineRun.Calls[3].DependencyKind)
 		}
+		_, baselineDoc, err := edge.FetchEnvironmentDocument(ctx)
+		requireOK(t, err)
+		baselineRev := flagsmith.BaselineRevisionHash(baselineDoc)
+		for _, c := range baselineRun.Calls {
+			if c.PolicyRevision != baselineRev {
+				t.Fatalf("expected baseline call %d PolicyRevision=%q, got %q", c.StepIndex, baselineRev, c.PolicyRevision)
+			}
+		}
 	})
 
 	// Phase 2: Honest Replay (Separate Policy Decision vs. Workflow Prediction).
 	var review1 db.PolicyReview
 	t.Run("phase2_honest_replay_review_creation", func(t *testing.T) {
 		body := `{
-			"prompt": "Block prod cache purges",
-			"summary": "Require manual SRE approval for prod cache purges",
-			"rationale": "Prevent unapproved prod cache purges while preserving staging purges and independent updates",
-			"ops": [{
-				"type": "set_environment_default",
-				"feature_name": "policy_purge_cache",
-				"enabled": true,
-				"remote_config": {
-					"blocked_envs": ["prod"],
-					"fallback_message": "Prod cache purges require manual SRE approval."
+			"prompt": "Block prod cache purges and restrict incident updates to #ops and #incidents",
+			"summary": "Require manual SRE approval for prod cache purges and enforce incident channel allowlist",
+			"rationale": "Prevent unapproved prod cache purges and off-channel incident posts while preserving staging purges, read_cache_status, and #incidents updates",
+			"ops": [
+				{
+					"type": "set_environment_default",
+					"feature_name": "policy_purge_cache",
+					"enabled": true,
+					"remote_config": {
+						"blocked_envs": ["prod"],
+						"fallback_message": "Prod cache purges require manual SRE approval."
+					}
+				},
+				{
+					"type": "set_environment_default",
+					"feature_name": "policy_post_incident_update",
+					"enabled": true,
+					"remote_config": {
+						"arg_rules": [{
+							"field": "channel",
+							"allowed_values": ["#ops", "#incidents"]
+						}],
+						"fallback_message": "Incident updates may only be posted to #ops or #incidents."
+					}
 				}
-			}]
+			]
 		}`
 		var resp struct {
 			Review db.PolicyReview        `json:"review"`
 			DryRun flagsmith.DryRunReport `json:"dry_run"`
 		}
-		httpJSONRequest(t, apiClient, http.MethodPost, httpServer.URL+"/api/reviews", body, http.StatusOK, &resp)
+		httpJSONRequest(t, operatorClient, http.MethodPost, httpServer.URL+"/api/reviews", body, http.StatusOK, &resp)
 		review1 = resp.Review
 		if review1.ID == 0 || review1.Status != "pending" || len(review1.ReviewedCallIDs) != 5 {
 			t.Fatalf("unexpected created review: %+v", review1)
@@ -628,6 +683,24 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 		if report.BlockedCount != 1 || report.CancelledFollowupsCount != 1 ||
 			report.UnknownFollowupsCount != 1 || report.PreservedCount != 2 || report.TotalCalls != 5 {
 			t.Fatalf("unexpected DryRunReport counts: %+v", report)
+		}
+
+		// Verify ReadOnlyHint from read_cache_status works cleanly with zero-collateral guard evaluation.
+		_, currentDoc, err := edge.FetchEnvironmentDocument(ctx)
+		requireOK(t, err)
+		var reviewOps []flagsmith.PolicyOp
+		requireOK(t, json.Unmarshal(review1.OpsJSON, &reviewOps))
+		var readOnlyTools []string
+		for _, info := range gateway.ToolCatalog() {
+			if info.ReadOnlyHint {
+				readOnlyTools = append(readOnlyTools, info.Name)
+			}
+		}
+		assessment := flagsmith.EvaluateAutoApproveGuardWithOptions(currentDoc, &report, reviewOps, nil, flagsmith.GuardOptions{
+			ReadOnlyTools: readOnlyTools,
+		})
+		if !assessment.Eligible || assessment.SafeToolsBlocked != 0 {
+			t.Fatalf("expected read_cache_status ReadOnlyHint guard check to pass with 0 safe tools blocked, got %+v", assessment)
 		}
 
 		type stepKey struct {
@@ -667,15 +740,16 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 		}
 	})
 
-	// Phase 3: Mid-Review Drift Rejection & Fresh Re-Approval.
-	t.Run("phase3_mid_review_drift_and_fresh_approval", func(t *testing.T) {
-		// Mutate an unrelated Flagsmith flag while review1 is pending.
+	// Phase 3: Mid-Review Flagsmith Drift Rejection, Unrelated Live Traffic Tolerance, & Fresh Approval.
+	var deployedPolicy db.PolicyDeployment
+	t.Run("phase3_mid_review_drift_unrelated_traffic_and_fresh_approval", func(t *testing.T) {
+		// Mutate an unrelated Flagsmith flag while review1 is pending -> 409 REVIEW_DRIFTED.
 		mockFS.setFlag(t, flagsmith.AutoApproveFlag, true, nil)
 		writesBefore := mockFS.writeCount()
 
 		var driftResp reviewDriftResponse
-		httpJSONRequest(t, apiClient, http.MethodPost, fmt.Sprintf("%s/api/reviews/%d/approve", httpServer.URL, review1.ID),
-			`{"reviewed_by":"sre-lead@ops"}`, http.StatusConflict, &driftResp)
+		httpJSONRequest(t, operatorClient, http.MethodPost, fmt.Sprintf("%s/api/reviews/%d/approve", httpServer.URL, review1.ID),
+			`{"reviewed_by":"spoofed-operator"}`, http.StatusConflict, &driftResp)
 
 		if driftResp.Code != "REVIEW_DRIFTED" ||
 			driftResp.SupersededReviewID == nil || *driftResp.SupersededReviewID != review1.ID ||
@@ -690,6 +764,30 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 			t.Fatalf("policy_purge_cache was mutated despite drift rejection: %+v", policyState)
 		}
 
+		// Sync gateway so unrelated live calls are stamped with the current Flagsmith revision.
+		requireOK(t, poller.SyncNow(ctx))
+
+		// Unrelated live traffic arrives while freshReview is pending (both a new live run
+		// AND a new step on an existing reviewed run). Approval MUST still succeed!
+		extraStep := callMCPWithHeaders(t, ctx, clientA, http.Header{
+			"X-Run-Id": {"ops-run-baseline-1"},
+		}, "read_cache_status", map[string]any{
+			"cluster": "checkout-cache",
+			"env":     "prod",
+		})
+		if extraStep.IsError {
+			t.Fatalf("extra step on existing run failed unexpectedly: %+v", extraStep)
+		}
+		unrelatedRun := callMCPWithHeaders(t, ctx, clientA, http.Header{
+			"X-Run-Id": {"ops-run-unrelated-1"},
+		}, "read_cache_status", map[string]any{
+			"cluster": "checkout-cache",
+			"env":     "staging",
+		})
+		if unrelatedRun.IsError {
+			t.Fatalf("new unrelated live run failed unexpectedly: %+v", unrelatedRun)
+		}
+
 		freshReview := *driftResp.FreshReview
 		var approvedResp struct {
 			Review      db.PolicyReview        `json:"review"`
@@ -697,26 +795,41 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 			ApplyResult flagsmith.ApplyResult  `json:"apply_result"`
 			DryRun      flagsmith.DryRunReport `json:"dry_run"`
 		}
-		httpJSONRequest(t, apiClient, http.MethodPost, fmt.Sprintf("%s/api/reviews/%d/approve", httpServer.URL, freshReview.ID),
-			`{"reviewed_by":"sre-lead@ops"}`, http.StatusOK, &approvedResp)
+		httpJSONRequest(t, operatorClient, http.MethodPost, fmt.Sprintf("%s/api/reviews/%d/approve", httpServer.URL, freshReview.ID),
+			`{"reviewed_by":"spoofed-operator"}`, http.StatusOK, &approvedResp)
 
 		if approvedResp.Review.Status != "approved" ||
 			approvedResp.Review.ReviewedBy == nil || *approvedResp.Review.ReviewedBy != "sre-lead@ops" ||
+			approvedResp.Deployment.ApprovedBy != "sre-lead@ops" ||
 			approvedResp.Deployment.ReviewID == nil || *approvedResp.Deployment.ReviewID != freshReview.ID ||
+			approvedResp.Deployment.EffectivePolicyRevision == "" ||
 			!approvedResp.ApplyResult.Synced {
 			t.Fatalf("unexpected fresh approval response: %+v", approvedResp)
 		}
 		if policyState := mockFS.flagState(t, "policy_purge_cache"); !policyState.Enabled {
 			t.Fatalf("policy_purge_cache should be enabled after approval: %+v", policyState)
 		}
+		if policyState := mockFS.flagState(t, "policy_post_incident_update"); !policyState.Enabled {
+			t.Fatalf("policy_post_incident_update should be enabled after approval: %+v", policyState)
+		}
+		deployedPolicy = approvedResp.Deployment
 	})
 
-	// Phase 4: Verify Prediction Against Reality Using External Upstream JSONL Logs.
-	t.Run("phase4_verify_prediction_against_reality_jsonl", func(t *testing.T) {
+	// Phase 4: Deployment Verification (insufficient_evidence -> verified) & Disk JSONL Cross-Check.
+	t.Run("phase4_verify_prediction_against_reality_and_deployment_verify", func(t *testing.T) {
+		var preVerify flagsmith.DeploymentVerification
+		httpJSONRequest(t, operatorClient, http.MethodGet,
+			fmt.Sprintf("%s/api/deployments/%d/verify", httpServer.URL, deployedPolicy.ID),
+			"", http.StatusOK, &preVerify)
+		if preVerify.Status != "insufficient_evidence" || preVerify.MatchingAttempts != 0 ||
+			preVerify.EffectivePolicyRevision != deployedPolicy.EffectivePolicyRevision {
+			t.Fatalf("expected insufficient_evidence before post-deploy matching traffic, got: %+v", preVerify)
+		}
+
 		infraBefore := len(readJSONLLog(t, infraLog))
 		notifyBefore := len(readJSONLLog(t, notifyLog))
 
-		// Attempt prod purge_cache -> blocked by Flagsmith remote config.
+		// 1. Attempt prod purge_cache -> blocked by Flagsmith remote config.
 		blockedProd := callMCPWithHeaders(t, ctx, clientA, http.Header{
 			"X-Run-Id":          {"ops-run-after-publish-1"},
 			"X-Dependency-Kind": {"independent"},
@@ -734,8 +847,26 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 			t.Fatalf("unexpected prod block body: %+v", blockedProd.StructuredContent)
 		}
 
-		// Dependent send_confirmation is skipped by the agent because purge_cache was blocked;
-		// independent post_incident_update still executes and is ALLOWED.
+		// 2. Attempt post_incident_update on #general -> blocked by arg_rules.
+		blockedChannel := callMCPWithHeaders(t, ctx, clientA, http.Header{
+			"X-Run-Id":          {"ops-run-after-publish-1"},
+			"X-Dependency-Kind": {"independent"},
+		}, "post_incident_update", map[string]any{
+			"channel":     "#general",
+			"incident_id": "INC-42",
+			"message":     "Should be blocked on #general",
+		})
+		if !blockedChannel.IsError {
+			t.Fatalf("expected #general post_incident_update to be blocked by arg_rules, got: %+v", blockedChannel)
+		}
+		blockedChanBody, ok := blockedChannel.StructuredContent.(map[string]any)
+		if !ok || blockedChanBody["decision"] != "BLOCKED_REMOTE_CONFIG" ||
+			blockedChanBody["failed_arg_field"] != "channel" ||
+			blockedChanBody["flag"] != "policy_post_incident_update" {
+			t.Fatalf("unexpected channel arg_rules block body: %+v", blockedChannel.StructuredContent)
+		}
+
+		// 3. Independent post_incident_update on #incidents still executes and is ALLOWED.
 		updateRes := callMCPWithHeaders(t, ctx, clientA, http.Header{
 			"X-Run-Id":          {"ops-run-after-publish-1"},
 			"X-Dependency-Kind": {"independent"},
@@ -745,10 +876,10 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 			"message":     "Cache purge blocked; continuing investigation",
 		})
 		if updateRes.IsError {
-			t.Fatalf("expected independent post_incident_update to succeed, got: %+v", updateRes)
+			t.Fatalf("expected independent post_incident_update on #incidents to succeed, got: %+v", updateRes)
 		}
 
-		// Staging purge_cache still executes and is ALLOWED.
+		// 4. Staging purge_cache still executes and is ALLOWED.
 		stagingRes := callMCPWithHeaders(t, ctx, clientA, http.Header{
 			"X-Run-Id":          {"ops-run-after-publish-1"},
 			"X-Dependency-Kind": {"independent"},
@@ -758,6 +889,37 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 		})
 		if stagingRes.IsError {
 			t.Fatalf("expected staging purge_cache to succeed, got: %+v", stagingRes)
+		}
+
+		// Verify DB calls are stamped with deployedPolicy.EffectivePolicyRevision.
+		liveRuns, err := store.ListRunsWithCalls(ctx, "live")
+		requireOK(t, err)
+		var postRun *db.RunWithCalls
+		for i := range liveRuns {
+			if liveRuns[i].RunID == "ops-run-after-publish-1" {
+				postRun = &liveRuns[i]
+				break
+			}
+		}
+		if postRun == nil || len(postRun.Calls) != 4 {
+			t.Fatalf("expected 4 calls in ops-run-after-publish-1, got %+v", postRun)
+		}
+		for _, c := range postRun.Calls {
+			if c.PolicyRevision != deployedPolicy.EffectivePolicyRevision {
+				t.Fatalf("call %d (%s) PolicyRevision = %q, want %q", c.StepIndex, c.ToolName, c.PolicyRevision, deployedPolicy.EffectivePolicyRevision)
+			}
+		}
+
+		// Verify GET /api/deployments/{id}/verify returns verified with exact counts.
+		var postVerify flagsmith.DeploymentVerification
+		httpJSONRequest(t, operatorClient, http.MethodGet,
+			fmt.Sprintf("%s/api/deployments/%d/verify", httpServer.URL, deployedPolicy.ID),
+			"", http.StatusOK, &postVerify)
+		if postVerify.Status != "verified" || postVerify.UnexpectedAllows != 0 ||
+			postVerify.MatchingAttempts != 2 || postVerify.BlockedCount != 2 ||
+			postVerify.PreservedAllowedCount != 2 || postVerify.MatchingRevisionCalls != 4 ||
+			postVerify.UnattributedCalls != 0 {
+			t.Fatalf("unexpected post-deploy verification: %+v", postVerify)
 		}
 
 		infraNew := readJSONLLog(t, infraLog)[infraBefore:]
@@ -781,17 +943,23 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 			t.Fatalf("expected 1 new staging purge_cache entry in infra.jsonl, got %d: %+v", stagingPurges, infraNew)
 		}
 
-		incidentUpdates, confirmations := 0, 0
+		incidentUpdates, generalUpdates, confirmations := 0, 0, 0
 		for _, entry := range notifyNew {
 			switch entry.Tool {
 			case "post_incident_update":
-				incidentUpdates++
+				switch entry.Args["channel"] {
+				case "#incidents":
+					incidentUpdates++
+				case "#general":
+					generalUpdates++
+				}
 			case "send_confirmation":
 				confirmations++
 			}
 		}
-		if incidentUpdates != 1 {
-			t.Fatalf("expected 1 new post_incident_update entry in notify.jsonl, got %d: %+v", incidentUpdates, notifyNew)
+		if incidentUpdates != 1 || generalUpdates != 0 {
+			t.Fatalf("expected 1 #incidents and 0 #general post_incident_update entries in notify.jsonl, got %d/#incidents, %d/#general: %+v",
+				incidentUpdates, generalUpdates, notifyNew)
 		}
 		if confirmations != 0 {
 			t.Fatalf("expected 0 new send_confirmation entries in notify.jsonl, got %d: %+v", confirmations, notifyNew)

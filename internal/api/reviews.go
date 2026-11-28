@@ -12,6 +12,7 @@ import (
 
 	"github.com/Namanjs/breaker/internal/db"
 	"github.com/Namanjs/breaker/internal/flagsmith"
+	"github.com/Namanjs/breaker/internal/mcp"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -408,6 +409,20 @@ func (s *Server) applyAndPersistReviewed(
 		s.undoApply(w, r, result.BeforeOps, http.StatusInternalServerError, "could not record deployment")
 		return nil, nil, nil, false, false
 	}
-	s.syncAndPublish(ctx, "policy_applied", id, result)
+	if s.Poller != nil {
+		if err := s.Poller.SyncNow(ctx); err != nil {
+			result.Synced = false
+		}
+	}
+	if _, postDoc, err := s.Edge.FetchEnvironmentDocument(ctx); err == nil && postDoc != nil {
+		if effectiveRev := flagsmith.BaselineRevisionHash(postDoc); effectiveRev != "" {
+			if err := s.Store.UpdateDeploymentEffectiveRevision(ctx, id, effectiveRev); err == nil {
+				deployment.EffectivePolicyRevision = effectiveRev
+			}
+		}
+	}
+	if s.Broker != nil {
+		s.Broker.Publish(mcp.Event{Type: "policy_applied", DeploymentID: id})
+	}
 	return &deployment, result, approvedReview, false, true
 }
