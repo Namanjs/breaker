@@ -65,8 +65,23 @@ func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*Environme
 	if err := m.removeSegmentOverrides(ctx, envID, featureIDs[transferTool], 0); err != nil {
 		return nil, err
 	}
-	if err := m.removeSegmentOverrides(ctx, envID, featureIDs[infraTool], 0); err != nil {
-		return nil, err
+	// Only remove the retired rollout_20_pct override on tool_modify_infra so
+	// operator-created overrides on infraTool are preserved.
+	existingSegments, err := listManagement[SegmentSummary](ctx, m, projectPath(projectID, "segments"))
+	if err != nil {
+		return nil, fmt.Errorf("list project segments for retired override cleanup: %w", err)
+	}
+	var retiredRolloutID int
+	for _, seg := range existingSegments {
+		if seg.Name == "rollout_20_pct" {
+			retiredRolloutID = seg.ID
+			break
+		}
+	}
+	if retiredRolloutID > 0 {
+		if err := m.RemoveSegmentOverride(ctx, envID, featureIDs[infraTool], retiredRolloutID); err != nil {
+			return nil, err
+		}
 	}
 	if err := m.removeSegmentOverrides(ctx, envID, featureIDs[autoApproveFlag], 0); err != nil {
 		return nil, err
@@ -109,7 +124,10 @@ func (m *ManagementClient) EnsureBaselineSchema(ctx context.Context) (*Environme
 		}
 		matchedOverrides := 0
 		for _, actual := range summary.Overrides {
-			if actual.FeatureName == transferTool || actual.FeatureName == infraTool || actual.FeatureName == autoApproveFlag || (actual.FeatureName == transferPolicy && actual.SegmentName == standardSegment) {
+			if actual.FeatureName == transferTool ||
+				(actual.FeatureName == infraTool && actual.SegmentName == "rollout_20_pct") ||
+				actual.FeatureName == autoApproveFlag ||
+				(actual.FeatureName == transferPolicy && actual.SegmentName == standardSegment) {
 				return false
 			}
 			for _, expected := range overrides {

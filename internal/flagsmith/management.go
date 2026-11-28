@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 )
 
@@ -88,28 +87,14 @@ func projectPath(projectID int, resource string) string {
 }
 
 type managementState struct {
-	ID             int                    `json:"id"`
-	Feature        int                    `json:"feature"`
-	Environment    int                    `json:"environment"`
-	FeatureSegment int                    `json:"feature_segment"`
-	Identity       int                    `json:"identity"`
-	Version        string                 `json:"environment_feature_version"`
-	Enabled        bool                   `json:"enabled"`
-	Value          json.RawMessage        `json:"feature_state_value"`
-	Allocations    []managementAllocation `json:"multivariate_feature_state_values,omitempty"`
-}
-
-type managementAllocation struct {
-	ID         int     `json:"id,omitempty"`
-	OptionID   int     `json:"multivariate_feature_option"`
-	Percentage float64 `json:"percentage_allocation"`
-}
-
-type managementOption struct {
-	ID                int     `json:"id,omitempty"`
-	Type              string  `json:"type"`
-	Value             string  `json:"string_value"`
-	DefaultPercentage float64 `json:"default_percentage_allocation"`
+	ID             int             `json:"id"`
+	Feature        int             `json:"feature"`
+	Environment    int             `json:"environment"`
+	FeatureSegment int             `json:"feature_segment"`
+	Identity       int             `json:"identity"`
+	Version        string          `json:"environment_feature_version"`
+	Enabled        bool            `json:"enabled"`
+	Value          json.RawMessage `json:"feature_state_value"`
 }
 
 func (s managementState) isCurrent(enabled bool, value *string) bool {
@@ -133,44 +118,26 @@ func (s managementState) isCurrent(enabled bool, value *string) bool {
 }
 
 func (m *ManagementClient) EnsureFeature(ctx context.Context, projectID int, envKey, name string, enabled bool, value *string) (int, error) {
-	return m.ensureFeature(ctx, projectID, envKey, name, enabled, value, nil)
-}
-
-// For a toggle, options is nil and Flagsmith carries the current allocations forward.
-func (m *ManagementClient) ensureFeature(ctx context.Context, projectID int, envKey, name string, enabled bool, value *string, options []managementOption) (int, error) {
 	path := projectPath(projectID, "features")
 	features, err := listManagement[Feature](ctx, m, path)
 	if err != nil {
 		return 0, fmt.Errorf("list project features: %w", err)
 	}
-	var feature struct {
-		Feature
-		Options []managementOption `json:"multivariate_options"`
-	}
+	var feature Feature
 	for _, candidate := range features {
 		if candidate.Name == name {
-			feature.Feature = candidate
+			feature = candidate
 			break
 		}
 	}
 	if feature.ID == 0 {
 		// Project-wide creation starts disabled. Configure only the target environment below.
 		body := map[string]any{"name": name, "type": "STANDARD", "default_enabled": false}
-		if len(options) > 0 {
-			body["type"] = "MULTIVARIATE"
-			body["initial_value"] = value
-			body["multivariate_options"] = options
-		}
 		if err := m.request(ctx, http.MethodPost, m.url+path, body, &feature); err != nil {
 			return 0, fmt.Errorf("create feature %q: %w", name, err)
 		}
 		if feature.ID <= 0 {
 			return 0, fmt.Errorf("create feature %q: missing feature ID", name)
-		}
-	}
-	if len(options) > 0 && len(feature.Options) == 0 {
-		if err := m.request(ctx, http.MethodGet, fmt.Sprintf("%s%s%d/", m.url, path, feature.ID), nil, &feature); err != nil {
-			return 0, fmt.Errorf("get options for %q: %w", name, err)
 		}
 	}
 	statesPath := "/environments/" + url.PathEscape(envKey) + "/featurestates/"
@@ -182,34 +149,9 @@ func (m *ManagementClient) ensureFeature(ctx context.Context, projectID int, env
 		if state.Feature != feature.ID || state.FeatureSegment != 0 || state.Identity != 0 {
 			continue
 		}
-		var allocations []managementAllocation
-		for _, option := range options {
-			var id int
-			for _, current := range feature.Options {
-				if current.Value == option.Value {
-					id = current.ID
-					break
-				}
-			}
-			if id == 0 {
-				return 0, fmt.Errorf("feature %q is missing a baseline multivariate option", name)
-			}
-			allocation := managementAllocation{OptionID: id, Percentage: option.DefaultPercentage}
-			for _, current := range state.Allocations {
-				if current.OptionID == id {
-					allocation.ID = current.ID
-					break
-				}
-			}
-			allocations = append(allocations, allocation)
-		}
-		rewriteAllocations := len(allocations) > 0 && !sameAllocations(allocations, state.Allocations)
-		if rewriteAllocations || !state.isCurrent(enabled, value) {
+		if !state.isCurrent(enabled, value) {
 			var err error
 			entry := versionState{Enabled: enabled, Value: unicodeValue(value)}
-			if rewriteAllocations {
-				entry.Allocations = allocations
-			}
 			if state.Version != "" {
 				err = m.publishVersion(ctx, state.Environment, feature.ID, versionChanges{Update: []versionState{entry}})
 			} else {
@@ -223,20 +165,6 @@ func (m *ManagementClient) ensureFeature(ctx context.Context, projectID int, env
 		return feature.ID, nil
 	}
 	return 0, fmt.Errorf("feature %q has no default state in the target environment", name)
-}
-
-func sameAllocations(want, current []managementAllocation) bool {
-	if len(want) != len(current) {
-		return false
-	}
-	for _, expected := range want {
-		if !slices.ContainsFunc(current, func(actual managementAllocation) bool {
-			return actual.OptionID == expected.OptionID && actual.Percentage == expected.Percentage
-		}) {
-			return false
-		}
-	}
-	return true
 }
 
 func (m *ManagementClient) EnsureSegment(ctx context.Context, projectID int, name, conditionOp, property, value string) (int, error) {
@@ -292,10 +220,9 @@ type versionSegment struct {
 }
 
 type versionState struct {
-	Enabled     bool                   `json:"enabled"`
-	Value       featureStateValue      `json:"feature_state_value"`
-	Segment     *versionSegment        `json:"feature_segment,omitempty"`
-	Allocations []managementAllocation `json:"multivariate_feature_state_values,omitempty"`
+	Enabled bool              `json:"enabled"`
+	Value   featureStateValue `json:"feature_state_value"`
+	Segment *versionSegment   `json:"feature_segment,omitempty"`
 }
 
 type versionChanges struct {

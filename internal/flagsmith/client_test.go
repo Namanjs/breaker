@@ -305,14 +305,37 @@ func testUpsertAndRemoveSegmentOverride(t *testing.T, versioned bool) {
 	requireOK(t, client.RemoveSegmentOverride(ctx, 17, featureID, segmentID))
 	requireOK(t, client.RemoveSegmentOverride(ctx, 17, featureID, segmentID))
 
-	// Simulate overrides created out of band before another setup.
+	// Simulate overrides created out of band before another setup:
+	// - kill switch override on tool_transfer_funds is removed
+	// - retired rollout_20_pct override on tool_modify_infra is removed
+	// - operator-created override on tool_modify_infra (standard_accounts) is preserved
+	// - standard_accounts override on policy_transfer_funds is removed
+	retiredRolloutID, err := client.EnsureSegment(ctx, 23, "rollout_20_pct", "PERCENTAGE_SPLIT", "", "20")
+	requireOK(t, err)
 	requireOK(t, client.upsertSegmentOverride(ctx, 17, killSwitchID, segmentID, 0, false, nil))
-	requireOK(t, client.upsertSegmentOverride(ctx, 17, fake.featureID(infraTool), segmentID, 0, true, nil))
+	requireOK(t, client.upsertSegmentOverride(ctx, 17, fake.featureID(infraTool), retiredRolloutID, 0, true, nil))
+	requireOK(t, client.upsertSegmentOverride(ctx, 17, fake.featureID(infraTool), segmentID, 1, false, nil))
 	requireOK(t, client.upsertSegmentOverride(ctx, 17, featureID, segmentID, 1, true, &value))
 	summary, err := client.EnsureBaselineSchema(ctx)
 	requireOK(t, err)
-	if len(summary.Overrides) != 1 {
-		t.Fatalf("baseline did not remove unwanted overrides: %+v", summary.Overrides)
+	if len(summary.Overrides) != 2 {
+		t.Fatalf("expected baseline VIP override plus preserved operator override on tool_modify_infra, got: %+v", summary.Overrides)
+	}
+	hasVIP := false
+	hasOperatorInfra := false
+	for _, ov := range summary.Overrides {
+		if ov.FeatureName == transferPolicy && ov.SegmentName == vipSegment {
+			hasVIP = true
+		}
+		if ov.FeatureName == infraTool && ov.SegmentName == standardSegment {
+			hasOperatorInfra = true
+		}
+		if ov.SegmentName == "rollout_20_pct" {
+			t.Fatalf("retired rollout_20_pct override was not removed: %+v", summary.Overrides)
+		}
+	}
+	if !hasVIP || !hasOperatorInfra {
+		t.Fatalf("unexpected overrides after EnsureBaselineSchema: %+v", summary.Overrides)
 	}
 }
 
@@ -354,7 +377,6 @@ type managementFixture struct {
 	writes    int
 	versioned bool
 	features  []Feature
-	options   map[int][]managementOption
 	segments  []Segment
 	rules     map[string]testCondition
 	states    []managementState
@@ -364,7 +386,7 @@ type managementFixture struct {
 func newManagementFixture(t *testing.T, versioned bool) (*managementFixture, *ManagementClient) {
 	t.Helper()
 	fake := &managementFixture{
-		t: t, versioned: versioned, rules: map[string]testCondition{}, links: map[int][]featureSegment{}, options: map[int][]managementOption{},
+		t: t, versioned: versioned, rules: map[string]testCondition{}, links: map[int][]featureSegment{},
 	}
 	server := httptest.NewServer(http.HandlerFunc(fake.serveHTTP))
 	t.Cleanup(server.Close)
@@ -503,11 +525,10 @@ func (f *managementFixture) serveFeatures(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var body struct {
-		Name           string             `json:"name"`
-		Type           string             `json:"type"`
-		DefaultEnabled *bool              `json:"default_enabled"`
-		InitialValue   *string            `json:"initial_value"`
-		Options        []managementOption `json:"multivariate_options"`
+		Name           string  `json:"name"`
+		Type           string  `json:"type"`
+		DefaultEnabled *bool   `json:"default_enabled"`
+		InitialValue   *string `json:"initial_value"`
 	}
 	f.read(r, &body)
 	expectedType := "STANDARD"
@@ -519,11 +540,6 @@ func (f *managementFixture) serveFeatures(w http.ResponseWriter, r *http.Request
 	f.features = append(f.features, feature)
 	// Start every state with different values so setup must update the target environment.
 	state := managementState{ID: 100 + id, Feature: id, Environment: 17, Value: json.RawMessage(`"old value"`)}
-	for i, option := range body.Options {
-		option.ID = 201 + i
-		f.options[id] = append(f.options[id], option)
-		state.Allocations = append(state.Allocations, managementAllocation{ID: 1 + i, OptionID: option.ID, Percentage: 25})
-	}
 	if f.versioned {
 		state.Version = "00000000-0000-4000-8000-000000000001"
 	}
@@ -532,10 +548,7 @@ func (f *managementFixture) serveFeatures(w http.ResponseWriter, r *http.Request
 }
 
 func (f *managementFixture) writeFeature(w http.ResponseWriter, feature Feature) {
-	f.write(w, struct {
-		Feature
-		Options []managementOption `json:"multivariate_options"`
-	}{feature, f.options[feature.ID]})
+	f.write(w, feature)
 }
 
 func (f *managementFixture) serveSegments(w http.ResponseWriter, r *http.Request) {
@@ -619,9 +632,6 @@ func (f *managementFixture) serveStates(w http.ResponseWriter, r *http.Request) 
 	for i, current := range f.states {
 		if current.ID == id && (nested && r.Method == http.MethodPut || !nested && r.Method == http.MethodPatch) {
 			current.Enabled, current.Value = body.Enabled, body.Value
-			if body.Allocations != nil {
-				current.Allocations = body.Allocations
-			}
 			f.states[i] = current
 			f.write(w, current)
 			return
@@ -638,9 +648,8 @@ func (f *managementFixture) serveVersions(w http.ResponseWriter, r *http.Request
 		return
 	}
 	type change struct {
-		Allocations []managementAllocation `json:"multivariate_feature_state_values"`
-		Enabled     *bool                  `json:"enabled"`
-		Value       struct {
+		Enabled *bool `json:"enabled"`
+		Value   struct {
 			Type  string          `json:"type"`
 			Value json.RawMessage `json:"string_value"`
 		} `json:"feature_state_value"`
@@ -690,9 +699,6 @@ func (f *managementFixture) serveVersions(w http.ResponseWriter, r *http.Request
 		for i, state := range f.states {
 			if state.Feature == featureID && state.FeatureSegment == linkID {
 				f.states[i].Enabled, f.states[i].Value = *entry.Enabled, entry.Value.Value
-				if entry.Allocations != nil {
-					f.states[i].Allocations = entry.Allocations
-				}
 				return
 			}
 		}
