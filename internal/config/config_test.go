@@ -202,7 +202,7 @@ func TestLoadRejectsInvalidClientTokens(t *testing.T) {
 
 func TestLoadOperatorTokensAndWave2Fields(t *testing.T) {
 	clearConfigEnv(t)
-	t.Setenv("BREAKER_OPERATOR_TOKENS", `[{"token":" op-tok-1 ","operator_id":" alice@ops "},{"token":"op-tok-2","operator_id":"bob@ops"}]`)
+	t.Setenv("BREAKER_OPERATOR_TOKENS", `[{"token":" op-tok-1 ","operator_id":" alice@ops ","role":"author"},{"token":"op-tok-2","operator_id":"bob@ops","role":" Approver "}]`)
 	t.Setenv("BREAKER_DEMO_CLIENT_TOKEN", "  demo-tok-123  ")
 	t.Setenv("BREAKER_PROTECTED_TOOLS", " transfer_funds, , modify_infra , transfer_funds ")
 	t.Setenv("CORS_ORIGINS", " http://localhost:5173 , http://127.0.0.1:5173, , http://localhost:5173 ")
@@ -212,8 +212,8 @@ func TestLoadOperatorTokensAndWave2Fields(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantOps := []OperatorCredential{
-		{Token: "op-tok-1", OperatorID: "alice@ops"},
-		{Token: "op-tok-2", OperatorID: "bob@ops"},
+		{Token: "op-tok-1", OperatorID: "alice@ops", Role: OperatorRoleAuthor},
+		{Token: "op-tok-2", OperatorID: "bob@ops", Role: OperatorRoleApprover},
 	}
 	if !reflect.DeepEqual(got.OperatorTokens, wantOps) {
 		t.Fatalf("OperatorTokens = %+v, want %+v", got.OperatorTokens, wantOps)
@@ -248,9 +248,13 @@ func TestLoadRejectsInvalidOperatorTokens(t *testing.T) {
 		raw  string
 	}{
 		{"invalid json", `[`},
-		{"empty token", `[{"token":" ","operator_id":"alice@ops"}]`},
-		{"duplicate token", `[{"token":"same","operator_id":"a"},{"token":"same","operator_id":"b"}]`},
-		{"empty operator_id", `[{"token":"tok","operator_id":" "}]`},
+		{"trailing json", `[{"token":"tok","operator_id":"alice@ops","role":"author"}] {}`},
+		{"unknown field", `[{"token":"tok","operator_id":"alice@ops","roles":"author"}]`},
+		{"empty token", `[{"token":" ","operator_id":"alice@ops","role":"author"}]`},
+		{"duplicate token", `[{"token":"same","operator_id":"a","role":"author"},{"token":"same","operator_id":"b","role":"approver"}]`},
+		{"empty operator_id", `[{"token":"tok","operator_id":" ","role":"author"}]`},
+		{"missing role", `[{"token":"tok","operator_id":"alice@ops"}]`},
+		{"unknown role", `[{"token":"tok","operator_id":"alice@ops","role":"admin"}]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearConfigEnv(t)

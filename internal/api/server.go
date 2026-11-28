@@ -144,6 +144,9 @@ type draftResponse struct {
 }
 
 func (s *Server) draft(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOperatorRole(w, r, config.OperatorRoleAuthor) {
+		return
+	}
 	var input copilot.DraftRequest
 	if !readJSON(w, r, &input, false) {
 		return
@@ -198,7 +201,7 @@ func (s *Server) draft(w http.ResponseWriter, r *http.Request) {
 		if s.Store != nil {
 			review, err = buildAndPersistReview(
 				r.Context(), s.Store, prompt, result.Proposal.Summary, result.Proposal.Rationale,
-				result.Proposal.Ops, doc, runs, result.DryRun,
+				result.Proposal.Ops, doc, runs, result.DryRun, operatorID(r, ""),
 			)
 			if err != nil {
 				fail(w, http.StatusInternalServerError, "could not persist policy review")
@@ -313,6 +316,9 @@ func (s *Server) undoApply(w http.ResponseWriter, r *http.Request, ops []flagsmi
 }
 
 func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOperatorRole(w, r, config.OperatorRoleApprover) {
+		return
+	}
 	if !s.requireManagement(w) {
 		return
 	}
@@ -406,6 +412,9 @@ func (s *Server) demoStatus(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) runBatch(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOperatorRole(w, r, config.OperatorRoleAuthor) {
+		return
+	}
 	var input struct {
 		PaceMS *int `json:"pace_ms"`
 	}
@@ -434,6 +443,9 @@ func (s *Server) runBatch(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) controlBatch(action func(*runner.Runner) (runner.BatchStatus, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorRole(w, r, config.OperatorRoleAuthor) {
+			return
+		}
 		if s.Runner == nil {
 			fail(w, http.StatusServiceUnavailable, runner.ErrUnavailable.Error())
 			return
@@ -497,24 +509,41 @@ func (s *Server) authenticateOperator(next http.Handler) http.Handler {
 			unauthorizedOperator(w)
 			return
 		}
-		var matchedID string
+		var matchedID, matchedRole string
 		matched := false
 		for _, cred := range s.OperatorTokens {
 			if cred.Token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(cred.Token)) == 1 {
 				matched = true
 				matchedID = strings.TrimSpace(cred.OperatorID)
+				matchedRole = strings.ToLower(strings.TrimSpace(cred.Role))
 			}
 		}
-		if !matched {
+		if !matched || matchedID == "" || !config.ValidOperatorRole(matchedRole) {
 			unauthorizedOperator(w)
 			return
 		}
-		if matchedID == "" {
-			matchedID = "operator"
-		}
-		ctx := context.WithValue(r.Context(), operatorIDContextKey{}, matchedID)
+		ctx := context.WithValue(r.Context(), operatorContextKey{}, authenticatedOperator{
+			ID:   matchedID,
+			Role: matchedRole,
+		})
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func (s *Server) requireOperatorRole(w http.ResponseWriter, r *http.Request, wantRole string) bool {
+	if len(s.OperatorTokens) == 0 {
+		return true
+	}
+	op, ok := r.Context().Value(operatorContextKey{}).(authenticatedOperator)
+	if !ok || op.ID == "" || !config.ValidOperatorRole(op.Role) {
+		unauthorizedOperator(w)
+		return false
+	}
+	if op.Role != wantRole {
+		fail(w, http.StatusForbidden, fmt.Sprintf("operator role %q required", wantRole))
+		return false
+	}
+	return true
 }
 
 func bearerToken(header string) (string, bool) {

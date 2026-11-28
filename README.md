@@ -36,7 +36,32 @@ kill "$breaker_pid"
 
 If a fresh Cloud server-side key cannot fetch the environment document from Edge, retry after propagation. If Edge still returns `403`, set `FLAGSMITH_EDGE_URL=https://api.flagsmith.com/api/v1` for this demo and rerun setup.
 
-When bearer authentication is configured, set `BREAKER_DEMO_OPERATOR_TOKEN` and `BREAKER_DEMO_CLIENT_TOKEN` to the corresponding operator and client credentials. The client needs access to both `prod` and `staging`.
+When bearer authentication is configured on `/mcp`, set `BREAKER_DEMO_CLIENT_TOKEN` to a client credential with access to both `prod` and `staging`.
+
+### Two-person approval walkthrough (Author + Approver)
+
+To enforce separation of duties, configure role-based operator tokens before starting `breaker serve`:
+
+```sh
+export BREAKER_OPERATOR_TOKENS='[
+  {"token":"alice-author-tok","operator_id":"alice@ops","role":"author"},
+  {"token":"alice-approver-tok","operator_id":"alice@ops","role":"approver"},
+  {"token":"bob-approver-tok","operator_id":"bob@ops","role":"approver"}
+]'
+```
+
+1. **Author** runs baseline traffic and drafts a frozen review:
+   ```sh
+   BREAKER_OPERATOR_TOKEN=alice-author-tok "$demo_dir/breaker" demo propose
+   ```
+2. **Denied self-approval** (optional check — Alice tries to approve her own review even with an approver token, and Breaker rejects it with `403`):
+   ```sh
+   BREAKER_OPERATOR_TOKEN=alice-approver-tok "$demo_dir/breaker" demo approve <review-id> <baseline-run-id> "$demo_dir/infra.jsonl" "$demo_dir/notify.jsonl"
+   ```
+3. **Second operator (Approver)** inspects that exact review, approves it, reruns the agent workflow, and verifies both gateway evidence and upstream JSONL logs:
+   ```sh
+   BREAKER_OPERATOR_TOKEN=bob-approver-tok "$demo_dir/breaker" demo approve <review-id> <baseline-run-id> "$demo_dir/infra.jsonl" "$demo_dir/notify.jsonl"
+   ```
 
 The driver runs the baseline through MCP, asks Gemini for a Flagsmith policy draft, and shows the exact operations and replay. Type `approve` to publish that review. The second MCP run should report:
 
@@ -117,12 +142,17 @@ Breaker persists an immutable `policy_reviews` record whenever a preview is crea
 - **`trace_fingerprint`**: Deterministic SHA-256 hash of the ordered replayed runs, calls, arguments, traits, and dependency metadata.
 - **`reviewed_call_ids`**: Frozen list of `tool_calls.id` values included in the review's replay.
 - **`report_hash`**: Deterministic SHA-256 hash over `baseline_env_revision`, `trace_fingerprint`, canonical `ops`, and the full `DryRunReport`.
-- **`reviewed_by`**: Operator identifier recorded on approval (and copied to `approved_by` on `policy_deployments`).
+- **`proposed_by`**: Author identifier recorded when the review is created (preserved across drift superseding and copied to `policy_deployments`).
+- **`reviewed_by`**: Approver identifier recorded on approval (and copied to `approved_by` on `policy_deployments`).
 
-### Operator authentication & CORS (`BREAKER_OPERATOR_TOKENS`, `CORS_ORIGINS`)
+### Operator authentication, roles & CORS (`BREAKER_OPERATOR_TOKENS`, `CORS_ORIGINS`)
 
-- **Authenticated `/api/*` mode (`BREAKER_OPERATOR_TOKENS`)**: Set `BREAKER_OPERATOR_TOKENS` to a JSON array of `{"token": "...", "operator_id": "..."}` entries. Every `/api/*` read and write (including `GET /api/events` SSE, `GET /api/traces`, `GET /api/reviews`, `POST /api/reviews/{id}/approve`, and `GET /api/deployments/{id}/verify`) requires `Authorization: Bearer <token>` verified in constant time. `reviewed_by` and `approved_by` are derived server-side from the authenticated token's `operator_id`—client-supplied `reviewed_by` fields and `X-Operator-Id` headers are ignored.
-- **Open local dev mode**: When `BREAKER_OPERATOR_TOKENS` is unset, `/api/*` is unauthenticated and `reviewed_by` falls back to the request body `reviewed_by`, `X-Operator-Id` header, or `"operator"`.
+- **Role-based `/api/*` mode (`BREAKER_OPERATOR_TOKENS`)**: Set `BREAKER_OPERATOR_TOKENS` to a JSON array of `{"token": "...", "operator_id": "...", "role": "author" | "approver"}` entries. Every `/api/*` read and write requires `Authorization: Bearer <token>` verified in constant time.
+  - **`author`**: Read traces/reviews/deployments, `POST /api/assistant/draft`, `POST /api/reviews`, and `/api/demo/*` batch controls. Cannot approve or revert.
+  - **`approver`**: Read traces/reviews/deployments/verify, `POST /api/reviews/{id}/approve`, and `POST /api/policies/{id}/revert`. Cannot draft or create reviews.
+  - **No self-approval**: `POST /api/reviews/{id}/approve` rejects approval (`403 Forbidden`) when the authenticated approver's `operator_id` matches `review.proposed_by` (case-insensitively), even if the same person holds two tokens. Legacy reviews without a recorded author return `409 Conflict` until recreated.
+  - `proposed_by`, `reviewed_by`, and `approved_by` are derived server-side from the authenticated token—client-supplied `reviewed_by` fields and `X-Operator-Id` headers are ignored.
+- **Open local dev mode**: When `BREAKER_OPERATOR_TOKENS` is unset, `/api/*` is unauthenticated for single-operator local walkthroughs (`breaker demo <infra.jsonl> <notify.jsonl>`).
 - **Browser origins (`CORS_ORIGINS`)**: Comma-separated list of explicit allowed origins (for example, `http://localhost:5173,http://127.0.0.1:5173`). Disallowed cross-origin non-GET requests to `/api/*` are rejected with `403 Forbidden`.
 
 ### Review & approval endpoints

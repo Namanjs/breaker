@@ -27,10 +27,21 @@ type ClientCredential struct {
 	TrustedTraits map[string]any `json:"trusted_traits,omitempty"`
 }
 
-// OperatorCredential configures a verified operator bearer token and its identity.
+const (
+	OperatorRoleAuthor   = "author"
+	OperatorRoleApprover = "approver"
+)
+
+// ValidOperatorRole reports whether role is a supported operator role.
+func ValidOperatorRole(role string) bool {
+	return role == OperatorRoleAuthor || role == OperatorRoleApprover
+}
+
+// OperatorCredential configures a verified operator bearer token, its identity, and its role.
 type OperatorCredential struct {
 	Token      string `json:"token"`
 	OperatorID string `json:"operator_id"`
+	Role       string `json:"role"`
 }
 
 type Config struct {
@@ -181,8 +192,14 @@ func parseOperatorTokens(raw string) ([]OperatorCredential, error) {
 		return nil, nil
 	}
 	var creds []OperatorCredential
-	if err := json.Unmarshal([]byte(trimmed), &creds); err != nil {
+	decoder := json.NewDecoder(strings.NewReader(trimmed))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&creds); err != nil {
 		return nil, fmt.Errorf("parse BREAKER_OPERATOR_TOKENS: %w", err)
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err == nil {
+		return nil, errors.New("parse BREAKER_OPERATOR_TOKENS: unexpected trailing data")
 	}
 	if len(creds) == 0 {
 		return nil, nil
@@ -201,6 +218,10 @@ func parseOperatorTokens(raw string) ([]OperatorCredential, error) {
 		cred.OperatorID = strings.TrimSpace(cred.OperatorID)
 		if cred.OperatorID == "" {
 			return nil, fmt.Errorf("BREAKER_OPERATOR_TOKENS[%d]: operator_id is required", i)
+		}
+		cred.Role = strings.ToLower(strings.TrimSpace(cred.Role))
+		if !ValidOperatorRole(cred.Role) {
+			return nil, fmt.Errorf("BREAKER_OPERATOR_TOKENS[%d]: role must be %q or %q", i, OperatorRoleAuthor, OperatorRoleApprover)
 		}
 		creds[i] = cred
 	}

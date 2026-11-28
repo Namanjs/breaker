@@ -31,7 +31,10 @@ Commands:
   serve              Run the gateway
   store-mcp          Run the store MCP server
   setup [--db-only | --external]  Prepare Postgres and provision Flagsmith
-  demo <infra.jsonl> <notify.jsonl>  Run the external policy review walkthrough
+  demo <infra.jsonl> <notify.jsonl>  Run the single-operator external walkthrough
+  demo propose       Run baseline traffic and draft a review (author token)
+  demo approve <review-id> <baseline-run-id> <infra.jsonl> <notify.jsonl>
+                     Inspect, approve, rerun, and verify a review (approver token)
   verify-flagsmith   Verify Flagsmith configuration
   help, -h           Show this help
 `
@@ -66,13 +69,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	case "demo":
-		if len(args) != 3 {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		var err error
+		switch {
+		case len(args) == 2 && args[1] == "propose":
+			err = runExternalDemoPropose(ctx, stdout)
+		case len(args) == 6 && args[1] == "approve":
+			err = runExternalDemoApprove(ctx, os.Stdin, stdout, args[2], args[3], args[4], args[5])
+		case len(args) == 3:
+			err = runExternalDemo(ctx, os.Stdin, stdout, args[1], args[2])
+		default:
 			fmt.Fprint(stderr, usage)
 			return 2
 		}
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		if err := runExternalDemo(ctx, os.Stdin, stdout, args[1], args[2]); err != nil {
+		if err != nil {
 			fmt.Fprintf(stderr, "breaker demo: %v\n", err)
 			return 1
 		}

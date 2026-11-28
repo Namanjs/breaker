@@ -80,6 +80,7 @@ type PolicyDeployment struct {
 	Status                  string          `json:"status"`
 	ApprovalMode            string          `json:"approval_mode"`
 	ReviewID                *int64          `json:"review_id,omitempty"`
+	ProposedBy              string          `json:"proposed_by"`
 	ApprovedBy              string          `json:"approved_by"`
 	EffectivePolicyRevision string          `json:"effective_policy_revision"`
 	DeployedEnvJSON         json.RawMessage `json:"-"`
@@ -99,6 +100,7 @@ type PolicyReview struct {
 	ReportJSON           json.RawMessage `json:"report_json"`
 	ReportHash           string          `json:"report_hash"`
 	Status               string          `json:"status"`
+	ProposedBy           string          `json:"proposed_by"`
 	ReviewedBy           *string         `json:"reviewed_by,omitempty"`
 	SupersededByReviewID *int64          `json:"superseded_by_review_id,omitempty"`
 	DeploymentID         *int64          `json:"deployment_id,omitempty"`
@@ -117,9 +119,9 @@ const callColumns = `id, run_id, step_index, tool_name, arguments_json, resolved
 	block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json,
 	dependency_kind, depends_on_step, policy_revision, created_at`
 const deploymentColumns = `id, prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
-	status, approval_mode, review_id, approved_by, effective_policy_revision, deployed_env_json, created_at, rolled_back_at`
+	status, approval_mode, review_id, proposed_by, approved_by, effective_policy_revision, deployed_env_json, created_at, rolled_back_at`
 const reviewColumns = `id, prompt, summary, rationale, ops_json, baseline_env_revision, trace_fingerprint,
-	reviewed_call_ids, report_json, report_hash, status, reviewed_by, superseded_by_review_id, deployment_id, created_at, decided_at`
+	reviewed_call_ids, report_json, report_hash, status, proposed_by, reviewed_by, superseded_by_review_id, deployment_id, created_at, decided_at`
 
 func (s *Store) UpsertRecord(ctx context.Context, record OpsRecord) error {
 	return s.insertRecord(ctx, record, `DO UPDATE SET
@@ -372,11 +374,11 @@ func (s *Store) InsertPolicyDeployment(ctx context.Context, deployment PolicyDep
 	err := s.executor().QueryRow(ctx, `
 		INSERT INTO policy_deployments (
 			prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
-			status, approval_mode, review_id, approved_by, effective_policy_revision, deployed_env_json, rolled_back_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+			status, approval_mode, review_id, proposed_by, approved_by, effective_policy_revision, deployed_env_json, rolled_back_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		RETURNING id`, deployment.Prompt, deployment.Summary, deployment.Rationale, deployment.OpsJSON,
 		deployment.BeforeSnapshotJSON, deployment.WhatIfSummaryJSON, deployment.Status, approvalMode,
-		deployment.ReviewID, deployment.ApprovedBy, deployment.EffectivePolicyRevision, deployedEnv, deployment.RolledBackAt).Scan(&id)
+		deployment.ReviewID, deployment.ProposedBy, deployment.ApprovedBy, deployment.EffectivePolicyRevision, deployedEnv, deployment.RolledBackAt).Scan(&id)
 	return id, err
 }
 
@@ -393,11 +395,11 @@ func (s *Store) InsertPolicyReview(ctx context.Context, review PolicyReview) (in
 	err := s.executor().QueryRow(ctx, `
 		INSERT INTO policy_reviews (
 			prompt, summary, rationale, ops_json, baseline_env_revision, trace_fingerprint,
-			reviewed_call_ids, report_json, report_hash, status, reviewed_by, superseded_by_review_id, deployment_id, decided_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+			reviewed_call_ids, report_json, report_hash, status, proposed_by, reviewed_by, superseded_by_review_id, deployment_id, decided_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 		RETURNING id`,
 		review.Prompt, review.Summary, review.Rationale, review.OpsJSON, review.BaselineEnvRevision,
-		review.TraceFingerprint, reviewedCallIDs, review.ReportJSON, review.ReportHash, status, review.ReviewedBy,
+		review.TraceFingerprint, reviewedCallIDs, review.ReportJSON, review.ReportHash, status, review.ProposedBy, review.ReviewedBy,
 		review.SupersededByReviewID, review.DeploymentID, review.DecidedAt).Scan(&id)
 	return id, err
 }

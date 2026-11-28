@@ -1214,8 +1214,10 @@ func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 		}),
 		CORSOrigins: []string{"http://localhost:5173"},
 		OperatorTokens: []config.OperatorCredential{
-			{Token: "op-token-cto", OperatorID: "cto@ops"},
-			{Token: "op-token-sre", OperatorID: "sre@ops"},
+			{Token: "op-token-alice-author", OperatorID: "alice@ops", Role: config.OperatorRoleAuthor},
+			{Token: "op-token-alice-approver", OperatorID: "Alice@ops", Role: config.OperatorRoleApprover},
+			{Token: "op-token-bob-approver", OperatorID: "bob@ops", Role: config.OperatorRoleApprover},
+			{Token: "op-token-bad-role", OperatorID: "bad@ops", Role: "admin"},
 		},
 	}
 	handler := server.Handler()
@@ -1269,7 +1271,7 @@ func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 		{http.MethodPost, "/api/demo/run-batch", ""},
 	}
 	for _, route := range protectedRoutes {
-		for _, badAuth := range []string{"", "Basic dXNlcjpwYXNz", "Bearer invalid-token"} {
+		for _, badAuth := range []string{"", "Basic dXNlcjpwYXNz", "Bearer invalid-token", "Bearer op-token-bad-role"} {
 			res := doReq(route.method, route.path, badAuth, route.body, nil)
 			if res.Code != http.StatusUnauthorized || res.Header().Get("WWW-Authenticate") != "Bearer" {
 				t.Fatalf("%s %s with auth=%q returned %d (WWW-Authenticate=%q), want 401 Bearer",
@@ -1278,14 +1280,14 @@ func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 		}
 	}
 
-	// Authenticated SSE stream works.
+	// Authenticated SSE stream works for both roles.
 	sseSrv := httptest.NewServer(handler)
 	defer sseSrv.Close()
 	sseCtx, sseCancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer sseCancel()
 	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, sseSrv.URL+"/api/events", nil)
 	requireOK(t, err)
-	sseReq.Header.Set("Authorization", "Bearer op-token-cto")
+	sseReq.Header.Set("Authorization", "Bearer op-token-alice-author")
 	sseResp, err := sseSrv.Client().Do(sseReq)
 	requireOK(t, err)
 	sseResp.Body.Close()
@@ -1293,27 +1295,48 @@ func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 		t.Fatalf("authenticated GET /api/events returned %d (%s)", sseResp.StatusCode, sseResp.Header.Get("Content-Type"))
 	}
 
-	// Authenticated GET /api/traces with limit works.
-	tracesRes := doReq(http.MethodGet, "/api/traces?limit=2", "Bearer op-token-cto", "", nil)
-	if tracesRes.Code != http.StatusOK {
-		t.Fatalf("GET /api/traces?limit=2 returned %d: %s", tracesRes.Code, tracesRes.Body)
-	}
-	var boundedTraces []db.RunWithCalls
-	requireOK(t, json.Unmarshal(tracesRes.Body.Bytes(), &boundedTraces))
-	if len(boundedTraces) != 2 {
-		t.Fatalf("expected 2 bounded traces, got %d", len(boundedTraces))
+	// Authenticated GET /api/traces with limit works for both author and approver.
+	for _, tok := range []string{"Bearer op-token-alice-author", "Bearer op-token-bob-approver"} {
+		tracesRes := doReq(http.MethodGet, "/api/traces?limit=2", tok, "", nil)
+		if tracesRes.Code != http.StatusOK {
+			t.Fatalf("GET /api/traces?limit=2 with %s returned %d: %s", tok, tracesRes.Code, tracesRes.Body)
+		}
+		var boundedTraces []db.RunWithCalls
+		requireOK(t, json.Unmarshal(tracesRes.Body.Bytes(), &boundedTraces))
+		if len(boundedTraces) != 2 {
+			t.Fatalf("expected 2 bounded traces, got %d", len(boundedTraces))
+		}
 	}
 
 	for _, path := range []string{"/api/policies/apply", "/api/dry-run", "/api/demo/reset"} {
-		res := doReq(http.MethodPost, path, "Bearer op-token-cto", "{}", nil)
+		res := doReq(http.MethodPost, path, "Bearer op-token-alice-author", "{}", nil)
 		if res.Code != http.StatusNotFound {
 			t.Fatalf("retired route %s returned %d, want 404", path, res.Code)
 		}
 	}
 
-	// Create review and approve via /api/reviews/{id}/approve with spoofed reviewed_by & X-Operator-Id.
-	createRes := doReq(http.MethodPost, "/api/reviews", "Bearer op-token-cto",
-		`{"prompt":"Cap transfers","summary":"Cap $50","rationale":"Auth test","ops":`+capOps+`}`, nil)
+	// Role denials: approver cannot draft, create reviews, or control demo batches.
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/api/assistant/draft", `{"prompt":"Cap transfers"}`},
+		{"/api/reviews", `{"prompt":"Cap transfers","summary":"Cap $50","rationale":"Role test","ops":` + capOps + `}`},
+		{"/api/demo/run-batch", `{}`},
+		{"/api/demo/pause", ``},
+		{"/api/demo/resume", ``},
+		{"/api/demo/stop", ``},
+	} {
+		res := doReq(http.MethodPost, tc.path, "Bearer op-token-bob-approver", tc.body, nil)
+		if res.Code != http.StatusForbidden {
+			t.Fatalf("approver POST %s returned %d, want 403: %s", tc.path, res.Code, res.Body)
+		}
+	}
+
+	// Author creates a review (spoofed X-Operator-Id is ignored).
+	createRes := doReq(http.MethodPost, "/api/reviews", "Bearer op-token-alice-author",
+		`{"prompt":"Cap transfers","summary":"Cap $50","rationale":"Auth test","ops":`+capOps+`}`,
+		map[string]string{"X-Operator-Id": "spoofed-author"})
 	if createRes.Code != http.StatusOK {
 		t.Fatalf("POST /api/reviews returned %d: %s", createRes.Code, createRes.Body)
 	}
@@ -1321,9 +1344,48 @@ func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 		Review db.PolicyReview `json:"review"`
 	}
 	requireOK(t, json.Unmarshal(createRes.Body.Bytes(), &created))
+	if created.Review.ProposedBy != "alice@ops" {
+		t.Fatalf("expected proposed_by=alice@ops, got %q", created.Review.ProposedBy)
+	}
 
+	// Author cannot approve or revert.
+	if res := doReq(http.MethodPost, fmt.Sprintf("/api/reviews/%d/approve", created.Review.ID),
+		"Bearer op-token-alice-author", `{}`, nil); res.Code != http.StatusForbidden {
+		t.Fatalf("author approve returned %d, want 403: %s", res.Code, res.Body)
+	}
+	if res := doReq(http.MethodPost, "/api/policies/1/revert",
+		"Bearer op-token-alice-author", "", nil); res.Code != http.StatusForbidden {
+		t.Fatalf("author revert returned %d, want 403: %s", res.Code, res.Body)
+	}
+
+	// Same person using a second approver token (different case) is blocked from self-approval.
+	if res := doReq(http.MethodPost, fmt.Sprintf("/api/reviews/%d/approve", created.Review.ID),
+		"Bearer op-token-alice-approver", `{"reviewed_by":"bob@ops"}`,
+		map[string]string{"X-Operator-Id": "bob@ops"}); res.Code != http.StatusForbidden {
+		t.Fatalf("self-approval across two tokens returned %d, want 403: %s", res.Code, res.Body)
+	}
+
+	// Legacy review with no recorded author remains readable, but cannot be approved in role mode.
+	legacyID, err := store.InsertPolicyReview(t.Context(), db.PolicyReview{
+		Prompt: "Legacy", Summary: "Legacy review", Rationale: "Pre-role review",
+		OpsJSON: json.RawMessage(capOps), BaselineEnvRevision: created.Review.BaselineEnvRevision,
+		TraceFingerprint: created.Review.TraceFingerprint, ReviewedCallIDs: created.Review.ReviewedCallIDs,
+		ReportJSON: created.Review.ReportJSON, ReportHash: created.Review.ReportHash,
+		Status: "pending", ProposedBy: "",
+	})
+	requireOK(t, err)
+	if res := doReq(http.MethodGet, fmt.Sprintf("/api/reviews/%d", legacyID),
+		"Bearer op-token-bob-approver", "", nil); res.Code != http.StatusOK {
+		t.Fatalf("GET legacy review returned %d, want 200", res.Code)
+	}
+	if res := doReq(http.MethodPost, fmt.Sprintf("/api/reviews/%d/approve", legacyID),
+		"Bearer op-token-bob-approver", `{}`, nil); res.Code != http.StatusConflict {
+		t.Fatalf("approve legacy review without author returned %d, want 409: %s", res.Code, res.Body)
+	}
+
+	// Second operator (Bob) approves Alice's review with spoofed reviewed_by & X-Operator-Id.
 	approveRes := doReq(http.MethodPost, fmt.Sprintf("/api/reviews/%d/approve", created.Review.ID),
-		"Bearer op-token-cto", `{"reviewed_by":"fake-cto"}`, map[string]string{"X-Operator-Id": "fake-cto"})
+		"Bearer op-token-bob-approver", `{"reviewed_by":"fake-cto"}`, map[string]string{"X-Operator-Id": "fake-cto"})
 	if approveRes.Code != http.StatusOK {
 		t.Fatalf("POST /api/reviews/{id}/approve returned %d: %s", approveRes.Code, approveRes.Body)
 	}
@@ -1332,38 +1394,20 @@ func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 		Deployment db.PolicyDeployment `json:"deployment"`
 	}
 	requireOK(t, json.Unmarshal(approveRes.Body.Bytes(), &approved))
-	if approved.Review.ReviewedBy == nil || *approved.Review.ReviewedBy != "cto@ops" || approved.Deployment.ApprovedBy != "cto@ops" {
-		t.Fatalf("expected server-derived operator cto@ops, got review=%+v deployment=%+v", approved.Review.ReviewedBy, approved.Deployment.ApprovedBy)
+	if approved.Review.ProposedBy != "alice@ops" ||
+		approved.Review.ReviewedBy == nil || *approved.Review.ReviewedBy != "bob@ops" ||
+		approved.Deployment.ProposedBy != "alice@ops" ||
+		approved.Deployment.ApprovedBy != "bob@ops" {
+		t.Fatalf("expected proposed_by=alice@ops approved_by=bob@ops, got review=%+v deployment=%+v", approved.Review, approved.Deployment)
 	}
 
-	// Create another review and approve by ID with second credential & spoofed identity.
-	createRes2 := doReq(http.MethodPost, "/api/reviews", "Bearer op-token-sre",
-		`{"prompt":"Kill switch","summary":"Disable transfers","rationale":"Auth apply test","ops":`+killOps+`}`, nil)
-	if createRes2.Code != http.StatusOK {
-		t.Fatalf("POST /api/reviews (2) returned %d: %s", createRes2.Code, createRes2.Body)
+	// Revert succeeds with approver token and fails with author token.
+	if res := doReq(http.MethodPost, fmt.Sprintf("/api/policies/%d/revert", approved.Deployment.ID),
+		"Bearer op-token-alice-author", "", nil); res.Code != http.StatusForbidden {
+		t.Fatalf("author revert returned %d, want 403: %s", res.Code, res.Body)
 	}
-	var created2 struct {
-		Review db.PolicyReview `json:"review"`
-	}
-	requireOK(t, json.Unmarshal(createRes2.Body.Bytes(), &created2))
-
-	applyRes := doReq(http.MethodPost, fmt.Sprintf("/api/reviews/%d/approve", created2.Review.ID), "Bearer op-token-sre",
-		`{"reviewed_by":"fake-cto"}`,
-		map[string]string{"X-Operator-Id": "fake-cto"})
-	if applyRes.Code != http.StatusOK {
-		t.Fatalf("approve returned %d: %s", applyRes.Code, applyRes.Body)
-	}
-	var applied struct {
-		Review     db.PolicyReview     `json:"review"`
-		Deployment db.PolicyDeployment `json:"deployment"`
-	}
-	requireOK(t, json.Unmarshal(applyRes.Body.Bytes(), &applied))
-	if applied.Review.ReviewedBy == nil || *applied.Review.ReviewedBy != "sre@ops" || applied.Deployment.ApprovedBy != "sre@ops" {
-		t.Fatalf("expected server-derived operator sre@ops, got review=%+v deployment=%+v", applied.Review.ReviewedBy, applied.Deployment.ApprovedBy)
-	}
-
-	// Revert succeeds with valid token.
-	revertRes := doReq(http.MethodPost, fmt.Sprintf("/api/policies/%d/revert", applied.Deployment.ID), "Bearer op-token-sre", "", nil)
+	revertRes := doReq(http.MethodPost, fmt.Sprintf("/api/policies/%d/revert", approved.Deployment.ID),
+		"Bearer op-token-bob-approver", "", nil)
 	if revertRes.Code != http.StatusOK {
 		t.Fatalf("POST /api/policies/{id}/revert returned %d: %s", revertRes.Code, revertRes.Body)
 	}

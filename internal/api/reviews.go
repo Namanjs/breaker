@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Namanjs/breaker/internal/config"
 	"github.com/Namanjs/breaker/internal/db"
 	"github.com/Namanjs/breaker/internal/flagsmith"
 	"github.com/Namanjs/breaker/internal/mcp"
@@ -29,11 +30,16 @@ type reviewDriftResponse struct {
 	DryRun             *flagsmith.DryRunReport `json:"dry_run"`
 }
 
-type operatorIDContextKey struct{}
+type authenticatedOperator struct {
+	ID   string
+	Role string
+}
+
+type operatorContextKey struct{}
 
 func operatorID(r *http.Request, explicit string) string {
-	if authed, ok := r.Context().Value(operatorIDContextKey{}).(string); ok {
-		if v := strings.TrimSpace(authed); v != "" {
+	if op, ok := r.Context().Value(operatorContextKey{}).(authenticatedOperator); ok {
+		if v := strings.TrimSpace(op.ID); v != "" {
 			return v
 		}
 		return "operator"
@@ -82,6 +88,9 @@ func (s *Server) getReview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createReview(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOperatorRole(w, r, config.OperatorRoleAuthor) {
+		return
+	}
 	if s.Store == nil {
 		fail(w, http.StatusServiceUnavailable, "database unavailable")
 		return
@@ -99,7 +108,10 @@ func (s *Server) createReview(w http.ResponseWriter, r *http.Request) {
 	if report == nil {
 		return
 	}
-	review, err := buildAndPersistReview(r.Context(), s.Store, input.Prompt, input.Summary, input.Rationale, input.Ops, doc, runs, report)
+	review, err := buildAndPersistReview(
+		r.Context(), s.Store, input.Prompt, input.Summary, input.Rationale,
+		input.Ops, doc, runs, report, operatorID(r, ""),
+	)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "could not persist policy review")
 		return
@@ -111,6 +123,9 @@ func (s *Server) createReview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) approveReview(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOperatorRole(w, r, config.OperatorRoleApprover) {
+		return
+	}
 	if !s.requireManagement(w) {
 		return
 	}
@@ -145,6 +160,17 @@ func (s *Server) approveReview(w http.ResponseWriter, r *http.Request) {
 	case review.Status != "pending":
 		fail(w, http.StatusConflict, fmt.Sprintf("review %d is already %s", review.ID, review.Status))
 		return
+	}
+	if len(s.OperatorTokens) > 0 {
+		proposedBy := strings.TrimSpace(review.ProposedBy)
+		if proposedBy == "" {
+			fail(w, http.StatusConflict, "review has no recorded author and must be recreated before approval")
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(reviewedBy), proposedBy) {
+			fail(w, http.StatusForbidden, "self-approval is not allowed; a different approver must approve this review")
+			return
+		}
 	}
 
 	var ops []flagsmith.PolicyOp
@@ -186,7 +212,7 @@ func (s *Server) verifyAndApproveReview(
 	}
 
 	deployment, result, approvedReview, drifted, ok := s.applyAndPersistReviewed(
-		w, r, prompt, proposal, freshReport, freshBaseline, review.ID, reviewedBy,
+		w, r, prompt, proposal, freshReport, freshBaseline, review.ID, review.ProposedBy, reviewedBy,
 	)
 	if drifted {
 		s.supersedeWithCurrentTraces(w, r.Context(), review, prompt, summary, rationale, ops)
@@ -237,6 +263,7 @@ func buildReviewRecord(
 	doc *flagsmith.EnvironmentDocument,
 	runs []db.RunWithCalls,
 	report *flagsmith.DryRunReport,
+	proposedBy string,
 ) (db.PolicyReview, error) {
 	opsJSON, err := json.Marshal(ops)
 	if err != nil {
@@ -263,6 +290,7 @@ func buildReviewRecord(
 		ReportJSON:          reportJSON,
 		ReportHash:          reportHash,
 		Status:              "pending",
+		ProposedBy:          strings.TrimSpace(proposedBy),
 	}, nil
 }
 
@@ -274,8 +302,9 @@ func buildAndPersistReview(
 	doc *flagsmith.EnvironmentDocument,
 	runs []db.RunWithCalls,
 	report *flagsmith.DryRunReport,
+	proposedBy string,
 ) (*db.PolicyReview, error) {
-	rec, err := buildReviewRecord(prompt, summary, rationale, ops, doc, runs, report)
+	rec, err := buildReviewRecord(prompt, summary, rationale, ops, doc, runs, report, proposedBy)
 	if err != nil {
 		return nil, err
 	}
@@ -300,7 +329,11 @@ func (s *Server) supersedeAndRespondDrift(
 	runs []db.RunWithCalls,
 	freshReport *flagsmith.DryRunReport,
 ) {
-	freshRec, err := buildReviewRecord(prompt, summary, rationale, ops, doc, runs, freshReport)
+	var proposedBy string
+	if oldReview != nil {
+		proposedBy = oldReview.ProposedBy
+	}
+	freshRec, err := buildReviewRecord(prompt, summary, rationale, ops, doc, runs, freshReport, proposedBy)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "cannot build updated policy review")
 		return
@@ -343,7 +376,7 @@ func (s *Server) supersedeAndRespondDrift(
 func (s *Server) applyAndPersistReviewed(
 	w http.ResponseWriter, r *http.Request, prompt string,
 	proposal flagsmith.PolicyProposal, report *flagsmith.DryRunReport,
-	expectedBaselineRev string, reviewID int64, approvedBy string,
+	expectedBaselineRev string, reviewID int64, proposedBy, approvedBy string,
 ) (*db.PolicyDeployment, *flagsmith.ApplyResult, *db.PolicyReview, bool, bool) {
 	opsJSON, err := json.Marshal(proposal.Ops)
 	if err != nil {
@@ -381,7 +414,8 @@ func (s *Server) applyAndPersistReviewed(
 	deploymentInput := db.PolicyDeployment{
 		Prompt: prompt, Summary: proposal.Summary, Rationale: proposal.Rationale,
 		OpsJSON: opsJSON, BeforeSnapshotJSON: before, WhatIfSummaryJSON: reportJSON,
-		Status: "applied", ApprovalMode: "human_approved", ReviewID: &reviewID, ApprovedBy: approvedBy,
+		Status: "applied", ApprovalMode: "human_approved", ReviewID: &reviewID,
+		ProposedBy: strings.TrimSpace(proposedBy), ApprovedBy: approvedBy,
 		EffectivePolicyRevision: result.PolicyRevision, DeployedEnvJSON: result.DeployedEnvJSON,
 	}
 	var deployment db.PolicyDeployment

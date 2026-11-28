@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +20,8 @@ import (
 	"github.com/Namanjs/breaker/internal/flagsmith"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+const demoDraftPrompt = "Enable the existing policy_purge_cache environment default. Use blocked_envs with exactly prod and a human escalation fallback. Preserve staging purges, notifications and other flags. Make exactly one set_environment_default operation."
 
 type demoHeadersKey struct{}
 
@@ -37,27 +40,71 @@ func (t demoMCPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(request)
 }
 
+func connectDemoMCP(ctx context.Context, base, clientToken string) (*sdk.ClientSession, error) {
+	mcpClient := sdk.NewClient(&sdk.Implementation{Name: "breaker-external-demo", Version: "1.0.0"}, nil)
+	session, err := mcpClient.Connect(ctx, &sdk.StreamableClientTransport{
+		Endpoint:             base + "/mcp",
+		HTTPClient:           &http.Client{Transport: demoMCPTransport{clientToken}, Timeout: 40 * time.Second},
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("connect to Breaker MCP: %w", err)
+	}
+	return session, nil
+}
+
+func printReviewPreview(out io.Writer, review db.PolicyReview, report flagsmith.DryRunReport, checks []flagsmith.GuardCheck, baselineID string) {
+	fmt.Fprintf(out, "\nReview #%d · %s\n", review.ID, review.Summary)
+	if strings.TrimSpace(review.ProposedBy) != "" {
+		fmt.Fprintf(out, "Proposed by: %s\n", review.ProposedBy)
+	}
+	fmt.Fprintf(out, "%s\nFlagsmith operations: %s\n", review.Rationale, review.OpsJSON)
+	for _, item := range report.Items {
+		if baselineID == "" || item.RunID == baselineID {
+			fmt.Fprintf(out, "  %s (%s): %s → %s\n", item.ToolName, item.Env, item.BeforeDecision, item.WorkflowPrediction)
+		}
+	}
+	for _, check := range checks {
+		if !check.Passed {
+			fmt.Fprintln(out, "  Review warning:", check.Detail)
+		}
+	}
+	fmt.Fprintln(out, "Review the complete artifact at GET /api/reviews/"+fmt.Sprint(review.ID))
+}
+
+func readApprovalConfirmation(ctx context.Context, input io.Reader, out io.Writer) error {
+	fmt.Fprint(out, "Type approve to publish this review: ")
+	operatorInput := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(input).ReadString('\n')
+		operatorInput <- line
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case line := <-operatorInput:
+		if strings.TrimSpace(line) != "approve" {
+			return errors.New("review left pending")
+		}
+		return nil
+	}
+}
+
 func runExternalDemo(ctx context.Context, input io.Reader, out io.Writer, infraLog, notifyLog string) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
-	operatorToken := strings.TrimSpace(os.Getenv("BREAKER_DEMO_OPERATOR_TOKEN"))
-	if len(cfg.OperatorTokens) > 0 && operatorToken == "" {
-		return errors.New("set BREAKER_DEMO_OPERATOR_TOKEN to an operator credential")
+	if len(cfg.OperatorTokens) > 0 {
+		return errors.New("operator roles are enabled; use \"breaker demo propose\" and \"breaker demo approve\" with separate author and approver tokens")
 	}
 	if len(cfg.ClientTokens) > 0 && cfg.DemoClientToken == "" {
 		return errors.New("set BREAKER_DEMO_CLIENT_TOKEN to a client credential")
 	}
 	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
-	mcpClient := sdk.NewClient(&sdk.Implementation{Name: "breaker-external-demo", Version: "1.0.0"}, nil)
-	session, err := mcpClient.Connect(ctx, &sdk.StreamableClientTransport{
-		Endpoint:             base + "/mcp",
-		HTTPClient:           &http.Client{Transport: demoMCPTransport{cfg.DemoClientToken}, Timeout: 40 * time.Second},
-		DisableStandaloneSSE: true,
-	}, nil)
+	session, err := connectDemoMCP(ctx, base, cfg.DemoClientToken)
 	if err != nil {
-		return fmt.Errorf("connect to Breaker MCP: %w", err)
+		return err
 	}
 	defer session.Close()
 
@@ -72,8 +119,7 @@ func runExternalDemo(ctx context.Context, input io.Reader, out io.Writer, infraL
 		DryRun flagsmith.DryRunReport `json:"dry_run"`
 		Checks []flagsmith.GuardCheck `json:"checks"`
 	}
-	const prompt = "Enable the existing policy_purge_cache environment default. Use blocked_envs with exactly prod and a human escalation fallback. Preserve staging purges, notifications and other flags. Make exactly one set_environment_default operation."
-	if err := demoAPI(ctx, http.MethodPost, base+"/api/assistant/draft", operatorToken, map[string]string{"prompt": prompt}, &draft); err != nil {
+	if err := demoAPI(ctx, http.MethodPost, base+"/api/assistant/draft", "", map[string]string{"prompt": demoDraftPrompt}, &draft); err != nil {
 		return err
 	}
 	if draft.Review.ID <= 0 || draft.Review.Status != "pending" {
@@ -82,38 +128,15 @@ func runExternalDemo(ctx context.Context, input io.Reader, out io.Writer, infraL
 	if err := checkDemoPreview(draft.Review.OpsJSON, draft.DryRun.Items, baselineID); err != nil {
 		return fmt.Errorf("review #%d: %w", draft.Review.ID, err)
 	}
-	fmt.Fprintf(out, "\nReview #%d · %s\n%s\nFlagsmith operations: %s\n", draft.Review.ID,
-		draft.Review.Summary, draft.Review.Rationale, draft.Review.OpsJSON)
-	for _, item := range draft.DryRun.Items {
-		if item.RunID == baselineID {
-			fmt.Fprintf(out, "  %s (%s): %s → %s\n", item.ToolName, item.Env, item.BeforeDecision, item.WorkflowPrediction)
-		}
-	}
-	for _, check := range draft.Checks {
-		if !check.Passed {
-			fmt.Fprintln(out, "  Review warning:", check.Detail)
-		}
-	}
-	fmt.Fprintln(out, "Review the complete artifact at GET /api/reviews/"+fmt.Sprint(draft.Review.ID))
-	fmt.Fprint(out, "Type approve to publish this review: ")
-	operatorInput := make(chan string, 1)
-	go func() {
-		line, _ := bufio.NewReader(input).ReadString('\n')
-		operatorInput <- line
-	}()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case line := <-operatorInput:
-		if strings.TrimSpace(line) != "approve" {
-			return errors.New("review left pending")
-		}
+	printReviewPreview(out, draft.Review, draft.DryRun, draft.Checks, baselineID)
+	if err := readApprovalConfirmation(ctx, input, out); err != nil {
+		return err
 	}
 	var approval struct {
 		Deployment db.PolicyDeployment `json:"deployment"`
 	}
 	if err := demoAPI(ctx, http.MethodPost, fmt.Sprintf("%s/api/reviews/%d/approve", base, draft.Review.ID),
-		operatorToken, nil, &approval); err != nil {
+		"", nil, &approval); err != nil {
 		return err
 	}
 	if approval.Deployment.ID <= 0 || approval.Deployment.EffectivePolicyRevision == "" {
@@ -121,6 +144,129 @@ func runExternalDemo(ctx context.Context, input io.Reader, out io.Writer, infraL
 	}
 	fmt.Fprintf(out, "\nPublished deployment #%d\n", approval.Deployment.ID)
 
+	if err := runCacheWorkflow(ctx, session, out, liveID, true); err != nil {
+		return err
+	}
+	if err := checkDemoLogs(infraLog, notifyLog, baselineID, liveID); err != nil {
+		return err
+	}
+	var verification flagsmith.DeploymentVerification
+	if err := demoAPI(ctx, http.MethodGet, fmt.Sprintf("%s/api/deployments/%d/verify", base, approval.Deployment.ID),
+		"", nil, &verification); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Gateway verification: %s (%s)\n", verification.Status, verification.Summary)
+	if verification.Status != "verified" {
+		return errors.New("published behavior is missing matching gateway evidence")
+	}
+	fmt.Fprintln(out, "Upstream logs: production purge and confirmation absent after approval. Incident update and staging purge present.")
+	fmt.Fprintf(out, "Elapsed: %s (includes review and approval)\n", time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+func runExternalDemoPropose(ctx context.Context, out io.Writer) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	operatorToken := strings.TrimSpace(os.Getenv("BREAKER_OPERATOR_TOKEN"))
+	if len(cfg.OperatorTokens) > 0 && operatorToken == "" {
+		return errors.New("set BREAKER_OPERATOR_TOKEN to an author credential")
+	}
+	if len(cfg.ClientTokens) > 0 && cfg.DemoClientToken == "" {
+		return errors.New("set BREAKER_DEMO_CLIENT_TOKEN to a client credential")
+	}
+	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
+	session, err := connectDemoMCP(ctx, base, cfg.DemoClientToken)
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+
+	baselineID := "breaker-demo-" + strings.ToLower(rand.Text()) + "-before"
+	if err := runCacheWorkflow(ctx, session, out, baselineID, false); err != nil {
+		return err
+	}
+	var draft struct {
+		Review db.PolicyReview        `json:"review"`
+		DryRun flagsmith.DryRunReport `json:"dry_run"`
+		Checks []flagsmith.GuardCheck `json:"checks"`
+	}
+	if err := demoAPI(ctx, http.MethodPost, base+"/api/assistant/draft", operatorToken, map[string]string{"prompt": demoDraftPrompt}, &draft); err != nil {
+		return err
+	}
+	if draft.Review.ID <= 0 || draft.Review.Status != "pending" {
+		return errors.New("expected a pending review")
+	}
+	if err := checkDemoPreview(draft.Review.OpsJSON, draft.DryRun.Items, baselineID); err != nil {
+		return fmt.Errorf("review #%d: %w", draft.Review.ID, err)
+	}
+	printReviewPreview(out, draft.Review, draft.DryRun, draft.Checks, baselineID)
+	fmt.Fprintf(out, "Baseline run: %s\n", baselineID)
+	fmt.Fprintf(out, "Next (approver): BREAKER_OPERATOR_TOKEN=<approver-token> breaker demo approve %d %s <infra.jsonl> <notify.jsonl>\n",
+		draft.Review.ID, baselineID)
+	return nil
+}
+
+func runExternalDemoApprove(ctx context.Context, input io.Reader, out io.Writer, rawReviewID, baselineID, infraLog, notifyLog string) error {
+	reviewID, err := strconv.ParseInt(strings.TrimSpace(rawReviewID), 10, 64)
+	if err != nil || reviewID < 1 {
+		return errors.New("review-id must be a positive integer")
+	}
+	baselineID = strings.TrimSpace(baselineID)
+	if baselineID == "" {
+		return errors.New("baseline-run-id is required")
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	operatorToken := strings.TrimSpace(os.Getenv("BREAKER_OPERATOR_TOKEN"))
+	if len(cfg.OperatorTokens) > 0 && operatorToken == "" {
+		return errors.New("set BREAKER_OPERATOR_TOKEN to an approver credential")
+	}
+	if len(cfg.ClientTokens) > 0 && cfg.DemoClientToken == "" {
+		return errors.New("set BREAKER_DEMO_CLIENT_TOKEN to a client credential")
+	}
+	base := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
+	start := time.Now()
+
+	var review db.PolicyReview
+	if err := demoAPI(ctx, http.MethodGet, fmt.Sprintf("%s/api/reviews/%d", base, reviewID), operatorToken, nil, &review); err != nil {
+		return err
+	}
+	var report flagsmith.DryRunReport
+	if len(review.ReportJSON) > 0 {
+		if err := json.Unmarshal(review.ReportJSON, &report); err != nil {
+			return fmt.Errorf("decode review report: %w", err)
+		}
+	}
+	printReviewPreview(out, review, report, nil, baselineID)
+	if err := readApprovalConfirmation(ctx, input, out); err != nil {
+		return err
+	}
+
+	var approval struct {
+		Deployment db.PolicyDeployment `json:"deployment"`
+	}
+	if err := demoAPI(ctx, http.MethodPost, fmt.Sprintf("%s/api/reviews/%d/approve", base, reviewID), operatorToken, nil, &approval); err != nil {
+		return err
+	}
+	if approval.Deployment.ID <= 0 || approval.Deployment.EffectivePolicyRevision == "" {
+		return errors.New("approval returned no deployment revision")
+	}
+	fmt.Fprintf(out, "\nPublished deployment #%d\n", approval.Deployment.ID)
+	fmt.Fprintf(out, "Proposed by: %s\n", approval.Deployment.ProposedBy)
+	fmt.Fprintf(out, "Approved by: %s\n", approval.Deployment.ApprovedBy)
+	fmt.Fprintf(out, "Policy revision: %s\n", approval.Deployment.EffectivePolicyRevision)
+
+	session, err := connectDemoMCP(ctx, base, cfg.DemoClientToken)
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+
+	liveID := strings.TrimSuffix(baselineID, "-before") + "-after"
 	if err := runCacheWorkflow(ctx, session, out, liveID, true); err != nil {
 		return err
 	}
@@ -137,7 +283,7 @@ func runExternalDemo(ctx context.Context, input io.Reader, out io.Writer, infraL
 		return errors.New("published behavior is missing matching gateway evidence")
 	}
 	fmt.Fprintln(out, "Upstream logs: production purge and confirmation absent after approval. Incident update and staging purge present.")
-	fmt.Fprintf(out, "Elapsed: %s (includes review and approval)\n", time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(out, "Elapsed: %s (approval, live run, and verification)\n", time.Since(start).Round(time.Millisecond))
 	return nil
 }
 

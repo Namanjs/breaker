@@ -464,7 +464,9 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 		Gateway:    gateway.HTTPHandler(),
 		Poller:     poller,
 		OperatorTokens: []config.OperatorCredential{
-			{Token: "sre-operator-token", OperatorID: "sre-lead@ops"},
+			{Token: "sre-author-token", OperatorID: "sre-author@ops", Role: config.OperatorRoleAuthor},
+			{Token: "sre-author-approver-token", OperatorID: "sre-author@ops", Role: config.OperatorRoleApprover},
+			{Token: "sre-operator-token", OperatorID: "sre-lead@ops", Role: config.OperatorRoleApprover},
 		},
 		ToolCatalog: gateway.ToolCatalog,
 	}
@@ -473,6 +475,8 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 
 	mcpEndpoint := httpServer.URL + "/mcp"
 	apiClient := httpServer.Client()
+	authorClient := &http.Client{Transport: bearerHeaderTransport{token: "sre-author-token"}}
+	samePersonApproverClient := &http.Client{Transport: bearerHeaderTransport{token: "sre-author-approver-token"}}
 	operatorClient := &http.Client{Transport: bearerHeaderTransport{token: "sre-operator-token"}}
 
 	outerT := t
@@ -675,9 +679,9 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 			Review db.PolicyReview        `json:"review"`
 			DryRun flagsmith.DryRunReport `json:"dry_run"`
 		}
-		httpJSONRequest(t, operatorClient, http.MethodPost, httpServer.URL+"/api/reviews", body, http.StatusOK, &resp)
+		httpJSONRequest(t, authorClient, http.MethodPost, httpServer.URL+"/api/reviews", body, http.StatusOK, &resp)
 		review1 = resp.Review
-		if review1.ID == 0 || review1.Status != "pending" || len(review1.ReviewedCallIDs) != 5 {
+		if review1.ID == 0 || review1.Status != "pending" || review1.ProposedBy != "sre-author@ops" || len(review1.ReviewedCallIDs) != 5 {
 			t.Fatalf("unexpected created review: %+v", review1)
 		}
 
@@ -756,7 +760,8 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 		if driftResp.Code != "REVIEW_DRIFTED" ||
 			driftResp.SupersededReviewID == nil || *driftResp.SupersededReviewID != review1.ID ||
 			driftResp.FreshReview == nil || driftResp.FreshReview.ID == review1.ID ||
-			driftResp.FreshReview.Status != "pending" {
+			driftResp.FreshReview.Status != "pending" ||
+			driftResp.FreshReview.ProposedBy != "sre-author@ops" {
 			t.Fatalf("unexpected drift response: %+v", driftResp)
 		}
 		if mockFS.writeCount() != writesBefore {
@@ -791,6 +796,10 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 		}
 
 		freshReview := *driftResp.FreshReview
+		// Same person cannot self-approve the replacement review even with an approver token.
+		httpJSONRequest(t, samePersonApproverClient, http.MethodPost, fmt.Sprintf("%s/api/reviews/%d/approve", httpServer.URL, freshReview.ID),
+			`{}`, http.StatusForbidden, nil)
+
 		var approvedResp struct {
 			Review      db.PolicyReview        `json:"review"`
 			Deployment  db.PolicyDeployment    `json:"deployment"`
@@ -801,7 +810,9 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 			`{"reviewed_by":"spoofed-operator"}`, http.StatusOK, &approvedResp)
 
 		if approvedResp.Review.Status != "approved" ||
+			approvedResp.Review.ProposedBy != "sre-author@ops" ||
 			approvedResp.Review.ReviewedBy == nil || *approvedResp.Review.ReviewedBy != "sre-lead@ops" ||
+			approvedResp.Deployment.ProposedBy != "sre-author@ops" ||
 			approvedResp.Deployment.ApprovedBy != "sre-lead@ops" ||
 			approvedResp.Deployment.ReviewID == nil || *approvedResp.Deployment.ReviewID != freshReview.ID ||
 			approvedResp.Deployment.EffectivePolicyRevision == "" ||
@@ -1120,5 +1131,113 @@ func TestExternalDemoCLI(t *testing.T) {
 	if out, err := run("approve\n"); err != nil || !strings.Contains(out, "Gateway verification: verified") ||
 		!strings.Contains(out, "Upstream logs:") {
 		t.Fatalf("CLI walkthrough failed: %v\n%s", err, out)
+	}
+}
+
+func TestExternalDemoTwoPersonCLI(t *testing.T) {
+	dir := t.TempDir()
+	infra, notify, breaker := filepath.Join(dir, "infra"), filepath.Join(dir, "notify"), filepath.Join(dir, "breaker")
+	buildExternalBinary(t, "../../cmd/example-infra-mcp", infra)
+	buildExternalBinary(t, "../../cmd/example-notify-mcp", notify)
+	buildExternalBinary(t, "../../cmd/breaker", breaker)
+	infraLog, notifyLog := infra+".jsonl", notify+".jsonl"
+	store := isolatedStore(t)
+	mock := newExternalMockFlagsmith(t)
+	edge := flagsmith.NewEdgeClient(mock.URL(), "fixture-server")
+	gateway, err := mcp.NewGateway(t.Context(), config.Config{Upstreams: []config.UpstreamSpec{
+		{Name: "infra", Command: shellquote.Join(infra, "--log", infraLog)},
+		{Name: "notify", Command: shellquote.Join(notify, "--log", notifyLog)},
+	}}, store, edge, mcp.HeaderAndArgResolver{}, nil)
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, gateway.Close()) })
+	poller := mcp.NewPoller(gateway, 0)
+	t.Cleanup(poller.Close)
+	requireOK(t, poller.SyncNow(t.Context()))
+	assistant := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		const proposal = `{"summary":"Block production purges","rationale":"Escalate production changes","ops":[{"type":"set_environment_default","enabled":true,"feature_name":"policy_purge_cache","remote_config":{"blocked_envs":["prod"],"fallback_message":"Escalate to SRE"}}]}`
+		writeJSON(w, http.StatusOK, map[string]any{"choices": []map[string]any{{"message": llm.Message{Role: "assistant", Content: proposal}}}})
+	}))
+	t.Cleanup(assistant.Close)
+	broker := NewSSEBroker()
+	t.Cleanup(broker.Close)
+
+	opTokensJSON := `[{"token":"alice-author-tok","operator_id":"alice@ops","role":"author"},{"token":"alice-approver-tok","operator_id":"alice@ops","role":"approver"},{"token":"bob-approver-tok","operator_id":"bob@ops","role":"approver"}]`
+	server := httptest.NewServer((&Server{
+		Store: store, Edge: edge, Broker: broker, Gateway: gateway.HTTPHandler(), Poller: poller,
+		ToolCatalog: gateway.ToolCatalog, Management: flagsmith.NewManagementClient(mock.URL(), "fixture-org", edge),
+		Assistant: copilot.NewRuleAssistant(llm.NewClient(assistant.URL, "fixture-llm", "", 0)),
+		OperatorTokens: []config.OperatorCredential{
+			{Token: "alice-author-tok", OperatorID: "alice@ops", Role: config.OperatorRoleAuthor},
+			{Token: "alice-approver-tok", OperatorID: "alice@ops", Role: config.OperatorRoleApprover},
+			{Token: "bob-approver-tok", OperatorID: "bob@ops", Role: config.OperatorRoleApprover},
+		},
+	}).Handler())
+	t.Cleanup(server.Close)
+	_, port, _ := strings.Cut(server.URL, "127.0.0.1:")
+
+	runCLI := func(token, input string, args ...string) (string, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, breaker, args...)
+		cmd.Dir = dir
+		cmd.Env = []string{
+			"PORT=" + port,
+			"BREAKER_OPERATOR_TOKENS=" + opTokensJSON,
+			"BREAKER_OPERATOR_TOKEN=" + token,
+		}
+		cmd.Stdin = strings.NewReader(input)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// Single-operator demo fails fast when role tokens are configured.
+	if out, err := runCLI("alice-author-tok", "", "demo", infraLog, notifyLog); err == nil || !strings.Contains(out, "breaker demo propose") {
+		t.Fatalf("expected single-operator demo to fail fast in role mode, got err=%v out=%s", err, out)
+	}
+
+	// Author proposes a review.
+	proposeOut, err := runCLI("alice-author-tok", "", "demo", "propose")
+	if err != nil || !strings.Contains(proposeOut, "Proposed by: alice@ops") || !strings.Contains(proposeOut, "Baseline run: ") {
+		t.Fatalf("demo propose failed: %v\n%s", err, proposeOut)
+	}
+	var baselineID string
+	for _, line := range strings.Split(proposeOut, "\n") {
+		if id, ok := strings.CutPrefix(strings.TrimSpace(line), "Baseline run: "); ok {
+			baselineID = strings.TrimSpace(id)
+		}
+	}
+	if baselineID == "" {
+		t.Fatalf("missing baseline run ID in propose output:\n%s", proposeOut)
+	}
+	reviews, err := store.ListPolicyReviews(t.Context())
+	requireOK(t, err)
+	if len(reviews) != 1 || reviews[0].ProposedBy != "alice@ops" {
+		t.Fatalf("unexpected persisted reviews: %+v", reviews)
+	}
+	reviewID := fmt.Sprint(reviews[0].ID)
+
+	// Denied self-approval: Alice tries approving her own review with her approver token.
+	selfOut, err := runCLI("alice-approver-tok", "approve\n", "demo", "approve", reviewID, baselineID, infraLog, notifyLog)
+	if err == nil || !strings.Contains(selfOut, "403") || !strings.Contains(selfOut, "self-approval") {
+		t.Fatalf("expected self-approval 403 denial, got err=%v\n%s", err, selfOut)
+	}
+	if mock.flagState(t, "policy_purge_cache").Enabled {
+		t.Fatal("denied self-approval mutated Flagsmith")
+	}
+
+	// Second operator (Bob) approves, reruns workflow, and verifies.
+	bobOut, err := runCLI("bob-approver-tok", "approve\n", "demo", "approve", reviewID, baselineID, infraLog, notifyLog)
+	if err != nil ||
+		!strings.Contains(bobOut, "Proposed by: alice@ops") ||
+		!strings.Contains(bobOut, "Approved by: bob@ops") ||
+		!strings.Contains(bobOut, "Policy revision: ") ||
+		!strings.Contains(bobOut, "Gateway verification: verified") ||
+		!strings.Contains(bobOut, "Upstream logs:") {
+		t.Fatalf("two-person demo approve failed: %v\n%s", err, bobOut)
+	}
+	deployments, err := store.ListPolicyDeployments(t.Context())
+	requireOK(t, err)
+	if len(deployments) != 1 || deployments[0].ProposedBy != "alice@ops" || deployments[0].ApprovedBy != "bob@ops" {
+		t.Fatalf("unexpected deployment identities: %+v", deployments)
 	}
 }
