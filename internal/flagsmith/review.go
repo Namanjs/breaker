@@ -51,18 +51,23 @@ func BaselineRevisionHash(doc *EnvironmentDocument) string {
 }
 
 // PolicyStateFingerprint computes a timestamp-free SHA-256 fingerprint over all
-// evaluation-relevant policy state in doc (flags, values, segments, segment
-// rules, segment overrides, and priorities). Used for reconciliation where
-// updated_at changes on publish.
+// evaluation-relevant policy state in doc (flags, values, multivariate
+// allocations, segments, segment rules, segment overrides, priorities, and
+// identity overrides). Used for reconciliation where updated_at changes on publish.
 func PolicyStateFingerprint(doc *EnvironmentDocument) string {
 	if doc == nil {
 		return ""
 	}
+	type canonicalMultivariate struct {
+		PercentageAllocation float64         `json:"percentage_allocation"`
+		OptionValue          json.RawMessage `json:"option_value"`
+	}
 	type canonicalFeatureState struct {
-		FeatureName string          `json:"feature_name"`
-		Enabled     bool            `json:"enabled"`
-		Priority    int             `json:"priority,omitempty"`
-		Value       json.RawMessage `json:"value"`
+		FeatureName        string                  `json:"feature_name"`
+		Enabled            bool                    `json:"enabled"`
+		Priority           int                     `json:"priority,omitempty"`
+		Value              json.RawMessage         `json:"value"`
+		MultivariateValues []canonicalMultivariate `json:"multivariate_values,omitempty"`
 	}
 	type canonicalSegment struct {
 		ID            int                     `json:"id"`
@@ -70,17 +75,39 @@ func PolicyStateFingerprint(doc *EnvironmentDocument) string {
 		Rules         json.RawMessage         `json:"rules"`
 		FeatureStates []canonicalFeatureState `json:"feature_states"`
 	}
+	type canonicalIdentityOverride struct {
+		Identifier       string                  `json:"identifier"`
+		IdentityFeatures []canonicalFeatureState `json:"identity_features"`
+	}
 
 	normState := func(fs FeatureState, includePriority bool) canonicalFeatureState {
 		priority := 0
 		if includePriority {
 			priority = statePriority(fs)
 		}
+		var mv []canonicalMultivariate
+		if len(fs.MultivariateFeatureStateValues) > 0 {
+			mv = make([]canonicalMultivariate, 0, len(fs.MultivariateFeatureStateValues))
+			for _, item := range fs.MultivariateFeatureStateValues {
+				var optVal any
+				if item.MultivariateFeatureOption != nil {
+					optVal = item.MultivariateFeatureOption.Value
+				}
+				mv = append(mv, canonicalMultivariate{
+					PercentageAllocation: item.PercentageAllocation,
+					OptionValue:          canonicalFlagValue(optVal),
+				})
+			}
+			slices.SortStableFunc(mv, func(a, b canonicalMultivariate) int {
+				return cmp.Or(bytes.Compare(a.OptionValue, b.OptionValue), cmp.Compare(a.PercentageAllocation, b.PercentageAllocation))
+			})
+		}
 		return canonicalFeatureState{
-			FeatureName: fs.Feature.Name,
-			Enabled:     fs.Enabled,
-			Priority:    priority,
-			Value:       canonicalFlagValue(fs.Value),
+			FeatureName:        fs.Feature.Name,
+			Enabled:            fs.Enabled,
+			Priority:           priority,
+			Value:              canonicalFlagValue(fs.Value),
+			MultivariateValues: mv,
 		}
 	}
 
@@ -112,16 +139,36 @@ func PolicyStateFingerprint(doc *EnvironmentDocument) string {
 		return cmp.Or(cmp.Compare(a.ID, b.ID), cmp.Compare(a.Name, b.Name))
 	})
 
+	identityOverrides := make([]canonicalIdentityOverride, 0, len(doc.IdentityOverrides))
+	for _, idOv := range doc.IdentityOverrides {
+		idStates := make([]canonicalFeatureState, 0, len(idOv.IdentityFeatures))
+		for _, fs := range idOv.IdentityFeatures {
+			idStates = append(idStates, normState(fs, false))
+		}
+		slices.SortStableFunc(idStates, func(a, b canonicalFeatureState) int {
+			return cmp.Compare(a.FeatureName, b.FeatureName)
+		})
+		identityOverrides = append(identityOverrides, canonicalIdentityOverride{
+			Identifier:       idOv.Identifier,
+			IdentityFeatures: idStates,
+		})
+	}
+	slices.SortStableFunc(identityOverrides, func(a, b canonicalIdentityOverride) int {
+		return cmp.Compare(a.Identifier, b.Identifier)
+	})
+
 	payload := struct {
-		ProjectID     int                     `json:"project_id"`
-		EnvironmentID int                     `json:"environment_id"`
-		FeatureStates []canonicalFeatureState `json:"feature_states"`
-		Segments      []canonicalSegment      `json:"segments"`
+		ProjectID         int                         `json:"project_id"`
+		EnvironmentID     int                         `json:"environment_id"`
+		FeatureStates     []canonicalFeatureState     `json:"feature_states"`
+		Segments          []canonicalSegment          `json:"segments"`
+		IdentityOverrides []canonicalIdentityOverride `json:"identity_overrides"`
 	}{
-		ProjectID:     doc.Project.ID,
-		EnvironmentID: doc.ID,
-		FeatureStates: envStates,
-		Segments:      segments,
+		ProjectID:         doc.Project.ID,
+		EnvironmentID:     doc.ID,
+		FeatureStates:     envStates,
+		Segments:          segments,
+		IdentityOverrides: identityOverrides,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)

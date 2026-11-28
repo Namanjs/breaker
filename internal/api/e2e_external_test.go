@@ -1289,6 +1289,14 @@ func TestExternalDemoTwoPersonCLI(t *testing.T) {
 		}
 	}
 
+	// If an unrelated Flagsmith flag changes (creating a newer revision while keeping policy_purge_cache active),
+	// demo verify MUST fail instead of claiming verified from earlier runs under the old revision.
+	mock.setFlag(t, flagsmith.AutoApproveFlag, true, nil)
+	requireOK(t, poller.SyncNow(t.Context()))
+	if out, err := runCLI("bob-approver-tok", "", "demo", "verify", depID, baselineID, infraLog, notifyLog); err == nil || !strings.Contains(out, "was not verified under deployment revision") {
+		t.Fatalf("expected demo verify to fail when fresh run is on a newer revision, got err=%v\n%s", err, out)
+	}
+
 	// If Flagsmith policy drifts off, demo verify must refuse BEFORE attempting a prod purge.
 	infraCountBeforeDrift := len(readJSONLLog(t, infraLog))
 	mock.setFlag(t, "policy_purge_cache", false, nil)

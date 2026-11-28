@@ -190,6 +190,9 @@ func runExternalDemo(ctx context.Context, input io.Reader, out io.Writer, infraL
 	if verification.Status != "verified" {
 		return errors.New("published behavior is missing matching gateway evidence")
 	}
+	if err := checkFreshRunVerified(verification, liveID, approval.Deployment.EffectivePolicyRevision); err != nil {
+		return err
+	}
 	fmt.Fprintln(out, "Upstream logs: production purge and confirmation absent after approval. Incident update and staging purge present.")
 	fmt.Fprintf(out, "Elapsed: %s (includes review and approval)\n", time.Since(start).Round(time.Millisecond))
 	return nil
@@ -320,6 +323,9 @@ func runExternalDemoApprove(ctx context.Context, input io.Reader, out io.Writer,
 	if verification.Status != "verified" {
 		return errors.New("published behavior is missing matching gateway evidence")
 	}
+	if err := checkFreshRunVerified(verification, liveID, approval.Deployment.EffectivePolicyRevision); err != nil {
+		return err
+	}
 	fmt.Fprintln(out, "Upstream logs: production purge and confirmation absent after approval. Incident update and staging purge present.")
 	fmt.Fprintf(out, "Elapsed: %s (approval, live run, and verification)\n", time.Since(start).Round(time.Millisecond))
 	return nil
@@ -422,8 +428,30 @@ func runExternalDemoVerify(ctx context.Context, out io.Writer, rawDeploymentID, 
 	if verification.Status != "verified" {
 		return errors.New("published behavior is missing matching gateway evidence")
 	}
+	if err := checkFreshRunVerified(verification, liveID, target.EffectivePolicyRevision); err != nil {
+		return err
+	}
 	fmt.Fprintln(out, "Upstream logs: production purge and confirmation absent after approval. Incident update and staging purge present.")
 	fmt.Fprintf(out, "Elapsed: %s (live run and verification)\n", time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+func checkFreshRunVerified(verification flagsmith.DeploymentVerification, liveID, expectedRev string) error {
+	var blocked, preserved int
+	for _, item := range verification.Evidence {
+		if item.RunID != liveID || item.PolicyRevision != expectedRev {
+			continue
+		}
+		switch item.Outcome {
+		case "blocked_as_expected":
+			blocked++
+		case "preserved_allow":
+			preserved++
+		}
+	}
+	if blocked < 1 || preserved < 2 {
+		return fmt.Errorf("fresh run %s was not verified under deployment revision %s (policy state may have changed since approval)", liveID, expectedRev)
+	}
 	return nil
 }
 

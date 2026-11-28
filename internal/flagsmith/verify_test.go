@@ -231,4 +231,29 @@ func TestPolicyStateFingerprintIgnoresTimestampAndCoversSegmentRules(t *testing.
 	if PolicyStateFingerprint(doc1) == PolicyStateFingerprint(doc3) {
 		t.Fatal("PolicyStateFingerprint failed to detect segment rule change")
 	}
+
+	// Changing identity_overrides MUST change PolicyStateFingerprint.
+	doc4, err := parseEnvironmentDocument(raw1)
+	requireOK(t, err)
+	doc4.IdentityOverrides = []IdentityOverride{
+		{
+			Identifier: "finance-bot:run-1",
+			IdentityFeatures: []FeatureState{
+				{Feature: Feature{ID: 1, Name: transferPolicy}, Enabled: false},
+			},
+		},
+	}
+	if PolicyStateFingerprint(doc1) == PolicyStateFingerprint(doc4) {
+		t.Fatal("PolicyStateFingerprint failed to detect identity override change")
+	}
+
+	// Changing multivariate_feature_state_values MUST change PolicyStateFingerprint.
+	doc5, err := parseEnvironmentDocument(raw1)
+	requireOK(t, err)
+	doc5.FeatureStates[0].MultivariateFeatureStateValues = []MultivariateFeatureStateValue{
+		{PercentageAllocation: 50, MultivariateFeatureOption: &MultivariateFeatureOption{Value: "variant-a"}},
+	}
+	if PolicyStateFingerprint(doc1) == PolicyStateFingerprint(doc5) {
+		t.Fatal("PolicyStateFingerprint failed to detect multivariate allocation change")
+	}
 }

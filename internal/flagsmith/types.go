@@ -13,12 +13,18 @@ import (
 )
 
 type EnvironmentDocument struct {
-	ID            int             `json:"id"`
-	APIKey        string          `json:"api_key"`
-	UpdatedAt     string          `json:"updated_at"`
-	Project       Project         `json:"project"`
-	FeatureStates []FeatureState  `json:"feature_states"`
-	Raw           json.RawMessage `json:"-"`
+	ID                int                `json:"id"`
+	APIKey            string             `json:"api_key"`
+	UpdatedAt         string             `json:"updated_at"`
+	Project           Project            `json:"project"`
+	FeatureStates     []FeatureState     `json:"feature_states"`
+	IdentityOverrides []IdentityOverride `json:"identity_overrides,omitempty"`
+	Raw               json.RawMessage    `json:"-"`
+}
+
+type IdentityOverride struct {
+	Identifier       string         `json:"identifier"`
+	IdentityFeatures []FeatureState `json:"identity_features"`
 }
 
 type Project struct {
@@ -41,10 +47,20 @@ type Feature struct {
 }
 
 type FeatureState struct {
-	Feature        Feature          `json:"feature"`
-	Enabled        bool             `json:"enabled"`
-	Value          any              `json:"feature_state_value"`
-	FeatureSegment *SegmentPriority `json:"feature_segment"`
+	Feature                        Feature                         `json:"feature"`
+	Enabled                        bool                            `json:"enabled"`
+	Value                          any                             `json:"feature_state_value"`
+	FeatureSegment                 *SegmentPriority                `json:"feature_segment"`
+	MultivariateFeatureStateValues []MultivariateFeatureStateValue `json:"multivariate_feature_state_values,omitempty"`
+}
+
+type MultivariateFeatureStateValue struct {
+	PercentageAllocation      float64                    `json:"percentage_allocation"`
+	MultivariateFeatureOption *MultivariateFeatureOption `json:"multivariate_feature_option,omitempty"`
+}
+
+type MultivariateFeatureOption struct {
+	Value any `json:"value"`
 }
 
 type SegmentPriority struct {
