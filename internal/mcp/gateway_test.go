@@ -30,8 +30,17 @@ import (
 func TestMain(m *testing.M) {
 	if os.Getenv("BREAKER_TEST_STORE_MCP") == "1" && len(os.Args) > 1 && os.Args[1] == "store-mcp" {
 		run := runTestStore
-		if len(os.Args) == 3 && os.Args[2] == "generic upstream" {
-			run = runGenericUpstream
+		if len(os.Args) == 3 {
+			switch os.Args[2] {
+			case "generic upstream":
+				run = runGenericUpstream
+			case "multi-alpha":
+				run = runMultiAlphaUpstream
+			case "multi-beta":
+				run = runMultiBetaUpstream
+			case "multi-dup":
+				run = runMultiDupUpstream
+			}
 		}
 		if err := run(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -62,6 +71,55 @@ func runGenericUpstream() error {
 			Message string `json:"input_message"`
 		}) (*sdk.CallToolResult, map[string]string, error) {
 			return nil, map[string]string{"message": args.Message}, nil
+		})
+	return server.Run(context.Background(), &sdk.StdioTransport{})
+}
+
+func runMultiAlphaUpstream() error {
+	server := sdk.NewServer(&sdk.Implementation{Name: "alpha-upstream"}, nil)
+	sdk.AddTool(server, &sdk.Tool{Name: "alpha_ping", Description: "Ping alpha upstream."},
+		func(_ context.Context, _ *sdk.CallToolRequest, args struct {
+			Message string `json:"message"`
+		}) (*sdk.CallToolResult, map[string]string, error) {
+			return nil, map[string]string{"upstream": "alpha", "message": args.Message}, nil
+		})
+	sdk.AddTool(server, &sdk.Tool{Name: "alpha_slow", Description: "Run a controllable in-flight action."},
+		func(ctx context.Context, _ *sdk.CallToolRequest, args struct {
+			CallbackURL string `json:"callback_url"`
+			Value       string `json:"value"`
+		}) (*sdk.CallToolResult, map[string]string, error) {
+			if args.CallbackURL != "" {
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, args.CallbackURL, nil)
+				if err != nil {
+					return nil, nil, err
+				}
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					return nil, nil, err
+				}
+				resp.Body.Close()
+			}
+			return nil, map[string]string{"upstream": "alpha", "value": args.Value}, nil
+		})
+	return server.Run(context.Background(), &sdk.StdioTransport{})
+}
+
+func runMultiBetaUpstream() error {
+	server := sdk.NewServer(&sdk.Implementation{Name: "beta-upstream"}, nil)
+	sdk.AddTool(server, &sdk.Tool{Name: "beta_notify", Description: "Send notification via beta upstream."},
+		func(_ context.Context, _ *sdk.CallToolRequest, args struct {
+			Message string `json:"message"`
+		}) (*sdk.CallToolResult, map[string]string, error) {
+			return nil, map[string]string{"upstream": "beta", "status": "sent", "message": args.Message}, nil
+		})
+	return server.Run(context.Background(), &sdk.StdioTransport{})
+}
+
+func runMultiDupUpstream() error {
+	server := sdk.NewServer(&sdk.Implementation{Name: "dup-upstream"}, nil)
+	sdk.AddTool(server, &sdk.Tool{Name: "alpha_ping", Description: "Duplicate tool name."},
+		func(_ context.Context, _ *sdk.CallToolRequest, _ struct{}) (*sdk.CallToolResult, map[string]string, error) {
+			return nil, map[string]string{"upstream": "dup"}, nil
 		})
 	return server.Run(context.Background(), &sdk.StdioTransport{})
 }
@@ -433,6 +491,343 @@ func TestGenericHeaderTraits(t *testing.T) {
 	}
 }
 
+func TestMultiUpstreamRoutingAndDuplicateRejection(t *testing.T) {
+	store := isolatedStore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	mock := newEdgeMock(t)
+	mock.update(t, "baseline", 500, true, 8)
+	edge := flagsmith.NewEdgeClient(mock.URL, "test-server-key")
+
+	alphaCmd := strconv.Quote(os.Args[0]) + ` store-mcp "multi-alpha"`
+	betaCmd := strconv.Quote(os.Args[0]) + ` store-mcp "multi-beta"`
+	dupCmd := strconv.Quote(os.Args[0]) + ` store-mcp "multi-dup"`
+
+	t.Run("routes tools across distinct upstreams", func(t *testing.T) {
+		cfg := config.Config{
+			Upstreams: []config.UpstreamSpec{
+				{Name: "alpha", Command: alphaCmd},
+				{Name: "beta", Command: betaCmd},
+			},
+		}
+		gateway, err := NewGateway(ctx, cfg, store, edge, HeaderAndArgResolver{}, nil)
+		requireOK(t, err)
+		t.Cleanup(func() { requireOK(t, gateway.Close()) })
+
+		server := httptest.NewServer(gateway.HTTPHandler())
+		t.Cleanup(server.Close)
+		client := connectClient(t, ctx, server.URL, http.Header{"X-Run-Id": {"run-multi"}}, nil)
+
+		tools, err := client.ListTools(ctx, nil)
+		requireOK(t, err)
+		for _, name := range []string{"alpha_ping", "alpha_slow", "beta_notify"} {
+			if !hasTool(tools, name) {
+				t.Fatalf("missing tool %q from multi-upstream list: %+v", name, tools.Tools)
+			}
+		}
+
+		ping := callTool(t, ctx, client, "alpha_ping", map[string]any{"message": "hello"})
+		if ping.IsError || resultObject(t, ping)["upstream"] != "alpha" || resultObject(t, ping)["message"] != "hello" {
+			t.Fatalf("alpha_ping result = %+v", ping)
+		}
+		notify := callTool(t, ctx, client, "beta_notify", map[string]any{"message": "alert"})
+		if notify.IsError || resultObject(t, notify)["upstream"] != "beta" || resultObject(t, notify)["status"] != "sent" {
+			t.Fatalf("beta_notify result = %+v", notify)
+		}
+	})
+
+	t.Run("fails fast on duplicate tool names", func(t *testing.T) {
+		cfg := config.Config{
+			Upstreams: []config.UpstreamSpec{
+				{Name: "alpha", Command: alphaCmd},
+				{Name: "dup", Command: dupCmd},
+			},
+		}
+		gw, err := NewGateway(ctx, cfg, store, edge, HeaderAndArgResolver{}, nil)
+		if err == nil {
+			_ = gw.Close()
+			t.Fatal("expected duplicate tool name error, got nil")
+		}
+		if !strings.Contains(err.Error(), "alpha_ping") || !strings.Contains(err.Error(), "alpha") || !strings.Contains(err.Error(), "dup") {
+			t.Fatalf("unexpected duplicate tool error: %v", err)
+		}
+	})
+}
+
+func TestOrdinaryClientLiveRevocationAndInFlightSemantics(t *testing.T) {
+	store := isolatedStore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	mock := newEdgeMock(t)
+	mock.setAlphaSlowEnabled(t, "v1", true)
+	edge := flagsmith.NewEdgeClient(mock.URL, "test-server-key")
+
+	cfg := config.Config{
+		Upstreams: []config.UpstreamSpec{
+			{Name: "alpha", Command: strconv.Quote(os.Args[0]) + ` store-mcp "multi-alpha"`},
+			{Name: "beta", Command: strconv.Quote(os.Args[0]) + ` store-mcp "multi-beta"`},
+		},
+	}
+	gateway, err := NewGateway(ctx, cfg, store, edge, HeaderAndArgResolver{}, nil)
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, gateway.Close()) })
+
+	poller := NewPoller(gateway, 15*time.Millisecond)
+	t.Cleanup(poller.Close)
+	gateway.AttachPoller(poller)
+	requireOK(t, poller.SyncNow(ctx))
+
+	// Idle with 0 connected clients -> 0 background Flagsmith fetches.
+	idleBefore := mock.fetches.Load()
+	time.Sleep(60 * time.Millisecond)
+	if after := mock.fetches.Load(); after != idleBefore {
+		t.Fatalf("idle poller with 0 clients made %d requests", after-idleBefore)
+	}
+
+	server := httptest.NewServer(gateway.HTTPHandler())
+	t.Cleanup(server.Close)
+
+	changedA := make(chan struct{}, 8)
+	changedB := make(chan struct{}, 8)
+	clientA := connectClient(t, ctx, server.URL, http.Header{"X-Run-Id": {"run-inflight"}}, changedA)
+	clientB := connectClient(t, ctx, server.URL, http.Header{"X-Run-Id": {"run-stale"}}, changedB)
+
+	// Connected clients automatically activate polling without StartBatch.
+	pollBefore := mock.fetches.Load()
+	deadline := time.Now().Add(2 * time.Second)
+	for mock.fetches.Load() == pollBefore && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if mock.fetches.Load() == pollBefore {
+		t.Fatal("poller did not activate for connected MCP clients")
+	}
+
+	// Start an in-flight call on clientA and pause inside the upstream subprocess.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		enterOnce.Do(func() { close(entered) })
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(gate.Close)
+
+	type inflightOutcome struct {
+		result *sdk.CallToolResult
+		err    error
+	}
+	inflightCh := make(chan inflightOutcome, 1)
+	go func() {
+		res, err := clientA.CallTool(ctx, &sdk.CallToolParams{
+			Name:      "alpha_slow",
+			Arguments: map[string]any{"callback_url": gate.URL, "value": "completed-safely"},
+		})
+		inflightCh <- inflightOutcome{result: res, err: err}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight upstream call never reached upstream gate")
+	}
+
+	// Flip kill-switch while clientA's call is mid-flight; active poller propagates it automatically.
+	mock.setAlphaSlowEnabled(t, "v2", false)
+	for _, ch := range []chan struct{}{changedA, changedB} {
+		select {
+		case <-ch:
+		case <-time.After(3 * time.Second):
+			t.Fatal("ordinary MCP client did not receive automatic tools/list_changed notification")
+		}
+	}
+
+	// Concurrent post-flip call from stale clientB is immediately blocked at admission.
+	blockedRes := callTool(t, ctx, clientB, "alpha_slow", map[string]any{"value": "post-flip"})
+	blockBody := expectBlock(t, blockedRes, "BLOCKED_KILL_SWITCH")
+	if blockBody["flag"] != "tool_alpha_slow" {
+		t.Fatalf("kill-switch block body = %v", blockBody)
+	}
+
+	// Release the already-admitted in-flight call on clientA; it must complete normally.
+	close(release)
+	select {
+	case out := <-inflightCh:
+		requireOK(t, out.err)
+		if out.result.IsError || resultObject(t, out.result)["value"] != "completed-safely" {
+			t.Fatalf("in-flight call failed after kill-switch flip: %+v", out.result)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight call did not complete")
+	}
+
+	// Disconnecting clientA keeps polling active while clientB remains connected.
+	requireOK(t, clientA.Close())
+	oneClientBefore := mock.fetches.Load()
+	deadline = time.Now().Add(2 * time.Second)
+	for mock.fetches.Load() == oneClientBefore && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if mock.fetches.Load() == oneClientBefore {
+		t.Fatal("poller stopped prematurely while second client was still connected")
+	}
+
+	// Disconnecting clientB drops active sessions to 0 and stops background polling.
+	requireOK(t, clientB.Close())
+	time.Sleep(50 * time.Millisecond)
+	stoppedBefore := mock.fetches.Load()
+	time.Sleep(70 * time.Millisecond)
+	if after := mock.fetches.Load(); after != stoppedBefore {
+		t.Fatalf("poller made %d background requests after all clients disconnected", after-stoppedBefore)
+	}
+
+	inflightRun := traceRun(t, ctx, store, "run-inflight")
+	if len(inflightRun.Calls) != 1 || inflightRun.Calls[0].Decision != "ALLOWED" {
+		t.Fatalf("in-flight run trace = %+v", inflightRun)
+	}
+	staleRun := traceRun(t, ctx, store, "run-stale")
+	if len(staleRun.Calls) != 1 || staleRun.Calls[0].Decision != "BLOCKED_KILL_SWITCH" {
+		t.Fatalf("stale run trace = %+v", staleRun)
+	}
+}
+
+func TestTrustBoundaryAndDependencyHeaders(t *testing.T) {
+	t.Run("parses dependency headers", func(t *testing.T) {
+		meta := callContextFromHeaders(http.Header{
+			"X-Dependency-Kind": {"DEPENDENT"},
+			"X-Depends-On-Step": {"3"},
+		})
+		if meta.DependencyKind != "dependent" || meta.DependsOnStep == nil || *meta.DependsOnStep != 3 {
+			t.Fatalf("parsed dependency metadata = %+v", meta)
+		}
+		invalid := callContextFromHeaders(http.Header{
+			"X-Dependency-Kind": {"bogus"},
+			"X-Depends-On-Step": {"0"},
+		})
+		if invalid.DependencyKind != "" || invalid.DependsOnStep != nil {
+			t.Fatalf("expected invalid dependency headers ignored, got %+v", invalid)
+		}
+	})
+
+	store := isolatedStore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	requireOK(t, store.UpsertRecord(ctx, db.OpsRecord{
+		RecordID: "prod-service", Kind: "service", Env: "prod", Tier: "vip", Status: "active",
+	}))
+	requireOK(t, store.UpsertRecord(ctx, db.OpsRecord{
+		RecordID: "staging-service", Kind: "service", Env: "staging", Tier: "standard", Status: "active",
+	}))
+
+	mock := newEdgeMock(t)
+	mock.update(t, "baseline", 500, true, 8)
+	edge := flagsmith.NewEdgeClient(mock.URL, "test-server-key")
+
+	creds := []config.ClientCredential{
+		{
+			Token:         "tok-sre",
+			AgentID:       "verified-sre",
+			AllowedEnvs:   []string{"staging"},
+			AccountTier:   "standard",
+			TrustedTraits: map[string]any{"team": "platform"},
+		},
+	}
+
+	t.Run("HTTP 401 on missing or invalid bearer tokens and server-bound traits", func(t *testing.T) {
+		cfg := config.Config{
+			UpstreamCmd:  strconv.Quote(os.Args[0]) + ` store-mcp "generic upstream"`,
+			ClientTokens: creds,
+		}
+		gateway, err := NewGateway(ctx, cfg, store, edge, HeaderAndArgResolver{}, nil)
+		requireOK(t, err)
+		t.Cleanup(func() { requireOK(t, gateway.Close()) })
+
+		server := httptest.NewServer(gateway.HTTPHandler())
+		t.Cleanup(server.Close)
+
+		for _, auth := range []string{"", "Bearer wrong-token", "Basic dG9rLXNyZQ=="} {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, strings.NewReader(`{}`))
+			requireOK(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			if auth != "" {
+				req.Header.Set("Authorization", auth)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			requireOK(t, err)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("auth=%q status = %d, want 401", auth, resp.StatusCode)
+			}
+		}
+
+		// Valid bearer token with spoofed agent/tier/cohort headers cannot escalate privileges.
+		spoofHeaders := http.Header{
+			"Authorization":             {"Bearer tok-sre"},
+			"X-Run-Id":                  {"run-verified-generic"},
+			"X-Env":                     {"staging"},
+			"X-Agent-Id":                {"spoofed-admin"},
+			"X-Trait-Account-Tier":      {"vip"},
+			"X-Trait-Experiment-Cohort": {"transfer_policy"},
+			"X-Trait-Region":            {"eu-west"},
+		}
+		session := connectClient(t, ctx, server.URL, spoofHeaders, nil)
+		okRes := callTool(t, ctx, session, "echo_message", map[string]any{"input_message": "hi"})
+		if okRes.IsError || resultObject(t, okRes)["message"] != "hi" {
+			t.Fatalf("verified call failed: %+v", okRes)
+		}
+
+		run := traceRun(t, ctx, store, "run-verified-generic")
+		if run.AgentID != "verified-sre" || run.Tier != "standard" || run.Env != "staging" || len(run.Calls) != 1 {
+			t.Fatalf("unexpected verified run metadata: %+v", run)
+		}
+		traits := decodeObject(t, run.Calls[0].ResolvedTraitsJSON)
+		if traits["agent_id"] != "verified-sre" || traits["account_tier"] != "standard" ||
+			traits["team"] != "platform" || traits["region"] != "eu-west" || traits["experiment_cohort"] != nil {
+			t.Fatalf("spoofed traits leaked into verified call: %v", traits)
+		}
+
+		// Disallowed environment via explicit header fails closed.
+		badEnvSession := connectClient(t, ctx, server.URL, http.Header{
+			"Authorization": {"Bearer tok-sre"},
+			"X-Run-Id":      {"run-bad-env"},
+			"X-Env":         {"prod"},
+		}, nil)
+		blocked := callTool(t, ctx, badEnvSession, "echo_message", map[string]any{"input_message": "blocked"})
+		expectBlock(t, blocked, "BLOCKED_EVALUATION_ERROR")
+	})
+
+	t.Run("record env is validated against AllowedEnvs", func(t *testing.T) {
+		cfg := config.Config{ClientTokens: creds}
+		gateway, err := NewGateway(ctx, cfg, store, edge, CompositeTraitResolver{HeaderAndArgResolver{}, RecordTraitResolver{Store: store}}, nil)
+		requireOK(t, err)
+		t.Cleanup(func() { requireOK(t, gateway.Close()) })
+
+		server := httptest.NewServer(gateway.HTTPHandler())
+		t.Cleanup(server.Close)
+
+		session := connectClient(t, ctx, server.URL, http.Header{
+			"Authorization": {"Bearer tok-sre"},
+			"X-Run-Id":      {"run-record-env-check"},
+			"X-Env":         {"staging"},
+			"X-Trait-Test-Rollout": {"true"},
+		}, nil)
+		// Even with X-Env: staging, accessing prod-service resolves env=prod and fails closed.
+		denied := callTool(t, ctx, session, "modify_infra", map[string]any{"record_id": "prod-service", "action": "purge_cache"})
+		expectBlock(t, denied, "BLOCKED_EVALUATION_ERROR")
+
+		allowed := callTool(t, ctx, session, "modify_infra", map[string]any{"record_id": "staging-service", "action": "purge_cache"})
+		if allowed.IsError || resultObject(t, allowed)["status"] != "updated" {
+			t.Fatalf("staging-service modify_infra = %+v", allowed)
+		}
+	})
+}
+
 func isolatedStore(t *testing.T) *db.Store {
 	t.Helper()
 	dsn := os.Getenv("DATABASE_URL")
@@ -574,6 +969,19 @@ func (m *edgeMock) update(t *testing.T, version string, standardCap int, transfe
 		]
 	}`, version, policy(250, "Send VIP transfers to finance-ops."), policy(standardCap, "Send standard transfers to finance-ops."),
 		transferEnabled, policy(500, "Send transfers to finance-ops."), actionCap))
+	m.document.Store(&raw)
+}
+
+func (m *edgeMock) setAlphaSlowEnabled(t *testing.T, version string, enabled bool) {
+	t.Helper()
+	raw := []byte(fmt.Sprintf(`{
+		"id":17,"api_key":"fixture-environment-key","updated_at":%q,
+		"project":{"id":23,"organisation":{"id":1},"segments":[]},
+		"feature_states":[
+			{"django_id":110,"enabled":%t,"feature":{"id":110,"name":"tool_alpha_slow","type":"STANDARD"},"feature_state_value":null},
+			{"django_id":106,"enabled":true,"feature":{"id":106,"name":"agent_guardrails","type":"STANDARD"},"feature_state_value":"{\"max_actions_per_run\":10}"}
+		]
+	}`, version, enabled))
 	m.document.Store(&raw)
 }
 

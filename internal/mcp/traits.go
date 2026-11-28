@@ -5,20 +5,24 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"strconv"
 	"strings"
 
+	"github.com/Namanjs/breaker/internal/config"
 	"github.com/Namanjs/breaker/internal/db"
 	"github.com/Namanjs/breaker/internal/flagsmith"
 	"github.com/jackc/pgx/v5"
 )
 
 type CallContext struct {
-	RunID       string
-	TaskID      string
-	RecordID    string
-	AgentID     string
-	Env         string
-	ExtraTraits map[string]any
+	RunID          string
+	TaskID         string
+	RecordID       string
+	AgentID        string
+	Env            string
+	DependencyKind string
+	DependsOnStep  *int
+	ExtraTraits    map[string]any
 }
 
 func callContextFromHeaders(headers http.Header) CallContext {
@@ -42,12 +46,46 @@ func callContextFromHeaders(headers http.Header) CallContext {
 	if meta.Env == "" {
 		meta.Env = "prod"
 	}
+	switch strings.ToLower(strings.TrimSpace(headers.Get("X-Dependency-Kind"))) {
+	case "dependent", "independent", "unknown":
+		meta.DependencyKind = strings.ToLower(strings.TrimSpace(headers.Get("X-Dependency-Kind")))
+	}
+	if rawStep := strings.TrimSpace(headers.Get("X-Depends-On-Step")); rawStep != "" {
+		if step, err := strconv.Atoi(rawStep); err == nil && step > 0 {
+			meta.DependsOnStep = &step
+		}
+	}
 	for name, values := range headers {
 		if key, ok := strings.CutPrefix(strings.ToLower(name), "x-trait-"); ok && key != "" && len(values) > 0 {
 			meta.ExtraTraits[strings.ReplaceAll(key, "-", "_")] = values[0]
 		}
 	}
 	return meta
+}
+
+// applyCredential enforces the server-side trust boundary for a verified client token.
+func (meta *CallContext) applyCredential(cred config.ClientCredential) {
+	meta.AgentID = cred.AgentID
+	// Strip privileged client-supplied trait headers so callers cannot self-elevate.
+	delete(meta.ExtraTraits, "account_tier")
+	delete(meta.ExtraTraits, flagsmith.ExperimentCohortTrait)
+	maps.Copy(meta.ExtraTraits, cred.TrustedTraits)
+	if cred.AccountTier != "" {
+		meta.ExtraTraits["account_tier"] = cred.AccountTier
+	}
+}
+
+func envAllowed(env string, allowed []string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	normalized := strings.ToLower(strings.TrimSpace(env))
+	for _, candidate := range allowed {
+		if strings.ToLower(strings.TrimSpace(candidate)) == normalized {
+			return true
+		}
+	}
+	return false
 }
 
 func (meta CallContext) inTransferExperiment() bool {
@@ -65,6 +103,9 @@ func (HeaderAndArgResolver) Resolve(_ context.Context, meta CallContext, _ strin
 	maps.Copy(traits, meta.ExtraTraits)
 	traits["agent_id"] = meta.AgentID
 	traits["env"] = meta.Env
+	if argEnv, ok := args["env"].(string); ok && strings.TrimSpace(argEnv) != "" {
+		traits["env"] = strings.TrimSpace(argEnv)
+	}
 	if amount, ok := flagsmith.Numeric(args["amount"]); ok {
 		traits["amount"] = amount
 	}

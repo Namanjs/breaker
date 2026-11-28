@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -8,7 +9,23 @@ import (
 	"strings"
 
 	"github.com/joho/godotenv"
+	"github.com/kballard/go-shellquote"
 )
+
+// UpstreamSpec configures a named stdio MCP upstream server.
+type UpstreamSpec struct {
+	Name    string `json:"name"`
+	Command string `json:"command"`
+}
+
+// ClientCredential configures a verified bearer token and its server-bound identity/traits.
+type ClientCredential struct {
+	Token         string         `json:"token"`
+	AgentID       string         `json:"agent_id"`
+	AllowedEnvs   []string       `json:"allowed_envs,omitempty"`
+	AccountTier   string         `json:"account_tier,omitempty"`
+	TrustedTraits map[string]any `json:"trusted_traits,omitempty"`
+}
 
 type Config struct {
 	DatabaseURL        string
@@ -18,6 +35,8 @@ type Config struct {
 	FlagsmithEdgeURL   string
 	FlagsmithAPIURL    string
 	UpstreamCmd        string
+	Upstreams          []UpstreamSpec
+	ClientTokens       []ClientCredential
 
 	LLMBaseURL        string
 	LLMAPIKey         string
@@ -40,6 +59,15 @@ func Load() (Config, error) {
 		return Config{}, errors.New("PORT must be an integer from 1 to 65535")
 	}
 
+	upstreams, err := parseUpstreams(os.Getenv("UPSTREAMS"))
+	if err != nil {
+		return Config{}, err
+	}
+	clientTokens, err := parseClientTokens(os.Getenv("BREAKER_CLIENT_TOKENS"))
+	if err != nil {
+		return Config{}, err
+	}
+
 	cfg := Config{
 		DatabaseURL:        envOr("DATABASE_URL", "postgres://breaker:breaker@localhost:5439/breaker?sslmode=disable"),
 		Port:               port,
@@ -48,6 +76,8 @@ func Load() (Config, error) {
 		FlagsmithEdgeURL:   envOr("FLAGSMITH_EDGE_URL", "https://edge.api.flagsmith.com/api/v1"),
 		FlagsmithAPIURL:    envOr("FLAGSMITH_API_URL", "https://api.flagsmith.com/api/v1"),
 		UpstreamCmd:        os.Getenv("UPSTREAM_CMD"),
+		Upstreams:          upstreams,
+		ClientTokens:       clientTokens,
 		LLMBaseURL:         envOr("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"),
 		LLMAPIKey:          envOr("LLM_API_KEY", strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))),
 		LLMModel:           envOr("LLM_MODEL", "gemini-3.5-flash-lite"),
@@ -59,6 +89,72 @@ func Load() (Config, error) {
 	cfg.SupportLLMAPIKey = envOr("SUPPORT_LLM_API_KEY", cfg.LLMAPIKey)
 	cfg.SupportLLMModel = envOr("SUPPORT_LLM_MODEL", cfg.LLMModel)
 	return cfg, nil
+}
+
+func parseUpstreams(raw string) ([]UpstreamSpec, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var specs []UpstreamSpec
+	if err := json.Unmarshal([]byte(trimmed), &specs); err != nil {
+		return nil, fmt.Errorf("parse UPSTREAMS: %w", err)
+	}
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(specs))
+	for i, spec := range specs {
+		spec.Name = strings.TrimSpace(spec.Name)
+		if spec.Name == "" {
+			return nil, fmt.Errorf("UPSTREAMS[%d]: name is required", i)
+		}
+		if _, exists := seen[spec.Name]; exists {
+			return nil, fmt.Errorf("UPSTREAMS[%d]: duplicate upstream name %q", i, spec.Name)
+		}
+		seen[spec.Name] = struct{}{}
+
+		spec.Command = strings.TrimSpace(spec.Command)
+		parts, err := shellquote.Split(spec.Command)
+		if err != nil || len(parts) == 0 || parts[0] == "" {
+			return nil, fmt.Errorf("UPSTREAMS[%d] (%s): command must be an executable followed by optional quoted arguments", i, spec.Name)
+		}
+		specs[i] = spec
+	}
+	return specs, nil
+}
+
+func parseClientTokens(raw string) ([]ClientCredential, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var creds []ClientCredential
+	if err := json.Unmarshal([]byte(trimmed), &creds); err != nil {
+		return nil, fmt.Errorf("parse BREAKER_CLIENT_TOKENS: %w", err)
+	}
+	if len(creds) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(creds))
+	for i, cred := range creds {
+		cred.Token = strings.TrimSpace(cred.Token)
+		if cred.Token == "" {
+			return nil, fmt.Errorf("BREAKER_CLIENT_TOKENS[%d]: token is required", i)
+		}
+		if _, exists := seen[cred.Token]; exists {
+			return nil, fmt.Errorf("BREAKER_CLIENT_TOKENS[%d]: duplicate token", i)
+		}
+		seen[cred.Token] = struct{}{}
+
+		cred.AgentID = strings.TrimSpace(cred.AgentID)
+		if cred.AgentID == "" {
+			return nil, fmt.Errorf("BREAKER_CLIENT_TOKENS[%d]: agent_id is required", i)
+		}
+		cred.AccountTier = strings.TrimSpace(cred.AccountTier)
+		creds[i] = cred
+	}
+	return creds, nil
 }
 
 func (c Config) RequireFlagsmithServerKey() error {

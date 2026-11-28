@@ -29,7 +29,8 @@ func NewPoller(gateway *Gateway, interval time.Duration) *Poller {
 	return &Poller{gateway: gateway, interval: interval}
 }
 
-func (p *Poller) StartBatch() {
+// Acquire increments the active polling refcount and starts background sync if idle.
+func (p *Poller) Acquire() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -46,16 +47,26 @@ func (p *Poller) StartBatch() {
 	go p.poll(ctx)
 }
 
-func (p *Poller) StopBatch() {
+// Release decrements the active polling refcount and stops background sync when idle.
+func (p *Poller) Release() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.active == 0 {
 		return
 	}
 	p.active--
-	if p.active == 0 {
+	if p.active == 0 && p.cancel != nil {
 		p.cancel()
+		p.cancel = nil
 	}
+}
+
+func (p *Poller) StartBatch() {
+	p.Acquire()
+}
+
+func (p *Poller) StopBatch() {
+	p.Release()
 }
 
 func (p *Poller) Close() {

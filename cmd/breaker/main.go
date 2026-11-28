@@ -164,8 +164,9 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 	startup, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	edge := flagsmith.NewEdgeClient(cfg.FlagsmithEdgeURL, cfg.FlagsmithServerKey)
+	bundledStore := len(cfg.Upstreams) == 0 && strings.TrimSpace(cfg.UpstreamCmd) == ""
 	var resolver mcp.TraitResolver = mcp.HeaderAndArgResolver{}
-	if strings.TrimSpace(cfg.UpstreamCmd) == "" {
+	if bundledStore {
 		resolver = mcp.CompositeTraitResolver{resolver, mcp.RecordTraitResolver{Store: store}}
 	}
 	broker := api.NewSSEBroker()
@@ -178,6 +179,7 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 
 	poller := mcp.NewPoller(gateway, 0)
 	defer poller.Close()
+	gateway.AttachPoller(poller)
 	if err := poller.SyncNow(startup); err != nil {
 		return fmt.Errorf("initial Flagsmith sync: %w", err)
 	}
@@ -194,7 +196,7 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 	console := &api.Server{
 		Store: store, Edge: edge, Gateway: gateway.HTTPHandler(), Poller: poller, Broker: broker, Runner: demo,
 	}
-	if strings.TrimSpace(cfg.UpstreamCmd) == "" {
+	if bundledStore {
 		console.ExperimentRunner = experiments.New("http://"+addr+"/mcp", store, broker.Publish)
 		defer console.ExperimentRunner.Close()
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,16 +42,35 @@ type Event struct {
 	VisibilityChanges []ToolVisibilityChange `json:"visibility_changes,omitempty"`
 }
 
+type upstreamSession struct {
+	name    string
+	session *sdk.ClientSession
+}
+
+type resolvedUpstream struct {
+	name    string
+	command []string
+}
+
 type Gateway struct {
-	store    *db.Store
-	edge     *flagsmith.EdgeClient
-	resolver TraitResolver
-	onEvent  func(Event)
-	upstream *sdk.ClientSession
-	server   *sdk.Server
-	handler  http.Handler
-	tools    map[string]*sdk.Tool
-	names    []string
+	store        *db.Store
+	edge         *flagsmith.EdgeClient
+	resolver     TraitResolver
+	onEvent      func(Event)
+	upstreams    []upstreamSession
+	toolUpstream map[string]*sdk.ClientSession
+	clientTokens []config.ClientCredential
+	server       *sdk.Server
+	handler      http.Handler
+	tools        map[string]*sdk.Tool
+	names        []string
+
+	sessionMu       sync.Mutex
+	onConnect       func()
+	onDisconnect    func()
+	trackedSessions map[*sdk.ServerSession]bool
+	sessionWG       sync.WaitGroup
+	closed          bool
 
 	mu              sync.Mutex
 	hidden          map[string]bool
@@ -60,39 +80,63 @@ type Gateway struct {
 }
 
 func NewGateway(ctx context.Context, cfg config.Config, store *db.Store, edge *flagsmith.EdgeClient, resolver TraitResolver, onEvent func(Event)) (*Gateway, error) {
-	command := []string{os.Args[0], "store-mcp"}
-	if strings.TrimSpace(cfg.UpstreamCmd) != "" {
-		var err error
-		command, err = shellquote.Split(cfg.UpstreamCmd)
-		if err != nil || len(command) == 0 || command[0] == "" {
-			return nil, errors.New("UPSTREAM_CMD must be an executable followed by optional quoted arguments")
-		}
+	specs, err := resolveUpstreamSpecs(cfg)
+	if err != nil {
+		return nil, err
+	}
+	clientTokens, err := validateClientTokens(cfg.ClientTokens)
+	if err != nil {
+		return nil, err
 	}
 
-	cmd := exec.Command(command[0], command[1:]...)
-	cmd.Stderr = os.Stderr
-	client := sdk.NewClient(&sdk.Implementation{Name: "breaker-upstream", Version: "1.0.0"}, nil)
-	upstream, err := client.Connect(ctx, &sdk.CommandTransport{Command: cmd}, nil)
-	if err != nil {
-		return nil, fmt.Errorf("connect upstream MCP: %w", err)
-	}
 	if resolver == nil {
 		resolver = HeaderAndArgResolver{}
 	}
 
 	g := &Gateway{
-		store: store, edge: edge, resolver: resolver, onEvent: onEvent, upstream: upstream,
-		tools: make(map[string]*sdk.Tool), hidden: make(map[string]bool),
+		store: store, edge: edge, resolver: resolver, onEvent: onEvent,
+		toolUpstream:    make(map[string]*sdk.ClientSession),
+		clientTokens:    clientTokens,
+		tools:           make(map[string]*sdk.Tool),
+		hidden:          make(map[string]bool),
+		trackedSessions: make(map[*sdk.ServerSession]bool),
 		server: sdk.NewServer(&sdk.Implementation{Name: "breaker", Version: "1.0.0"}, &sdk.ServerOptions{
 			Capabilities: &sdk.ServerCapabilities{Tools: &sdk.ToolCapabilities{ListChanged: true}},
 		}),
 	}
-	for tool, err := range upstream.Tools(ctx, nil) {
-		if err != nil {
-			return nil, errors.Join(fmt.Errorf("discover upstream tools: %w", err), upstream.Close())
+
+	closeConnected := func() error {
+		var closeErr error
+		for _, u := range g.upstreams {
+			closeErr = errors.Join(closeErr, u.session.Close())
 		}
-		g.tools[tool.Name] = tool
+		return closeErr
 	}
+
+	toolOwner := make(map[string]string)
+	for _, spec := range specs {
+		cmd := exec.Command(spec.command[0], spec.command[1:]...)
+		cmd.Stderr = os.Stderr
+		client := sdk.NewClient(&sdk.Implementation{Name: "breaker-upstream", Version: "1.0.0"}, nil)
+		session, err := client.Connect(ctx, &sdk.CommandTransport{Command: cmd}, nil)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("connect upstream MCP %q: %w", spec.name, err), closeConnected())
+		}
+		g.upstreams = append(g.upstreams, upstreamSession{name: spec.name, session: session})
+
+		for tool, err := range session.Tools(ctx, nil) {
+			if err != nil {
+				return nil, errors.Join(fmt.Errorf("discover upstream tools from %q: %w", spec.name, err), closeConnected())
+			}
+			if prev, dup := toolOwner[tool.Name]; dup {
+				return nil, errors.Join(fmt.Errorf("duplicate tool name %q exposed by upstreams %q and %q", tool.Name, prev, spec.name), closeConnected())
+			}
+			toolOwner[tool.Name] = spec.name
+			g.tools[tool.Name] = tool
+			g.toolUpstream[tool.Name] = session
+		}
+	}
+
 	for name := range g.tools {
 		g.names = append(g.names, name)
 	}
@@ -101,8 +145,104 @@ func NewGateway(ctx context.Context, cfg config.Config, store *db.Store, edge *f
 		g.server.AddTool(g.tools[name], g.forward)
 	}
 	g.server.AddReceivingMiddleware(g.guard)
-	g.handler = sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return g.server }, nil)
+	mcpHandler := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return g.server }, nil)
+	if len(g.clientTokens) > 0 {
+		g.handler = g.requireBearerAuth(mcpHandler)
+	} else {
+		g.handler = mcpHandler
+	}
 	return g, nil
+}
+
+func resolveUpstreamSpecs(cfg config.Config) ([]resolvedUpstream, error) {
+	if len(cfg.Upstreams) > 0 {
+		seen := make(map[string]struct{}, len(cfg.Upstreams))
+		resolved := make([]resolvedUpstream, 0, len(cfg.Upstreams))
+		for i, spec := range cfg.Upstreams {
+			name := strings.TrimSpace(spec.Name)
+			if name == "" {
+				return nil, fmt.Errorf("UPSTREAMS[%d]: name is required", i)
+			}
+			if _, exists := seen[name]; exists {
+				return nil, fmt.Errorf("UPSTREAMS[%d]: duplicate upstream name %q", i, name)
+			}
+			seen[name] = struct{}{}
+			parts, err := shellquote.Split(strings.TrimSpace(spec.Command))
+			if err != nil || len(parts) == 0 || parts[0] == "" {
+				return nil, fmt.Errorf("UPSTREAMS[%d] (%s): command must be an executable followed by optional quoted arguments", i, name)
+			}
+			resolved = append(resolved, resolvedUpstream{name: name, command: parts})
+		}
+		return resolved, nil
+	}
+	if strings.TrimSpace(cfg.UpstreamCmd) != "" {
+		parts, err := shellquote.Split(cfg.UpstreamCmd)
+		if err != nil || len(parts) == 0 || parts[0] == "" {
+			return nil, errors.New("UPSTREAM_CMD must be an executable followed by optional quoted arguments")
+		}
+		return []resolvedUpstream{{name: "upstream", command: parts}}, nil
+	}
+	return []resolvedUpstream{{name: "store-mcp", command: []string{os.Args[0], "store-mcp"}}}, nil
+}
+
+func validateClientTokens(creds []config.ClientCredential) ([]config.ClientCredential, error) {
+	if len(creds) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(creds))
+	validated := make([]config.ClientCredential, 0, len(creds))
+	for i, cred := range creds {
+		cred.Token = strings.TrimSpace(cred.Token)
+		if cred.Token == "" {
+			return nil, fmt.Errorf("BREAKER_CLIENT_TOKENS[%d]: token is required", i)
+		}
+		if _, exists := seen[cred.Token]; exists {
+			return nil, fmt.Errorf("BREAKER_CLIENT_TOKENS[%d]: duplicate token", i)
+		}
+		seen[cred.Token] = struct{}{}
+		cred.AgentID = strings.TrimSpace(cred.AgentID)
+		if cred.AgentID == "" {
+			return nil, fmt.Errorf("BREAKER_CLIENT_TOKENS[%d]: agent_id is required", i)
+		}
+		cred.AccountTier = strings.TrimSpace(cred.AccountTier)
+		cred.AllowedEnvs = slices.Clone(cred.AllowedEnvs)
+		validated = append(validated, cred)
+	}
+	return validated, nil
+}
+
+// SetSessionLifecycle registers callbacks invoked once per connected MCP client session
+// and once when that session closes or Gateway.Close tears down active sessions.
+func (g *Gateway) SetSessionLifecycle(onConnect, onDisconnect func()) {
+	g.sessionMu.Lock()
+	if g.closed {
+		g.sessionMu.Unlock()
+		return
+	}
+	g.onConnect = onConnect
+	g.onDisconnect = onDisconnect
+	var toNotify int
+	if onConnect != nil {
+		for ss, notified := range g.trackedSessions {
+			if !notified {
+				g.trackedSessions[ss] = true
+				toNotify++
+			}
+		}
+	}
+	g.sessionMu.Unlock()
+	for range toNotify {
+		onConnect()
+	}
+}
+
+// AttachPoller wires MCP client session connect/disconnect events to the Poller's refcount.
+func (g *Gateway) AttachPoller(p *Poller) {
+	if p == nil {
+		g.SetSessionLifecycle(nil, nil)
+		return
+	}
+	g.SetSessionLifecycle(p.Acquire, p.Release)
 }
 
 func (g *Gateway) HTTPHandler() http.Handler {
@@ -110,17 +250,103 @@ func (g *Gateway) HTTPHandler() http.Handler {
 }
 
 func (g *Gateway) Close() error {
+	g.sessionMu.Lock()
+	g.closed = true
+	g.sessionMu.Unlock()
+
 	var err error
 	for session := range g.server.Sessions() {
 		err = errors.Join(err, session.Close())
 	}
+	g.sessionWG.Wait()
+
 	g.mu.Lock()
 	if g.offline != nil {
 		g.offline.Close(context.Background())
 		g.offline = nil
 	}
 	g.mu.Unlock()
-	return errors.Join(err, g.upstream.Close())
+	for _, u := range g.upstreams {
+		err = errors.Join(err, u.session.Close())
+	}
+	return err
+}
+
+func (g *Gateway) maybeTrackSession(s sdk.Session) {
+	ss, ok := s.(*sdk.ServerSession)
+	if !ok || ss == nil || ss.InitializeParams() == nil {
+		return
+	}
+	g.sessionMu.Lock()
+	if g.closed {
+		g.sessionMu.Unlock()
+		return
+	}
+	if _, exists := g.trackedSessions[ss]; exists {
+		g.sessionMu.Unlock()
+		return
+	}
+	onConnect := g.onConnect
+	g.trackedSessions[ss] = onConnect != nil
+	g.sessionWG.Add(1)
+	g.sessionMu.Unlock()
+
+	if onConnect != nil {
+		onConnect()
+	}
+	go func() {
+		defer g.sessionWG.Done()
+		_ = ss.Wait()
+		g.untrackSession(ss)
+	}()
+}
+
+func (g *Gateway) untrackSession(ss *sdk.ServerSession) {
+	g.sessionMu.Lock()
+	notified, exists := g.trackedSessions[ss]
+	if !exists {
+		g.sessionMu.Unlock()
+		return
+	}
+	delete(g.trackedSessions, ss)
+	onDisconnect := g.onDisconnect
+	g.sessionMu.Unlock()
+
+	if notified && onDisconnect != nil {
+		onDisconnect()
+	}
+}
+
+func (g *Gateway) authenticateHeader(authHeader string) (config.ClientCredential, bool) {
+	scheme, rawToken, ok := strings.Cut(strings.TrimSpace(authHeader), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return config.ClientCredential{}, false
+	}
+	token := strings.TrimSpace(rawToken)
+	if token == "" {
+		return config.ClientCredential{}, false
+	}
+	tokenBytes := []byte(token)
+	var matched config.ClientCredential
+	found := false
+	for _, cred := range g.clientTokens {
+		if subtle.ConstantTimeCompare(tokenBytes, []byte(cred.Token)) == 1 {
+			matched = cred
+			found = true
+		}
+	}
+	return matched, found
+}
+
+func (g *Gateway) requireBearerAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := g.authenticateHeader(r.Header.Get("Authorization")); !ok {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (g *Gateway) SyncToolVisibility(doc *flagsmith.EnvironmentDocument) []ToolVisibilityChange {
@@ -163,11 +389,15 @@ func (g *Gateway) emit(event Event) {
 
 func (g *Gateway) forward(ctx context.Context, request *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 	p := request.Params
+	upstream := g.toolUpstream[p.Name]
+	if upstream == nil {
+		return nil, fmt.Errorf("unknown upstream for tool %q", p.Name)
+	}
 	var args any
 	if len(p.Arguments) > 0 {
 		args = p.Arguments
 	}
-	return g.upstream.CallTool(ctx, &sdk.CallToolParams{
+	return upstream.CallTool(ctx, &sdk.CallToolParams{
 		Name: p.Name, Arguments: args, Meta: p.Meta,
 		InputResponses: p.InputResponses, RequestState: p.RequestState,
 	})
@@ -177,15 +407,25 @@ func (g *Gateway) guard(next sdk.MethodHandler) sdk.MethodHandler {
 	return func(ctx context.Context, method string, request sdk.Request) (sdk.Result, error) {
 		req, ok := request.(*sdk.CallToolRequest)
 		if !ok || method != "tools/call" || req.Params == nil || g.tools[req.Params.Name] == nil {
-			return next(ctx, method, request)
+			res, err := next(ctx, method, request)
+			if err == nil {
+				g.maybeTrackSession(request.GetSession())
+			}
+			return res, err
 		}
 
+		g.maybeTrackSession(req.Session)
 		// Intercept known calls before the SDK checks registration so clients
 		// with a stale tools list still get the kill-switch result.
 		return g.guardCall(ctx, req)
 	}
 }
 
+// guardCall enforces policy and kill-switch decisions strictly at call admission.
+// Once a call passes applyPolicy and is forwarded to its owning upstream MCP server,
+// it runs to completion without mid-flight cancellation (never half-aborted mid-side-effect).
+// Any new call arriving after a kill-switch flip is immediately denied with
+// BLOCKED_KILL_SWITCH, even from a stale client that ignored tools/list_changed.
 func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.Result, error) {
 	// A canceled caller can still have an attempted action to audit.
 	traceCtx, cancelTrace := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
@@ -198,6 +438,18 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 		headers = req.Extra.Header
 	}
 	meta := callContextFromHeaders(headers)
+	var verifiedCred *config.ClientCredential
+	var resolveErr error
+	if len(g.clientTokens) > 0 {
+		cred, ok := g.authenticateHeader(headers.Get("Authorization"))
+		if !ok {
+			meta.AgentID = ""
+			resolveErr = errors.New("missing or invalid client bearer token")
+		} else {
+			verifiedCred = &cred
+			meta.applyCredential(cred)
+		}
+	}
 	if meta.RunID == "" {
 		switch {
 		case meta.TaskID != "":
@@ -211,10 +463,9 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 
 	rawArgs := req.Params.Arguments
 	args := make(map[string]any)
-	var resolveErr error
 	if len(rawArgs) == 0 {
 		rawArgs = json.RawMessage("{}")
-	} else {
+	} else if resolveErr == nil {
 		resolveErr = json.Unmarshal(rawArgs, &args)
 	}
 	var traits map[string]any
@@ -234,6 +485,13 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 	if env == "" {
 		env = meta.Env
 	}
+	if verifiedCred != nil && resolveErr == nil {
+		if explicitEnv := strings.TrimSpace(headers.Get("X-Env")); explicitEnv != "" && !envAllowed(explicitEnv, verifiedCred.AllowedEnvs) {
+			resolveErr = fmt.Errorf("environment %q is not allowed for agent %q", explicitEnv, meta.AgentID)
+		} else if !envAllowed(env, verifiedCred.AllowedEnvs) {
+			resolveErr = fmt.Errorf("environment %q is not allowed for agent %q", env, meta.AgentID)
+		}
+	}
 	id := recordID(meta, args)
 	cohort := traits[flagsmith.ExperimentCohortTrait] == flagsmith.ExperimentTransferCohort || meta.inTransferExperiment()
 	experimentRecord := strings.HasPrefix(id, "EXP-")
@@ -246,12 +504,15 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 	if cohort && experimentRecord {
 		identifier = flagsmith.ExperimentIdentity(id)
 	}
-	if id != "" && cohort != experimentRecord {
+	if id != "" && cohort != experimentRecord && resolveErr == nil {
 		resolveErr = errors.New("the record is outside this run's traffic source")
 	}
 
 	run := db.AgentRun{Source: source, RunID: meta.RunID, AgentID: meta.AgentID, Env: env, TaskID: meta.TaskID, RecordID: id, Tier: tier}
-	call := db.ToolCall{ToolName: req.Params.Name, ArgumentsJSON: rawArgs, ResolvedTraitsJSON: rawTraits}
+	call := db.ToolCall{
+		ToolName: req.Params.Name, ArgumentsJSON: rawArgs, ResolvedTraitsJSON: rawTraits,
+		DependencyKind: meta.DependencyKind, DependsOnStep: meta.DependsOnStep,
+	}
 	var result *sdk.CallToolResult
 	var toolErr error
 	err = g.store.RecordRunToolCall(traceCtx, run, &call, func(count int) error {
@@ -275,6 +536,7 @@ func (g *Gateway) guardCall(ctx context.Context, req *sdk.CallToolRequest) (sdk.
 				resolveErr = errors.New("unable to resolve protected experiment segments")
 			}
 		}
+		// Admission decision happens here; once result == nil, forward executes to completion.
 		result = applyPolicy(&call, eval, resolveErr, hidden, count, args, traits, summary)
 		if eval != nil && call.MatchedFlag != nil {
 			call.MatchedSegment = flagsmith.MatchedSegment(summary, *call.MatchedFlag, eval.Flags[*call.MatchedFlag], eval.MatchedSegments)

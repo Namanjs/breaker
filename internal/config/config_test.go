@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"reflect"
 	"testing"
 )
 
@@ -10,7 +11,8 @@ func clearConfigEnv(t *testing.T) {
 	t.Chdir(t.TempDir())
 	for _, name := range []string{
 		"DATABASE_URL", "PORT", "FLAGSMITH_SERVER_KEY", "FLAGSMITH_ORG_API_KEY",
-		"FLAGSMITH_EDGE_URL", "FLAGSMITH_API_URL", "UPSTREAM_CMD", "GEMINI_API_KEY",
+		"FLAGSMITH_EDGE_URL", "FLAGSMITH_API_URL", "UPSTREAM_CMD", "UPSTREAMS",
+		"BREAKER_CLIENT_TOKENS", "GEMINI_API_KEY",
 		"LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL",
 		"COPILOT_LLM_BASE_URL", "COPILOT_LLM_API_KEY", "COPILOT_LLM_MODEL",
 		"SUPPORT_LLM_BASE_URL", "SUPPORT_LLM_API_KEY", "SUPPORT_LLM_MODEL",
@@ -41,7 +43,7 @@ func TestLoadDefaults(t *testing.T) {
 		SupportLLMBaseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
 		SupportLLMModel:   "gemini-3.5-flash-lite",
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Load() = %+v, want %+v", got, want)
 	}
 	if got.RequireFlagsmithServerKey() == nil || got.RequireFlagsmithOrgKey() == nil || got.RequireLLMKey() == nil {
@@ -92,7 +94,7 @@ GEMINI_API_KEY=gemini-example
 		SupportLLMAPIKey:   "gemini-example",
 		SupportLLMModel:    "support-model",
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Load() = %+v, want %+v", got, want)
 	}
 	for _, validate := range []func() error{got.RequireFlagsmithServerKey, got.RequireFlagsmithOrgKey, got.RequireLLMKey} {
@@ -118,5 +120,81 @@ func TestLoadRejectsInvalidPort(t *testing.T) {
 	t.Setenv("PORT", "65536")
 	if _, err := Load(); err == nil {
 		t.Fatal("Load() accepted an invalid port")
+	}
+}
+
+func TestLoadUpstreams(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("UPSTREAMS", `[{"name":"infra","command":"breaker-infra --env \"prod staging\""},{"name":"notify","command":"breaker-notify"}]`)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []UpstreamSpec{
+		{Name: "infra", Command: `breaker-infra --env "prod staging"`},
+		{Name: "notify", Command: "breaker-notify"},
+	}
+	if !reflect.DeepEqual(got.Upstreams, want) {
+		t.Fatalf("Upstreams = %+v, want %+v", got.Upstreams, want)
+	}
+}
+
+func TestLoadRejectsInvalidUpstreams(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"invalid json", `{not json}`},
+		{"empty name", `[{"name":" ","command":"echo ok"}]`},
+		{"duplicate name", `[{"name":"infra","command":"echo a"},{"name":"infra","command":"echo b"}]`},
+		{"empty command", `[{"name":"infra","command":"  "}]`},
+		{"unclosed quote", `[{"name":"infra","command":"echo \"unclosed"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearConfigEnv(t)
+			t.Setenv("UPSTREAMS", tc.raw)
+			if _, err := Load(); err == nil {
+				t.Fatalf("Load() accepted invalid UPSTREAMS (%s)", tc.name)
+			}
+		})
+	}
+}
+
+func TestLoadClientTokens(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("BREAKER_CLIENT_TOKENS", `[{"token":"tok-1","agent_id":"sre-bot","allowed_envs":["staging","dev"],"account_tier":"standard","trusted_traits":{"team":"platform"}}]`)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []ClientCredential{{
+		Token:         "tok-1",
+		AgentID:       "sre-bot",
+		AllowedEnvs:   []string{"staging", "dev"},
+		AccountTier:   "standard",
+		TrustedTraits: map[string]any{"team": "platform"},
+	}}
+	if !reflect.DeepEqual(got.ClientTokens, want) {
+		t.Fatalf("ClientTokens = %+v, want %+v", got.ClientTokens, want)
+	}
+}
+
+func TestLoadRejectsInvalidClientTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"invalid json", `[`},
+		{"empty token", `[{"token":" ","agent_id":"bot"}]`},
+		{"duplicate token", `[{"token":"same","agent_id":"a"},{"token":"same","agent_id":"b"}]`},
+		{"empty agent_id", `[{"token":"tok","agent_id":" "}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearConfigEnv(t)
+			t.Setenv("BREAKER_CLIENT_TOKENS", tc.raw)
+			if _, err := Load(); err == nil {
+				t.Fatalf("Load() accepted invalid BREAKER_CLIENT_TOKENS (%s)", tc.name)
+			}
+		})
 	}
 }
