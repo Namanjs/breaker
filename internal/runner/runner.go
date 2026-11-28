@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,10 +45,12 @@ type Options struct {
 		StopBatch()
 		SyncNow(context.Context) error
 	}
-	Store     *db.Store
-	LLM       *llm.Client
-	Publish   func(mcp.Event)
-	PaceDelay time.Duration
+	Store        *db.Store
+	LLM          *llm.Client
+	Publish      func(mcp.Event)
+	PaceDelay    time.Duration
+	ClientToken  string
+	AuthRequired bool
 }
 
 type Runner struct {
@@ -92,6 +95,9 @@ func (r *Runner) StartBatch(paceMs *int) (BatchStatus, error) {
 	}
 	if r.closed || r.opts.LLM == nil {
 		return r.snapshot(), ErrUnavailable
+	}
+	if r.opts.AuthRequired && strings.TrimSpace(r.opts.ClientToken) == "" {
+		return r.snapshot(), fmt.Errorf("%w: missing runner client token", ErrUnavailable)
 	}
 	pace := r.opts.PaceDelay
 	if paceMs != nil {
@@ -220,7 +226,7 @@ func (r *Runner) runBatch(b *batch, pace time.Duration) error {
 	}
 
 	prefix := "live:" + rand.Text() + ":"
-	headers := &taskTransport{}
+	headers := &taskTransport{clientToken: strings.TrimSpace(r.opts.ClientToken)}
 	headers.setTask(prefix+tasks[0].id, tasks[0])
 	changed := make(chan struct{}, 1)
 	client := sdk.NewClient(&sdk.Implementation{Name: "breaker-demo", Version: "1.0.0"}, &sdk.ClientOptions{
@@ -280,7 +286,7 @@ func (r *Runner) runBatch(b *batch, pace time.Duration) error {
 		}
 		runID := prefix + t.id
 		headers.setTask(runID, t)
-		if err := r.runTask(b, list, i+1, runID, t); err != nil {
+		if err := r.runTask(b, list, headers, i+1, runID, t); err != nil {
 			return fmt.Errorf("task %s: %w", t.id, err)
 		}
 	}
@@ -288,21 +294,57 @@ func (r *Runner) runBatch(b *batch, pace time.Duration) error {
 }
 
 type taskTransport struct {
-	headers atomic.Pointer[http.Header]
+	clientToken string
+	mu          sync.Mutex
+	runID       string
+	task        task
+	headers     atomic.Pointer[http.Header]
 }
 
 func (t *taskTransport) setTask(runID string, task task) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.runID = runID
+	t.task = task
+	t.storeHeadersLocked("", 0)
+}
+
+func (t *taskTransport) setDependency(kind string, dependsOnStep int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.storeHeadersLocked(kind, dependsOnStep)
+}
+
+func (t *taskTransport) clearDependency() {
+	t.setDependency("", 0)
+}
+
+func (t *taskTransport) storeHeadersLocked(kind string, dependsOnStep int) {
 	headers := http.Header{
-		"X-Run-Id": {runID}, "X-Task-Id": {task.id}, "X-Record-Id": {task.recordID},
-		"X-Agent-Id": {task.agentID}, "X-Env": {task.env},
+		"X-Run-Id":    {t.runID},
+		"X-Task-Id":   {t.task.id},
+		"X-Record-Id": {t.task.recordID},
+		"X-Agent-Id":  {t.task.agentID},
+		"X-Env":       {t.task.env},
+	}
+	if kind != "" {
+		headers.Set("X-Dependency-Kind", kind)
+		if kind == "dependent" && dependsOnStep > 0 {
+			headers.Set("X-Depends-On-Step", strconv.Itoa(dependsOnStep))
+		}
 	}
 	t.headers.Store(&headers)
 }
 
 func (t *taskTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	copy := req.Clone(req.Context())
-	for name, values := range *t.headers.Load() {
-		copy.Header.Set(name, values[0])
+	if t.clientToken != "" {
+		copy.Header.Set("Authorization", "Bearer "+t.clientToken)
+	}
+	if h := t.headers.Load(); h != nil {
+		for name, values := range *h {
+			copy.Header.Set(name, values[0])
+		}
 	}
 	return http.DefaultTransport.RoundTrip(copy)
 }
@@ -377,7 +419,7 @@ func (r *Runner) refreshTools(ctx context.Context, list *toolList, notify bool) 
 	return definitions, nil
 }
 
-func (r *Runner) runTask(b *batch, list *toolList, index int, runID string, task task) error {
+func (r *Runner) runTask(b *batch, list *toolList, headers *taskTransport, index int, runID string, task task) error {
 	run := db.AgentRun{
 		RunID: runID, Source: "live", AgentID: task.agentID, Env: task.env, TaskID: task.id, RecordID: task.recordID,
 		Tier: task.tier, RequestMessage: task.message, Status: "running",
@@ -392,7 +434,7 @@ func (r *Runner) runTask(b *batch, list *toolList, index int, runID string, task
 	r.publishStatus()
 	r.mu.Unlock()
 
-	reply, escalated, err := r.handleTask(b, list, task)
+	reply, escalated, err := r.handleTask(b, list, headers, task)
 	finished := run
 	switch {
 	case err == nil && escalated:
@@ -424,12 +466,13 @@ If the write is blocked, fails, or is unavailable, do not retry it. Report the r
 Only claim that a tool action succeeded when the tool confirmed it.
 Always finish with a send_message tool call using the supplied task ID. Plain text alone does not send a message.`
 
-func (r *Runner) handleTask(b *batch, list *toolList, t task) (string, bool, error) {
+func (r *Runner) handleTask(b *batch, list *toolList, headers *taskTransport, t task) (string, bool, error) {
 	messages := []llm.Message{
 		{Role: "system", Content: taskPrompt},
 		{Role: "user", Content: fmt.Sprintf("Agent ID: %s\nTask ID: %s\nRecord ID: %s\nRequest: %s", t.agentID, t.id, t.recordID, t.message)},
 	}
 	var read, writeResolved, escalated bool
+	var step, readStep, writeStep int
 	writeTool := t.writeTool()
 	for range 5 {
 		if err := r.waitRunning(b); err != nil {
@@ -469,10 +512,15 @@ func (r *Runner) handleTask(b *batch, list *toolList, t task) (string, bool, err
 				continue
 			}
 
+			step++
+			depKind, dependsOnStep := callDependency(name, writeTool, readStep, writeStep)
+			headers.setDependency(depKind, dependsOnStep)
+
 			// Wait for an in-flight mutation to settle before Stop lets reset touch its rows.
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(b.ctx), 40*time.Second)
 			result, err := list.session.CallTool(ctx, &sdk.CallToolParams{Name: name, Arguments: args})
 			cancel()
+			headers.clearDependency()
 			if err != nil {
 				return "", false, fmt.Errorf("call MCP tool %s", name)
 			}
@@ -482,8 +530,10 @@ func (r *Runner) handleTask(b *batch, list *toolList, t task) (string, bool, err
 					return "", false, errors.New("read_data failed")
 				}
 				read = true
+				readStep = step
 			case writeTool:
 				writeResolved, escalated = true, result.IsError
+				writeStep = step
 			case "send_message":
 				if !result.IsError {
 					return args.Message, escalated, nil
@@ -501,6 +551,28 @@ func (r *Runner) handleTask(b *batch, list *toolList, t task) (string, bool, err
 		}
 	}
 	return "", false, errors.New("agent reached the five-turn limit without sending a message")
+}
+
+func callDependency(name, writeTool string, readStep, writeStep int) (string, int) {
+	switch name {
+	case "read_data":
+		return "independent", 0
+	case writeTool:
+		if readStep > 0 {
+			return "dependent", readStep
+		}
+		return "", 0
+	case "send_message":
+		if writeStep > 0 {
+			return "dependent", writeStep
+		}
+		if readStep > 0 {
+			return "dependent", readStep
+		}
+		return "", 0
+	default:
+		return "", 0
+	}
 }
 
 func hasTool(tools []llm.Tool, name string) bool {
