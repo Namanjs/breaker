@@ -73,6 +73,30 @@ func EvaluateToolPolicy(tool string, eval *EvalResult, evalErr error, hidden boo
 				"fallback_message": policy.FallbackMessage,
 			})
 		}
+		for _, rule := range policy.ArgRules {
+			val, present := args[rule.Field]
+			if len(rule.AllowedValues) > 0 {
+				if !present || !slices.ContainsFunc(rule.AllowedValues, func(allowed any) bool {
+					return scalarEqual(val, allowed)
+				}) {
+					return result.block("BLOCKED_REMOTE_CONFIG", policy.FallbackMessage, map[string]any{
+						"flag":             policyFlag,
+						"failed_arg_field": rule.Field,
+						"fallback_message": policy.FallbackMessage,
+					})
+				}
+			}
+			if len(rule.BlockedValues) > 0 && present && slices.ContainsFunc(rule.BlockedValues, func(blocked any) bool {
+				return scalarEqual(val, blocked)
+			}) {
+				return result.block("BLOCKED_REMOTE_CONFIG", policy.FallbackMessage, map[string]any{
+					"flag":             policyFlag,
+					"failed_arg_field": rule.Field,
+					"blocked_value":    val,
+					"fallback_message": policy.FallbackMessage,
+				})
+			}
+		}
 	}
 
 	// Apply the positive action cap after the selected tool policy.

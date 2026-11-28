@@ -248,6 +248,36 @@ func (g *Gateway) HTTPHandler() http.Handler {
 	return g.handler
 }
 
+type ToolInfo struct {
+	Name         string `json:"name"`
+	Description  string `json:"description,omitempty"`
+	ReadOnlyHint bool   `json:"read_only_hint"`
+	InputSchema  any    `json:"input_schema,omitempty"`
+}
+
+// ToolCatalog returns a sorted snapshot of discovered upstream MCP tools.
+func (g *Gateway) ToolCatalog() []ToolInfo {
+	if g == nil {
+		return nil
+	}
+	catalog := make([]ToolInfo, 0, len(g.tools))
+	for _, tool := range g.tools {
+		if tool == nil {
+			continue
+		}
+		catalog = append(catalog, ToolInfo{
+			Name:         tool.Name,
+			Description:  tool.Description,
+			ReadOnlyHint: tool.Annotations != nil && tool.Annotations.ReadOnlyHint,
+			InputSchema:  tool.InputSchema,
+		})
+	}
+	slices.SortFunc(catalog, func(a, b ToolInfo) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return catalog
+}
+
 func (g *Gateway) Close() error {
 	g.sessionMu.Lock()
 	g.closed = true

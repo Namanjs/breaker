@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
+	"math/big"
+	"strconv"
 	"strings"
 )
 
@@ -71,10 +75,17 @@ type EvalResult struct {
 	MatchedSegments []string            `json:"matched_segments,omitempty"`
 }
 
+type ArgRule struct {
+	Field         string `json:"field"`
+	AllowedValues []any  `json:"allowed_values,omitempty"`
+	BlockedValues []any  `json:"blocked_values,omitempty"`
+}
+
 type ToolPolicyConfig struct {
-	MaxAmount       *float64 `json:"max_amount,omitempty"`
-	BlockedEnvs     []string `json:"blocked_envs,omitempty"`
-	FallbackMessage string   `json:"fallback_message"`
+	MaxAmount       *float64  `json:"max_amount,omitempty"`
+	BlockedEnvs     []string  `json:"blocked_envs,omitempty"`
+	ArgRules        []ArgRule `json:"arg_rules,omitempty"`
+	FallbackMessage string    `json:"fallback_message"`
 }
 
 type AgentGuardrailsConfig struct {
@@ -92,9 +103,30 @@ func (f FlagEval) ToolPolicy() (ToolPolicyConfig, error) {
 			return ToolPolicyConfig{}, errors.New("tool policy blocked_envs entries must be non-empty")
 		}
 	}
-	if (value.MaxAmount == nil && len(value.BlockedEnvs) == 0) ||
-		(value.MaxAmount != nil && *value.MaxAmount < 0) || strings.TrimSpace(value.FallbackMessage) == "" {
-		return ToolPolicyConfig{}, errors.New("tool policy requires a non-negative max_amount or blocked_envs, and a fallback_message")
+	for i := range value.ArgRules {
+		field := strings.TrimSpace(value.ArgRules[i].Field)
+		if field == "" {
+			return ToolPolicyConfig{}, fmt.Errorf("tool policy arg_rules[%d] requires a non-empty field", i)
+		}
+		value.ArgRules[i].Field = field
+		if len(value.ArgRules[i].AllowedValues) == 0 && len(value.ArgRules[i].BlockedValues) == 0 {
+			return ToolPolicyConfig{}, fmt.Errorf("tool policy arg_rules[%d] (%s) requires allowed_values or blocked_values", i, field)
+		}
+		for _, v := range value.ArgRules[i].AllowedValues {
+			if !isValidScalar(v) {
+				return ToolPolicyConfig{}, fmt.Errorf("tool policy arg_rules[%d] (%s) allowed_values must contain only typed scalars", i, field)
+			}
+		}
+		for _, v := range value.ArgRules[i].BlockedValues {
+			if !isValidScalar(v) {
+				return ToolPolicyConfig{}, fmt.Errorf("tool policy arg_rules[%d] (%s) blocked_values must contain only typed scalars", i, field)
+			}
+		}
+	}
+	if (value.MaxAmount == nil && len(value.BlockedEnvs) == 0 && len(value.ArgRules) == 0) ||
+		(value.MaxAmount != nil && (math.IsNaN(*value.MaxAmount) || math.IsInf(*value.MaxAmount, 0) || *value.MaxAmount < 0)) ||
+		strings.TrimSpace(value.FallbackMessage) == "" {
+		return ToolPolicyConfig{}, errors.New("tool policy requires a non-negative max_amount, blocked_envs, or arg_rules, and a fallback_message")
 	}
 	return value, nil
 }
@@ -120,7 +152,95 @@ func (f FlagEval) decodeConfig(out any) error {
 	if !strings.HasPrefix(strings.TrimSpace(raw), "{") {
 		return errors.New("expected a JSON object")
 	}
-	return json.Unmarshal([]byte(raw), out)
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return errors.New("unexpected trailing JSON content")
+	}
+	return nil
+}
+
+func scalarRat(v any) (*big.Rat, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		s := n.String()
+		if strings.ContainsAny(s, "/xXpPbBoO_") {
+			return nil, false
+		}
+		f, err := n.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, false
+		}
+		r, ok := new(big.Rat).SetString(s)
+		return r, ok
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return nil, false
+		}
+		r, ok := new(big.Rat).SetString(strconv.FormatFloat(n, 'g', -1, 64))
+		return r, ok
+	case float32:
+		f := float64(n)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, false
+		}
+		r, ok := new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, 32))
+		return r, ok
+	case int:
+		return new(big.Rat).SetInt64(int64(n)), true
+	case int8:
+		return new(big.Rat).SetInt64(int64(n)), true
+	case int16:
+		return new(big.Rat).SetInt64(int64(n)), true
+	case int32:
+		return new(big.Rat).SetInt64(int64(n)), true
+	case int64:
+		return new(big.Rat).SetInt64(n), true
+	case uint:
+		return new(big.Rat).SetUint64(uint64(n)), true
+	case uint8:
+		return new(big.Rat).SetUint64(uint64(n)), true
+	case uint16:
+		return new(big.Rat).SetUint64(uint64(n)), true
+	case uint32:
+		return new(big.Rat).SetUint64(uint64(n)), true
+	case uint64:
+		return new(big.Rat).SetUint64(n), true
+	default:
+		return nil, false
+	}
+}
+
+func isValidScalar(v any) bool {
+	switch v.(type) {
+	case string, bool:
+		return true
+	default:
+		_, ok := scalarRat(v)
+		return ok
+	}
+}
+
+func scalarEqual(a, b any) bool {
+	switch av := a.(type) {
+	case string:
+		bv, ok := b.(string)
+		return ok && av == bv
+	case bool:
+		bv, ok := b.(bool)
+		return ok && av == bv
+	default:
+		ar, okA := scalarRat(a)
+		if !okA {
+			return false
+		}
+		br, okB := scalarRat(b)
+		return okB && ar.Cmp(br) == 0
+	}
 }
 
 const (

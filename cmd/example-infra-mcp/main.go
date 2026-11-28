@@ -128,6 +128,7 @@ func NewServer(logPath string) *sdk.Server {
 	sdk.AddTool(server, &sdk.Tool{
 		Name:        "read_cache_status",
 		Description: "Read current health and hit rate for a cache cluster.",
+		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: true},
 	}, func(_ context.Context, _ *sdk.CallToolRequest, args readCacheStatusArgs) (*sdk.CallToolResult, readCacheStatusResult, error) {
 		if strings.TrimSpace(args.Cluster) == "" {
 			return nil, readCacheStatusResult{}, errors.New("cluster is required")

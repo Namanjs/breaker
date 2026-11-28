@@ -18,7 +18,11 @@ type infraResult struct {
 func RunStoreServer(ctx context.Context, store *db.Store) error {
 	server := sdk.NewServer(&sdk.Implementation{Name: "breaker-store", Version: "1.0.0"}, nil)
 
-	sdk.AddTool(server, &sdk.Tool{Name: "read_data", Description: "Look up an account or service record by ID."},
+	sdk.AddTool(server, &sdk.Tool{
+		Name:        "read_data",
+		Description: "Look up an account or service record by ID.",
+		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: true},
+	},
 		func(ctx context.Context, _ *sdk.CallToolRequest, args struct {
 			RecordID string `json:"record_id"`
 		}) (*sdk.CallToolResult, db.OpsRecord, error) {

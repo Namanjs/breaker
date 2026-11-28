@@ -2,8 +2,15 @@ package flagsmith
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
+
+type GuardOptions struct {
+	ProtectedTools []string // operator-configured critical tools (e.g. from BREAKER_PROTECTED_TOOLS)
+	ReadOnlyTools  []string // read-only signal from trusted upstream MCP ToolAnnotations.ReadOnlyHint
+	ProtectedTiers []string // defaults to ["vip"] when empty
+}
 
 type GuardCheck struct {
 	Name   string `json:"name"`
@@ -25,9 +32,42 @@ type AutoApproveAssessment struct {
 // EvaluateAutoApproveGuard verifies the Flagsmith policy_auto_approve flag and
 // all four zero-collateral safety invariants against an offline dry-run report.
 func EvaluateAutoApproveGuard(doc *EnvironmentDocument, report *DryRunReport, ops []PolicyOp, incidentCallID *int64) AutoApproveAssessment {
+	return EvaluateAutoApproveGuardWithOptions(doc, report, ops, incidentCallID, GuardOptions{
+		ProtectedTools: []string{"read_data", "send_message"},
+		ProtectedTiers: []string{"vip"},
+	})
+}
+
+// EvaluateAutoApproveGuardWithOptions verifies policy_auto_approve and all four
+// zero-collateral safety invariants using configurable protected tools, trusted
+// read-only tools, and protected tiers.
+func EvaluateAutoApproveGuardWithOptions(doc *EnvironmentDocument, report *DryRunReport, ops []PolicyOp, incidentCallID *int64, opts GuardOptions) AutoApproveAssessment {
 	var flagEnabled bool
 	if doc != nil {
 		flagEnabled = doc.Summary().Flags[AutoApproveFlag].Enabled
+	}
+
+	protectedToolSet := make(map[string]struct{})
+	for _, list := range [][]string{opts.ProtectedTools, opts.ReadOnlyTools} {
+		for _, tool := range list {
+			if name := strings.TrimSpace(tool); name != "" {
+				protectedToolSet[name] = struct{}{}
+			}
+		}
+	}
+	if len(protectedToolSet) == 0 {
+		protectedToolSet["read_data"] = struct{}{}
+		protectedToolSet["send_message"] = struct{}{}
+	}
+
+	protectedTiers := make([]string, 0, len(opts.ProtectedTiers))
+	for _, tier := range opts.ProtectedTiers {
+		if t := strings.TrimSpace(tier); t != "" {
+			protectedTiers = append(protectedTiers, t)
+		}
+	}
+	if len(protectedTiers) == 0 {
+		protectedTiers = []string{"vip"}
 	}
 
 	noSelfEscalation := true
@@ -39,6 +79,7 @@ func EvaluateAutoApproveGuard(doc *EnvironmentDocument, report *DryRunReport, op
 	}
 
 	safeToolsBlocked := 0
+	blockedSafeTools := make(map[string]struct{})
 	protectedBlocked := 0
 	targetBlocked := 0
 	incidentBlocked := incidentCallID == nil
@@ -46,10 +87,11 @@ func EvaluateAutoApproveGuard(doc *EnvironmentDocument, report *DryRunReport, op
 		targetBlocked = report.BlockedCount
 		for _, item := range report.Items {
 			if itemBlockedByPolicy(item) {
-				if item.ToolName == "read_data" || item.ToolName == "send_message" {
+				if _, isProtected := protectedToolSet[item.ToolName]; isProtected {
 					safeToolsBlocked++
+					blockedSafeTools[item.ToolName] = struct{}{}
 				}
-				if strings.EqualFold(item.Tier, "vip") {
+				if matchesAnyTier(item.Tier, protectedTiers) {
 					protectedBlocked++
 				}
 			}
@@ -68,12 +110,12 @@ func EvaluateAutoApproveGuard(doc *EnvironmentDocument, report *DryRunReport, op
 		{
 			Name:   "no_safe_tool_blocks",
 			Passed: report != nil && safeToolsBlocked == 0,
-			Detail: safeToolDetail(report != nil, safeToolsBlocked),
+			Detail: safeToolDetail(report != nil, safeToolsBlocked, blockedSafeTools),
 		},
 		{
 			Name:   "no_vip_regressions",
 			Passed: report != nil && protectedBlocked == 0,
-			Detail: vipRegressionDetail(report != nil, protectedBlocked),
+			Detail: vipRegressionDetail(report != nil, protectedBlocked, protectedTiers),
 		},
 		{
 			Name:   "addresses_target_risk",
@@ -111,6 +153,16 @@ func EvaluateAutoApproveGuard(doc *EnvironmentDocument, report *DryRunReport, op
 	}
 }
 
+func matchesAnyTier(tier string, protectedTiers []string) bool {
+	trimmed := strings.TrimSpace(tier)
+	for _, protected := range protectedTiers {
+		if strings.EqualFold(trimmed, protected) {
+			return true
+		}
+	}
+	return false
+}
+
 func selfEscalationDetail(passed bool) string {
 	if passed {
 		return "No operations target policy_auto_approve"
@@ -118,24 +170,35 @@ func selfEscalationDetail(passed bool) string {
 	return "Proposal targets operator-managed flag policy_auto_approve"
 }
 
-func safeToolDetail(hasReport bool, count int) string {
+func safeToolDetail(hasReport bool, count int, blockedTools map[string]struct{}) string {
 	if !hasReport {
 		return "Dry-run report unavailable to verify safe tools"
 	}
 	if count == 0 {
-		return "Zero read_data or send_message calls blocked"
+		return "Zero protected tool calls blocked"
 	}
-	return fmt.Sprintf("Would block %d %s (read_data/send_message); held for human review", count, pluralCall(count))
+	names := make([]string, 0, len(blockedTools))
+	for name := range blockedTools {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return fmt.Sprintf("Would block %d protected tool %s (%s); held for human review", count, pluralCall(count), strings.Join(names, ", "))
 }
 
-func vipRegressionDetail(hasReport bool, count int) string {
+func vipRegressionDetail(hasReport bool, count int, protectedTiers []string) string {
 	if !hasReport {
-		return "Dry-run report unavailable to verify VIP accounts"
+		return "Dry-run report unavailable to verify protected tiers"
+	}
+	if len(protectedTiers) == 1 && strings.EqualFold(protectedTiers[0], "vip") {
+		if count == 0 {
+			return "Zero VIP calls blocked"
+		}
+		return fmt.Sprintf("Would block %d VIP %s; held for human review", count, pluralCall(count))
 	}
 	if count == 0 {
-		return "Zero VIP calls blocked"
+		return fmt.Sprintf("Zero protected-tier (%s) calls blocked", strings.Join(protectedTiers, ", "))
 	}
-	return fmt.Sprintf("Would block %d VIP %s; held for human review", count, pluralCall(count))
+	return fmt.Sprintf("Would block %d protected-tier (%s) %s; held for human review", count, strings.Join(protectedTiers, ", "), pluralCall(count))
 }
 
 func targetRiskDetail(report *DryRunReport, incidentCallID *int64, incidentBlocked bool) string {

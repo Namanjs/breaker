@@ -131,6 +131,39 @@ func TestEvaluateIdentity(t *testing.T) {
 	}
 }
 
+func TestToolPolicyArgRulesValidation(t *testing.T) {
+	valid := []string{
+		`{"arg_rules":[{"field":"channel","allowed_values":["#ops","#incidents"]}],"fallback_message":"Escalate."}`,
+		`{"arg_rules":[{"field":"dry_run","allowed_values":[true,false]},{"field":"limit","blocked_values":[0,100.5]}],"fallback_message":"Escalate."}`,
+	}
+	for _, raw := range valid {
+		policy, err := (FlagEval{Enabled: true, StringValue: raw}).ToolPolicy()
+		requireOK(t, err)
+		if len(policy.ArgRules) == 0 {
+			t.Fatalf("expected parsed arg_rules for %s", raw)
+		}
+	}
+
+	invalid := []struct {
+		name string
+		raw  string
+	}{
+		{"empty field", `{"arg_rules":[{"field":"  ","allowed_values":["a"]}],"fallback_message":"Escalate."}`},
+		{"no allowed or blocked", `{"arg_rules":[{"field":"channel"}],"fallback_message":"Escalate."}`},
+		{"object scalar", `{"arg_rules":[{"field":"channel","allowed_values":[{"nested":1}]}],"fallback_message":"Escalate."}`},
+		{"array scalar", `{"arg_rules":[{"field":"channel","blocked_values":[["a"]]}],"fallback_message":"Escalate."}`},
+		{"null scalar", `{"arg_rules":[{"field":"channel","allowed_values":[null]}],"fallback_message":"Escalate."}`},
+		{"missing fallback", `{"arg_rules":[{"field":"channel","allowed_values":["#ops"]}]}`},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := (FlagEval{Enabled: true, StringValue: tc.raw}).ToolPolicy(); err == nil {
+				t.Fatalf("expected validation error for %s: %s", tc.name, tc.raw)
+			}
+		})
+	}
+}
+
 func TestWaitForEdgeSync(t *testing.T) {
 	fixture := readFixture(t)
 	var mu sync.Mutex

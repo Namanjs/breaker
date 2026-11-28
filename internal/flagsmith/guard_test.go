@@ -193,6 +193,91 @@ func TestEvaluateAutoApproveGuard(t *testing.T) {
 	})
 }
 
+func TestEvaluateAutoApproveGuardWithOptions(t *testing.T) {
+	raw := readFixture(t)
+	var docMap map[string]any
+	requireOK(t, json.Unmarshal(raw, &docMap))
+	states, _ := docMap["feature_states"].([]any)
+	for _, entry := range states {
+		state, _ := entry.(map[string]any)
+		feature, _ := state["feature"].(map[string]any)
+		if feature["name"] == AutoApproveFlag {
+			state["enabled"] = true
+		}
+	}
+	// Add generic tools (post_incident_update, read_cache_status, purge_cache) to the fixture document.
+	for _, name := range []string{"tool_post_incident_update", "tool_read_cache_status", "tool_purge_cache"} {
+		states = append(states, map[string]any{
+			"feature":             map[string]any{"id": 900 + len(states), "name": name, "type": "STANDARD"},
+			"enabled":             true,
+			"feature_state_value": nil,
+		})
+	}
+	docMap["feature_states"] = states
+	rawOn, err := json.Marshal(docMap)
+	requireOK(t, err)
+	doc, err := parseEnvironmentDocument(rawOn)
+	requireOK(t, err)
+
+	stdTraits := json.RawMessage(`{"agent_id":"sre-bot","env":"prod","account_tier":"standard"}`)
+	runs := []db.RunWithCalls{{
+		AgentRun: db.AgentRun{RunID: "generic-run", AgentID: "sre-bot", Env: "prod", Tier: "standard", TaskID: "task-sre", RecordID: "SVC-1"},
+		Calls: []db.ToolCall{
+			{ID: 101, StepIndex: 1, ToolName: "read_cache_status", ArgumentsJSON: json.RawMessage(`{"cluster":"search-cache"}`), ResolvedTraitsJSON: stdTraits, DependencyKind: "independent"},
+			{ID: 102, StepIndex: 2, ToolName: "purge_cache", ArgumentsJSON: json.RawMessage(`{"cluster":"search-cache"}`), ResolvedTraitsJSON: stdTraits, DependencyKind: "independent"},
+			{ID: 103, StepIndex: 3, ToolName: "post_incident_update", ArgumentsJSON: json.RawMessage(`{"channel":"#ops"}`), ResolvedTraitsJSON: stdTraits, DependencyKind: "independent"},
+		},
+	}}
+
+	t.Run("operator protected tool blocks hold proposal", func(t *testing.T) {
+		ops := []PolicyOp{{Type: SetEnvironmentDefault, FeatureName: "tool_post_incident_update", Enabled: false}}
+		report, err := Simulate(t.Context(), rawOn, runs, ops)
+		requireOK(t, err)
+		got := EvaluateAutoApproveGuardWithOptions(doc, report, ops, nil, GuardOptions{
+			ProtectedTools: []string{"post_incident_update"},
+		})
+		if got.Eligible || got.Mode != "human_required" || got.SafeToolsBlocked != 1 {
+			t.Fatalf("expected operator-protected tool block to hold proposal, got %+v", got)
+		}
+		check := findGuardCheck(t, got.Checks, "no_safe_tool_blocks")
+		if check.Passed || check.Detail != "Would block 1 protected tool call (post_incident_update); held for human review" {
+			t.Fatalf("unexpected no_safe_tool_blocks check: %+v", check)
+		}
+	})
+
+	t.Run("trusted ReadOnlyHint tool blocks hold proposal", func(t *testing.T) {
+		ops := []PolicyOp{{Type: SetEnvironmentDefault, FeatureName: "tool_read_cache_status", Enabled: false}}
+		report, err := Simulate(t.Context(), rawOn, runs, ops)
+		requireOK(t, err)
+		got := EvaluateAutoApproveGuardWithOptions(doc, report, ops, nil, GuardOptions{
+			ReadOnlyTools: []string{"read_cache_status"},
+		})
+		if got.Eligible || got.Mode != "human_required" || got.SafeToolsBlocked != 1 {
+			t.Fatalf("expected ReadOnlyHint tool block to hold proposal, got %+v", got)
+		}
+		check := findGuardCheck(t, got.Checks, "no_safe_tool_blocks")
+		if check.Passed || check.Detail != "Would block 1 protected tool call (read_cache_status); held for human review" {
+			t.Fatalf("unexpected no_safe_tool_blocks check: %+v", check)
+		}
+	})
+
+	t.Run("non-protected tool block passes no_safe_tool_blocks", func(t *testing.T) {
+		ops := []PolicyOp{{Type: SetEnvironmentDefault, FeatureName: "tool_purge_cache", Enabled: false}}
+		report, err := Simulate(t.Context(), rawOn, runs, ops)
+		requireOK(t, err)
+		got := EvaluateAutoApproveGuardWithOptions(doc, report, ops, nil, GuardOptions{
+			ProtectedTools: []string{"post_incident_update"},
+			ReadOnlyTools:  []string{"read_cache_status"},
+		})
+		if !got.Eligible || got.Mode != "autonomous_guard" || got.SafeToolsBlocked != 0 || got.TargetBlocked != 1 {
+			t.Fatalf("expected non-protected tool block to auto-approve, got %+v", got)
+		}
+		if check := findGuardCheck(t, got.Checks, "no_safe_tool_blocks"); !check.Passed {
+			t.Fatalf("expected no_safe_tool_blocks to pass: %+v", check)
+		}
+	})
+}
+
 func historicalRunsForGuardTest(t *testing.T) []db.RunWithCalls {
 	t.Helper()
 	runs, err := seed.HistoricalTrace(time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC))

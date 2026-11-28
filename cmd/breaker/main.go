@@ -189,12 +189,26 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 		support = llm.NewClient(cfg.SupportLLMBaseURL, cfg.SupportLLMAPIKey, cfg.SupportLLMModel)
 	}
 	demo := runner.New(runner.Options{
-		Endpoint: "http://" + addr + "/mcp", Poller: poller, Store: store, LLM: support, Publish: broker.Publish,
+		Endpoint:     "http://" + addr + "/mcp",
+		Poller:       poller,
+		Store:        store,
+		LLM:          support,
+		Publish:      broker.Publish,
+		ClientToken:  cfg.DemoClientToken,
+		AuthRequired: len(cfg.ClientTokens) > 0,
 	})
 	defer demo.Close()
 	console := &api.Server{
-		Store: store, Edge: edge, Gateway: gateway.HTTPHandler(), Poller: poller, Broker: broker, Runner: demo,
-		CORSOrigins: cfg.CORSOrigins,
+		Store:          store,
+		Edge:           edge,
+		Gateway:        gateway.HTTPHandler(),
+		Poller:         poller,
+		Broker:         broker,
+		Runner:         demo,
+		CORSOrigins:    cfg.CORSOrigins,
+		OperatorTokens: cfg.OperatorTokens,
+		ProtectedTools: cfg.ProtectedTools,
+		ToolCatalog:    gateway.ToolCatalog,
 	}
 	if cfg.FlagsmithOrgAPIKey != "" {
 		console.Management = flagsmith.NewManagementClient(cfg.FlagsmithAPIURL, cfg.FlagsmithOrgAPIKey, edge)

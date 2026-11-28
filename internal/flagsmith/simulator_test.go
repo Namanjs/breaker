@@ -602,3 +602,138 @@ func TestGenericToolPolicy(t *testing.T) {
 		t.Fatalf("expected explicit zero amount to override the trait, got %+v", atCap)
 	}
 }
+
+func TestArgRulesLiveAndSimulate(t *testing.T) {
+	t.Run("string allowlist live and offline simulate match", func(t *testing.T) {
+		const tool = "post_incident_update"
+		const policyFlag = "policy_" + tool
+		policyRaw := json.RawMessage(`{"arg_rules":[{"field":"channel","allowed_values":["#ops","#incidents"]}],"fallback_message":"Post only to #ops or #incidents."}`)
+		eval := &EvalResult{Flags: map[string]FlagEval{
+			"tool_" + tool: {Enabled: true},
+			policyFlag:     {Enabled: true, StringValue: string(policyRaw)},
+		}}
+
+		liveIncidents := EvaluateToolPolicy(tool, eval, nil, false, 0, map[string]any{"channel": "#incidents"}, nil, nil)
+		liveGeneral := EvaluateToolPolicy(tool, eval, nil, false, 0, map[string]any{"channel": "#general"}, nil, nil)
+		liveMissing := EvaluateToolPolicy(tool, eval, nil, false, 0, map[string]any{}, nil, nil)
+
+		if liveIncidents.Decision != "ALLOWED" {
+			t.Fatalf("expected #incidents allowed, got %+v", liveIncidents)
+		}
+		if liveGeneral.Decision != "BLOCKED_REMOTE_CONFIG" || liveGeneral.Flag != policyFlag ||
+			liveGeneral.BlockResponse["failed_arg_field"] != "channel" || liveGeneral.BlockResponse["fallback_message"] != "Post only to #ops or #incidents." {
+			t.Fatalf("expected #general blocked on channel, got %+v", liveGeneral)
+		}
+		if liveMissing.Decision != "BLOCKED_REMOTE_CONFIG" || liveMissing.Flag != policyFlag ||
+			liveMissing.BlockResponse["failed_arg_field"] != "channel" {
+			t.Fatalf("expected missing channel blocked on allowlist, got %+v", liveMissing)
+		}
+
+		// Offline Simulate using the same policy via EnvironmentDocument.
+		raw := withExtraFeatures(t, readFixture(t), "tool_"+tool, policyFlag)
+		runs := []db.RunWithCalls{{
+			AgentRun: db.AgentRun{RunID: "arg-allow", AgentID: "sre-bot", Env: "prod", Tier: "standard"},
+			Calls: []db.ToolCall{
+				{ID: 1, StepIndex: 1, ToolName: tool, ArgumentsJSON: json.RawMessage(`{"channel":"#incidents"}`), DependencyKind: "independent"},
+				{ID: 2, StepIndex: 2, ToolName: tool, ArgumentsJSON: json.RawMessage(`{"channel":"#general"}`), DependencyKind: "independent"},
+				{ID: 3, StepIndex: 3, ToolName: tool, ArgumentsJSON: json.RawMessage(`{}`), DependencyKind: "independent"},
+			},
+		}}
+		ops := []PolicyOp{{Type: SetEnvironmentDefault, FeatureName: policyFlag, Enabled: true, RemoteConfig: policyRaw}}
+		report, err := Simulate(t.Context(), raw, runs, ops)
+		requireOK(t, err)
+		want := []string{liveIncidents.Decision, liveGeneral.Decision, liveMissing.Decision}
+		for i, decision := range want {
+			if report.Items[i].PolicyDecision != decision {
+				t.Fatalf("item %d decision = %s, want %s (%+v)", i, report.Items[i].PolicyDecision, decision, report.Items[i])
+			}
+		}
+	})
+
+	t.Run("string denylist live and offline simulate match", func(t *testing.T) {
+		const tool = "purge_cache"
+		const policyFlag = "policy_" + tool
+		policyRaw := json.RawMessage(`{"arg_rules":[{"field":"cluster","blocked_values":["payments-primary"]}],"fallback_message":"Cannot purge payments-primary."}`)
+		eval := &EvalResult{Flags: map[string]FlagEval{
+			"tool_" + tool: {Enabled: true},
+			policyFlag:     {Enabled: true, StringValue: string(policyRaw)},
+		}}
+
+		liveBlocked := EvaluateToolPolicy(tool, eval, nil, false, 0, map[string]any{"cluster": "payments-primary"}, nil, nil)
+		liveAllowed := EvaluateToolPolicy(tool, eval, nil, false, 0, map[string]any{"cluster": "search-cache"}, nil, nil)
+		liveMissing := EvaluateToolPolicy(tool, eval, nil, false, 0, map[string]any{}, nil, nil)
+
+		if liveBlocked.Decision != "BLOCKED_REMOTE_CONFIG" || liveBlocked.BlockResponse["failed_arg_field"] != "cluster" ||
+			liveBlocked.BlockResponse["blocked_value"] != "payments-primary" {
+			t.Fatalf("expected payments-primary blocked, got %+v", liveBlocked)
+		}
+		if liveAllowed.Decision != "ALLOWED" || liveMissing.Decision != "ALLOWED" {
+			t.Fatalf("expected search-cache and missing cluster allowed, got %+v / %+v", liveAllowed, liveMissing)
+		}
+
+		raw := withExtraFeatures(t, readFixture(t), "tool_"+tool, policyFlag)
+		runs := []db.RunWithCalls{{
+			AgentRun: db.AgentRun{RunID: "arg-deny", AgentID: "sre-bot", Env: "prod", Tier: "standard"},
+			Calls: []db.ToolCall{
+				{ID: 1, StepIndex: 1, ToolName: tool, ArgumentsJSON: json.RawMessage(`{"cluster":"payments-primary"}`), DependencyKind: "independent"},
+				{ID: 2, StepIndex: 2, ToolName: tool, ArgumentsJSON: json.RawMessage(`{"cluster":"search-cache"}`), DependencyKind: "independent"},
+				{ID: 3, StepIndex: 3, ToolName: tool, ArgumentsJSON: json.RawMessage(`{}`), DependencyKind: "independent"},
+			},
+		}}
+		ops := []PolicyOp{{Type: SetEnvironmentDefault, FeatureName: policyFlag, Enabled: true, RemoteConfig: policyRaw}}
+		report, err := Simulate(t.Context(), raw, runs, ops)
+		requireOK(t, err)
+		want := []string{liveBlocked.Decision, liveAllowed.Decision, liveMissing.Decision}
+		for i, decision := range want {
+			if report.Items[i].PolicyDecision != decision {
+				t.Fatalf("item %d decision = %s, want %s (%+v)", i, report.Items[i].PolicyDecision, decision, report.Items[i])
+			}
+		}
+	})
+
+	t.Run("typed scalar strictness for bool and number", func(t *testing.T) {
+		const tool = "scale_service"
+		const policyFlag = "policy_" + tool
+		policyRaw := json.RawMessage(`{"arg_rules":[{"field":"dry_run","allowed_values":[true]},{"field":"replicas","allowed_values":[42,0.5]}],"fallback_message":"Strict scalar check failed."}`)
+		eval := &EvalResult{Flags: map[string]FlagEval{
+			policyFlag: {Enabled: true, StringValue: string(policyRaw)},
+		}}
+
+		// Exact bool true + int/float64 number 42 or 0.5 pass.
+		if got := EvaluateToolPolicy(tool, eval, nil, false, 0, map[string]any{"dry_run": true, "replicas": float64(42)}, nil, nil); got.Decision != "ALLOWED" {
+			t.Fatalf("expected bool true and float64(42) to match, got %+v", got)
+		}
+		if got := EvaluateToolPolicy(tool, eval, nil, false, 0, map[string]any{"dry_run": true, "replicas": int(42)}, nil, nil); got.Decision != "ALLOWED" {
+			t.Fatalf("expected bool true and int(42) to match, got %+v", got)
+		}
+		if got := EvaluateToolPolicy(tool, eval, nil, false, 0, map[string]any{"dry_run": true, "replicas": float64(0.5)}, nil, nil); got.Decision != "ALLOWED" {
+			t.Fatalf("expected float64(0.5) to match json.Number(0.5), got %+v", got)
+		}
+		// String "true" must NOT match bool true.
+		if got := EvaluateToolPolicy(tool, eval, nil, false, 0, map[string]any{"dry_run": "true", "replicas": 42}, nil, nil); got.Decision != "BLOCKED_REMOTE_CONFIG" || got.BlockResponse["failed_arg_field"] != "dry_run" {
+			t.Fatalf("expected string 'true' not to match bool true, got %+v", got)
+		}
+		// String "42" must NOT match number 42.
+		if got := EvaluateToolPolicy(tool, eval, nil, false, 0, map[string]any{"dry_run": true, "replicas": "42"}, nil, nil); got.Decision != "BLOCKED_REMOTE_CONFIG" || got.BlockResponse["failed_arg_field"] != "replicas" {
+			t.Fatalf("expected string '42' not to match number 42, got %+v", got)
+		}
+	})
+}
+
+func withExtraFeatures(t *testing.T, raw []byte, names ...string) []byte {
+	t.Helper()
+	var docMap map[string]any
+	requireOK(t, json.Unmarshal(raw, &docMap))
+	states, _ := docMap["feature_states"].([]any)
+	for i, name := range names {
+		states = append(states, map[string]any{
+			"feature":             map[string]any{"id": 950 + i, "name": name, "type": "STANDARD"},
+			"enabled":             true,
+			"feature_state_value": nil,
+		})
+	}
+	docMap["feature_states"] = states
+	out, err := json.Marshal(docMap)
+	requireOK(t, err)
+	return out
+}
