@@ -70,8 +70,28 @@ type PolicyDeployment struct {
 	WhatIfSummaryJSON  json.RawMessage `json:"what_if_summary_json"`
 	Status             string          `json:"status"`
 	ApprovalMode       string          `json:"approval_mode"`
+	ReviewID           *int64          `json:"review_id,omitempty"`
+	ApprovedBy         string          `json:"approved_by"`
 	CreatedAt          time.Time       `json:"created_at"`
 	RolledBackAt       *time.Time      `json:"rolled_back_at"`
+}
+
+type PolicyReview struct {
+	ID                   int64           `json:"id"`
+	Prompt               string          `json:"prompt"`
+	Summary              string          `json:"summary"`
+	Rationale            string          `json:"rationale"`
+	OpsJSON              json.RawMessage `json:"ops_json"`
+	BaselineEnvRevision  string          `json:"baseline_env_revision"`
+	TraceFingerprint     string          `json:"trace_fingerprint"`
+	ReportJSON           json.RawMessage `json:"report_json"`
+	ReportHash           string          `json:"report_hash"`
+	Status               string          `json:"status"`
+	ReviewedBy           *string         `json:"reviewed_by,omitempty"`
+	SupersededByReviewID *int64          `json:"superseded_by_review_id,omitempty"`
+	DeploymentID         *int64          `json:"deployment_id,omitempty"`
+	CreatedAt            time.Time       `json:"created_at"`
+	DecidedAt            *time.Time      `json:"decided_at,omitempty"`
 }
 
 const recordColumns = "record_id, kind, owner_name, tier, env, title, amount, transferred_amount, status"
@@ -80,7 +100,9 @@ const callColumns = `id, run_id, step_index, tool_name, arguments_json, resolved
 	block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json, experiment_variant,
 	dependency_kind, depends_on_step, created_at`
 const deploymentColumns = `id, prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
-	status, approval_mode, created_at, rolled_back_at`
+	status, approval_mode, review_id, approved_by, created_at, rolled_back_at`
+const reviewColumns = `id, prompt, summary, rationale, ops_json, baseline_env_revision, trace_fingerprint,
+	report_json, report_hash, status, reviewed_by, superseded_by_review_id, deployment_id, created_at, decided_at`
 
 func (s *Store) UpsertRecord(ctx context.Context, record OpsRecord) error {
 	return s.insertRecord(ctx, record, `DO UPDATE SET
@@ -227,7 +249,12 @@ func (s *Store) DeleteExperimentRuns(ctx context.Context) error {
 	return err
 }
 
+var ErrReviewNotPending = errors.New("policy review is not pending")
+
 func (s *Store) DeletePolicyDeployments(ctx context.Context) error {
+	if _, err := s.executor().Exec(ctx, "UPDATE policy_reviews SET deployment_id = NULL WHERE deployment_id IS NOT NULL"); err != nil {
+		return err
+	}
 	_, err := s.executor().Exec(ctx, "DELETE FROM policy_deployments")
 	return err
 }
@@ -240,11 +267,102 @@ func (s *Store) InsertPolicyDeployment(ctx context.Context, deployment PolicyDep
 	var id int64
 	err := s.executor().QueryRow(ctx, `
 		INSERT INTO policy_deployments (
-			prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json, status, approval_mode, rolled_back_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
+			status, approval_mode, review_id, approved_by, rolled_back_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		RETURNING id`, deployment.Prompt, deployment.Summary, deployment.Rationale, deployment.OpsJSON,
-		deployment.BeforeSnapshotJSON, deployment.WhatIfSummaryJSON, deployment.Status, approvalMode, deployment.RolledBackAt).Scan(&id)
+		deployment.BeforeSnapshotJSON, deployment.WhatIfSummaryJSON, deployment.Status, approvalMode,
+		deployment.ReviewID, deployment.ApprovedBy, deployment.RolledBackAt).Scan(&id)
 	return id, err
+}
+
+func (s *Store) InsertPolicyReview(ctx context.Context, review PolicyReview) (int64, error) {
+	status := review.Status
+	if status == "" {
+		status = "pending"
+	}
+	var id int64
+	err := s.executor().QueryRow(ctx, `
+		INSERT INTO policy_reviews (
+			prompt, summary, rationale, ops_json, baseline_env_revision, trace_fingerprint,
+			report_json, report_hash, status, reviewed_by, superseded_by_review_id, deployment_id, decided_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		RETURNING id`,
+		review.Prompt, review.Summary, review.Rationale, review.OpsJSON, review.BaselineEnvRevision,
+		review.TraceFingerprint, review.ReportJSON, review.ReportHash, status, review.ReviewedBy,
+		review.SupersededByReviewID, review.DeploymentID, review.DecidedAt).Scan(&id)
+	return id, err
+}
+
+func (s *Store) GetPolicyReview(ctx context.Context, id int64) (PolicyReview, error) {
+	return queryOne[PolicyReview](ctx, s, "SELECT "+reviewColumns+" FROM policy_reviews WHERE id = $1", id)
+}
+
+func (s *Store) ListPolicyReviews(ctx context.Context) ([]PolicyReview, error) {
+	reviews, err := queryMany[PolicyReview](ctx, s, "SELECT "+reviewColumns+" FROM policy_reviews ORDER BY created_at DESC, id DESC")
+	if err == nil && reviews == nil {
+		reviews = []PolicyReview{}
+	}
+	return reviews, err
+}
+
+func (s *Store) MarkPolicyReviewApproved(ctx context.Context, reviewID, deploymentID int64, reviewedBy string) error {
+	var reviewer *string
+	if reviewedBy != "" {
+		reviewer = &reviewedBy
+	}
+	result, err := s.executor().Exec(ctx, `
+		UPDATE policy_reviews
+		SET status = 'approved', deployment_id = $2, reviewed_by = $3, decided_at = NOW()
+		WHERE id = $1 AND status = 'pending'`, reviewID, deploymentID, reviewer)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return s.reviewTransitionError(ctx, reviewID)
+	}
+	return nil
+}
+
+func (s *Store) MarkPolicyReviewSuperseded(ctx context.Context, reviewID, replacementReviewID int64) error {
+	result, err := s.executor().Exec(ctx, `
+		UPDATE policy_reviews
+		SET status = 'superseded', superseded_by_review_id = $2, decided_at = NOW()
+		WHERE id = $1 AND status = 'pending'`, reviewID, replacementReviewID)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return s.reviewTransitionError(ctx, reviewID)
+	}
+	return nil
+}
+
+func (s *Store) reviewTransitionError(ctx context.Context, reviewID int64) error {
+	var status string
+	err := s.executor().QueryRow(ctx, "SELECT status FROM policy_reviews WHERE id = $1", reviewID).Scan(&status)
+	if err != nil {
+		return err
+	}
+	return ErrReviewNotPending
+}
+
+func (s *Store) DeletePolicyReviews(ctx context.Context) error {
+	if _, err := s.executor().Exec(ctx, "UPDATE policy_deployments SET review_id = NULL WHERE review_id IS NOT NULL"); err != nil {
+		return err
+	}
+	if _, err := s.executor().Exec(ctx, "UPDATE policy_reviews SET superseded_by_review_id = NULL WHERE superseded_by_review_id IS NOT NULL"); err != nil {
+		return err
+	}
+	_, err := s.executor().Exec(ctx, "DELETE FROM policy_reviews")
+	return err
+}
+
+// WithTx executes fn inside a database transaction.
+func (s *Store) WithTx(ctx context.Context, fn func(*Store) error) error {
+	return pgx.BeginFunc(ctx, s.executor(), func(tx pgx.Tx) error {
+		return fn(&Store{pool: s.pool, tx: tx})
+	})
 }
 
 func (s *Store) ListPolicyDeployments(ctx context.Context) ([]PolicyDeployment, error) {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -319,7 +320,9 @@ func TestDualApprovalAPI(t *testing.T) {
 		var resp draftResponse
 		request(t, handler, "POST", "/api/assistant/draft", `{"prompt":"Cap standard transfers at $50"}`, 200, &resp)
 		if resp.AutoApplied || resp.Deployment != nil || resp.ApplyResult != nil ||
-			resp.AutoApprove.FlagEnabled || !resp.AutoApprove.Eligible || resp.AutoApprove.Mode != "human_required" {
+			resp.AutoApprove.FlagEnabled || !resp.AutoApprove.Eligible || resp.AutoApprove.Mode != "human_required" ||
+			resp.Review == nil || resp.Review.Status != "pending" || resp.Review.ReportHash == "" ||
+			resp.Review.BaselineEnvRevision == "" || resp.Review.TraceFingerprint == "" {
 			t.Fatalf("unexpected draft response with flag OFF: %+v", resp)
 		}
 		deployments, err := store.ListPolicyDeployments(t.Context())
@@ -336,15 +339,19 @@ func TestDualApprovalAPI(t *testing.T) {
 
 		var resp draftResponse
 		request(t, handler, "POST", "/api/assistant/draft", `{"prompt":"Cap standard transfers at $50"}`, 200, &resp)
-		if !resp.AutoApplied || resp.Deployment == nil || resp.ApplyResult == nil ||
+		if !resp.AutoApplied || resp.Deployment == nil || resp.ApplyResult == nil || resp.Review == nil ||
 			!resp.AutoApprove.FlagEnabled || !resp.AutoApprove.Eligible || resp.AutoApprove.Mode != "autonomous_guard" ||
-			resp.Deployment.ApprovalMode != "autonomous_guard" || resp.Deployment.Status != "applied" || !resp.ApplyResult.Synced {
+			resp.Deployment.ApprovalMode != "autonomous_guard" || resp.Deployment.Status != "applied" || !resp.ApplyResult.Synced ||
+			resp.Deployment.ReviewID == nil || *resp.Deployment.ReviewID != resp.Review.ID || resp.Deployment.ApprovedBy != "policy_auto_approve" ||
+			resp.Review.Status != "approved" || resp.Review.ReviewedBy == nil || *resp.Review.ReviewedBy != "policy_auto_approve" ||
+			resp.Review.DeploymentID == nil || *resp.Review.DeploymentID != resp.Deployment.ID {
 			t.Fatalf("unexpected auto-apply draft response: %+v", resp)
 		}
 		id := resp.Deployment.ID
 		stored, err := store.GetPolicyDeployment(t.Context(), id)
 		requireOK(t, err)
-		if stored.ApprovalMode != "autonomous_guard" || stored.Status != "applied" {
+		if stored.ApprovalMode != "autonomous_guard" || stored.Status != "applied" ||
+			stored.ReviewID == nil || *stored.ReviewID != resp.Review.ID || stored.ApprovedBy != "policy_auto_approve" {
 			t.Fatalf("stored deployment mismatch: %+v", stored)
 		}
 		assertEvent(t, events, "policy_applied", id)
@@ -395,6 +402,7 @@ func TestConsoleMissingKeys(t *testing.T) {
 	for _, tc := range []struct{ path, body, setting string }{
 		{"/api/assistant/draft", `{"prompt":"Cap transfers"}`, "COPILOT_LLM_API_KEY"},
 		{"/api/policies/apply", `{"ops":` + killOps + `}`, "FLAGSMITH_ORG_API_KEY"},
+		{"/api/reviews/1/approve", `{"reviewed_by":"alice@ops"}`, "FLAGSMITH_ORG_API_KEY"},
 		{"/api/policies/1/revert", "", "FLAGSMITH_ORG_API_KEY"},
 		{"/api/demo/reset", `{"reset_flagsmith":true}`, "FLAGSMITH_ORG_API_KEY"},
 		{"/api/demo/run-batch", "", "SUPPORT_LLM_API_KEY"},
@@ -1242,5 +1250,255 @@ func TestExperimentPromoteAndRevert(t *testing.T) {
 	request(t, handler, "GET", "/api/deployments", "", 200, &deployments)
 	if len(deployments) != 1 || deployments[0].Status != "rolled_back" {
 		t.Fatalf("revert should update only the promotion deployment: %+v", deployments)
+	}
+}
+
+func TestPolicyReviewsAndDriftSafety(t *testing.T) {
+	store := isolatedStore(t)
+	_, err := seed.SeedAll(t.Context(), store)
+	requireOK(t, err)
+	edgeURL, setAutoApprove, writeCount := newStatefulMockFlagsmith(t)
+	edge := flagsmith.NewEdgeClient(edgeURL, "fixture-server")
+	broker := NewSSEBroker()
+	defer broker.Close()
+
+	var syncs atomic.Int32
+	server := &Server{
+		Store:      store,
+		Edge:       edge,
+		Management: flagsmith.NewManagementClient(edgeURL, "fixture-org", edge),
+		Broker:     broker,
+		Gateway:    http.NotFoundHandler(),
+		Poller:     syncFunc(func(context.Context) error { syncs.Add(1); return nil }),
+	}
+	handler := server.Handler()
+
+	// 1. Create reviews via POST /api/dry-run and POST /api/reviews.
+	var dryRunResp struct {
+		flagsmith.DryRunReport
+		Review *db.PolicyReview `json:"review"`
+	}
+	request(t, handler, "POST", "/api/dry-run", `{"prompt":"Dry-run cap","summary":"Cap $50","ops":`+capOps+`}`, 200, &dryRunResp)
+	if dryRunResp.Review == nil || dryRunResp.Review.Status != "pending" ||
+		len(dryRunResp.Review.ReportHash) != 64 || len(dryRunResp.Review.BaselineEnvRevision) != 64 ||
+		len(dryRunResp.Review.TraceFingerprint) != 64 || dryRunResp.BlockedCount != 2 {
+		t.Fatalf("unexpected dry-run review response: %+v", dryRunResp)
+	}
+
+	var createResp struct {
+		Review db.PolicyReview        `json:"review"`
+		DryRun flagsmith.DryRunReport `json:"dry_run"`
+	}
+	request(t, handler, "POST", "/api/reviews",
+		`{"prompt":"Cap standard transfers","summary":"Standard $50 cap","rationale":"Prevent large standard transfers","ops":`+capOps+`}`,
+		200, &createResp)
+	rev1 := createResp.Review
+	if rev1.Status != "pending" || rev1.ReportHash != dryRunResp.Review.ReportHash ||
+		rev1.BaselineEnvRevision != dryRunResp.Review.BaselineEnvRevision ||
+		rev1.TraceFingerprint != dryRunResp.Review.TraceFingerprint {
+		t.Fatalf("unexpected created review: %+v", rev1)
+	}
+
+	// GET /api/reviews (newest-first) and GET /api/reviews/{id}
+	var listed []db.PolicyReview
+	request(t, handler, "GET", "/api/reviews", "", 200, &listed)
+	if len(listed) != 2 || listed[0].ID != rev1.ID || listed[1].ID != dryRunResp.Review.ID {
+		t.Fatalf("unexpected reviews list order: %+v", listed)
+	}
+	var fetched db.PolicyReview
+	request(t, handler, "GET", fmt.Sprintf("/api/reviews/%d", rev1.ID), "", 200, &fetched)
+	if fetched.ID != rev1.ID || fetched.ReportHash != rev1.ReportHash {
+		t.Fatalf("fetched review mismatch: %+v", fetched)
+	}
+	request(t, handler, "GET", "/api/reviews/0", "", 400, nil)
+	request(t, handler, "GET", "/api/reviews/999999", "", 404, nil)
+
+	// 2. Mid-review Flagsmith drift -> 409 REVIEW_DRIFTED, no Flagsmith writes, old review superseded.
+	setAutoApprove(true)
+	writesBefore := writeCount()
+	var flagDrift reviewDriftResponse
+	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", rev1.ID), `{"reviewed_by":"naman@ops"}`, 409, &flagDrift)
+	if flagDrift.Code != "REVIEW_DRIFTED" || flagDrift.SupersededReviewID == nil || *flagDrift.SupersededReviewID != rev1.ID ||
+		flagDrift.FreshReview == nil || flagDrift.FreshReview.Status != "pending" ||
+		flagDrift.FreshReview.BaselineEnvRevision == rev1.BaselineEnvRevision ||
+		flagDrift.FreshReview.ReportHash == rev1.ReportHash ||
+		flagDrift.DryRun == nil || flagDrift.DryRun.BlockedCount != 2 {
+		t.Fatalf("unexpected Flagsmith drift response: %+v", flagDrift)
+	}
+	if writeCount() != writesBefore {
+		t.Fatalf("expected 0 Flagsmith writes on Flagsmith drift, got %d", writeCount()-writesBefore)
+	}
+	var oldAfterFlagDrift db.PolicyReview
+	request(t, handler, "GET", fmt.Sprintf("/api/reviews/%d", rev1.ID), "", 200, &oldAfterFlagDrift)
+	if oldAfterFlagDrift.Status != "superseded" || oldAfterFlagDrift.SupersededByReviewID == nil ||
+		*oldAfterFlagDrift.SupersededByReviewID != flagDrift.FreshReview.ID {
+		t.Fatalf("old review was not superseded properly: %+v", oldAfterFlagDrift)
+	}
+	// Approving a superseded review must return 409 Conflict without creating another review.
+	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", rev1.ID), `{"reviewed_by":"naman@ops"}`, 409, nil)
+
+	// 3. Mid-review trace drift -> insert a new live tool call while freshReview is open -> 409 REVIEW_DRIFTED.
+	fresh1 := *flagDrift.FreshReview
+	requireOK(t, store.UpsertAgentRun(t.Context(), db.AgentRun{
+		RunID: "live-drift-1", Source: "live", AgentID: "finance-bot", Env: "prod",
+		RecordID: "REC-2002", Tier: "standard", TaskID: "task-drift-1", RequestMessage: "Transfer $400", Status: "completed",
+	}))
+	_, err = store.InsertToolCall(t.Context(), db.ToolCall{
+		RunID: "live-drift-1", StepIndex: 1, ToolName: "transfer_funds", Decision: "ALLOWED",
+		ArgumentsJSON:      json.RawMessage(`{"record_id":"REC-2002","amount":400}`),
+		ResolvedTraitsJSON: json.RawMessage(`{"agent_id":"finance-bot","env":"prod","account_tier":"standard","amount":400}`),
+		ResponseJSON:       json.RawMessage(`{}`), DependencyKind: "independent",
+	})
+	requireOK(t, err)
+
+	writesBefore = writeCount()
+	var traceDrift reviewDriftResponse
+	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", fresh1.ID), `{"reviewed_by":"naman@ops"}`, 409, &traceDrift)
+	if traceDrift.Code != "REVIEW_DRIFTED" || traceDrift.SupersededReviewID == nil || *traceDrift.SupersededReviewID != fresh1.ID ||
+		traceDrift.FreshReview == nil || traceDrift.FreshReview.Status != "pending" ||
+		traceDrift.FreshReview.BaselineEnvRevision != fresh1.BaselineEnvRevision ||
+		traceDrift.FreshReview.TraceFingerprint == fresh1.TraceFingerprint ||
+		traceDrift.FreshReview.ReportHash == fresh1.ReportHash ||
+		traceDrift.DryRun == nil || traceDrift.DryRun.BlockedCount != 3 {
+		t.Fatalf("unexpected trace drift response: %+v", traceDrift)
+	}
+	if writeCount() != writesBefore {
+		t.Fatalf("expected 0 Flagsmith writes on trace drift, got %d", writeCount()-writesBefore)
+	}
+
+	// 4. Approve the fresh review cleanly with reviewed_by: "naman@ops".
+	fresh2 := *traceDrift.FreshReview
+	events, unsubscribe := broker.Subscribe()
+	defer unsubscribe()
+	var approvedResp struct {
+		Review      db.PolicyReview        `json:"review"`
+		Deployment  db.PolicyDeployment    `json:"deployment"`
+		ApplyResult flagsmith.ApplyResult  `json:"apply_result"`
+		DryRun      flagsmith.DryRunReport `json:"dry_run"`
+	}
+	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", fresh2.ID), `{"reviewed_by":"naman@ops"}`, 200, &approvedResp)
+	if approvedResp.Review.Status != "approved" || approvedResp.Review.ReviewedBy == nil || *approvedResp.Review.ReviewedBy != "naman@ops" ||
+		approvedResp.Review.DeploymentID == nil || *approvedResp.Review.DeploymentID != approvedResp.Deployment.ID ||
+		approvedResp.Deployment.ReviewID == nil || *approvedResp.Deployment.ReviewID != fresh2.ID ||
+		approvedResp.Deployment.ApprovedBy != "naman@ops" || !approvedResp.ApplyResult.Synced ||
+		approvedResp.DryRun.BlockedCount != 3 {
+		t.Fatalf("unexpected approve response: %+v", approvedResp)
+	}
+	assertEvent(t, events, "policy_applied", approvedResp.Deployment.ID)
+
+	// Re-approving an already-approved review returns 409 Conflict.
+	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", fresh2.ID), `{"reviewed_by":"other@ops"}`, 409, nil)
+
+	// 5. Verify X-Operator-Id header fallback and POST /api/policies/apply with review_id / expected_report_hash.
+	var reviewForApply struct {
+		Review db.PolicyReview `json:"review"`
+	}
+	request(t, handler, "POST", "/api/reviews",
+		`{"prompt":"Toggle kill switch","summary":"Pause transfers","rationale":"Test header operator","ops":`+killOps+`}`,
+		200, &reviewForApply)
+
+	// Drift check via POST /api/policies/apply with wrong expected_report_hash.
+	request(t, handler, "POST", "/api/policies/apply",
+		fmt.Sprintf(`{"review_id":%d,"expected_report_hash":"stale-hash","ops":%s}`, reviewForApply.Review.ID, killOps),
+		409, nil)
+
+	// Approve via POST /api/policies/apply with review_id + X-Operator-Id header.
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/policies/apply",
+		strings.NewReader(fmt.Sprintf(`{"review_id":%d,"expected_report_hash":%q,"ops":%s}`,
+			reviewForApply.Review.ID, reviewForApply.Review.ReportHash, killOps)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Operator-Id", "alice@ops")
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("POST /api/policies/apply with review_id returned %d: %s", res.Code, res.Body)
+	}
+	var applyWithReview struct {
+		Review     db.PolicyReview     `json:"review"`
+		Deployment db.PolicyDeployment `json:"deployment"`
+	}
+	requireOK(t, json.Unmarshal(res.Body.Bytes(), &applyWithReview))
+	if applyWithReview.Review.Status != "approved" || applyWithReview.Review.ReviewedBy == nil ||
+		*applyWithReview.Review.ReviewedBy != "alice@ops" ||
+		applyWithReview.Deployment.ReviewID == nil || *applyWithReview.Deployment.ReviewID != reviewForApply.Review.ID ||
+		applyWithReview.Deployment.ApprovedBy != "alice@ops" {
+		t.Fatalf("unexpected apply-with-review response: %+v", applyWithReview)
+	}
+
+	// 6. Pre-publish concurrency drift (ErrBaselineDrifted) right before ApplyOpsWithBaselineCheck writes.
+	// Revert kill switch first so the new review proposes disabling it again.
+	request(t, handler, "POST", fmt.Sprintf("/api/policies/%d/revert", applyWithReview.Deployment.ID), "", 200, nil)
+	var raceReviewResp struct {
+		Review db.PolicyReview `json:"review"`
+	}
+	request(t, handler, "POST", "/api/reviews",
+		`{"prompt":"Race check","summary":"Kill switch","rationale":"Test pre-publish drift","ops":`+killOps+`}`,
+		200, &raceReviewResp)
+
+	// Intercept Edge GET /environment-document/ so the 1st fetch inside approveReview sees
+	// the unmutated doc, then flips auto_approve out-of-band before the 2nd fetch inside ApplyOpsWithBaselineCheck!
+	var edgeReads atomic.Int32
+	raceProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/environment-document/" {
+			if edgeReads.Add(1) == 2 {
+				setAutoApprove(false)
+			}
+		}
+		target, err := url.Parse(edgeURL + r.URL.RequestURI())
+		if err != nil {
+			w.WriteHeader(500)
+			return
+		}
+		proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), r.Body)
+		if err != nil {
+			w.WriteHeader(500)
+			return
+		}
+		proxyReq.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(proxyReq)
+		if err != nil {
+			w.WriteHeader(502)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vs := range resp.Header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer raceProxy.Close()
+
+	raceEdge := flagsmith.NewEdgeClient(raceProxy.URL, "fixture-server")
+	raceServer := &Server{
+		Store:      store,
+		Edge:       raceEdge,
+		Management: flagsmith.NewManagementClient(edgeURL, "fixture-org", raceEdge),
+		Broker:     broker,
+		Gateway:    http.NotFoundHandler(),
+	}
+	writesBefore = writeCount()
+	var raceDriftResp reviewDriftResponse
+	request(t, raceServer.Handler(), "POST", fmt.Sprintf("/api/reviews/%d/approve", raceReviewResp.Review.ID), "", 409, &raceDriftResp)
+	if raceDriftResp.Code != "REVIEW_DRIFTED" || raceDriftResp.SupersededReviewID == nil ||
+		*raceDriftResp.SupersededReviewID != raceReviewResp.Review.ID ||
+		raceDriftResp.FreshReview == nil || raceDriftResp.FreshReview.Status != "pending" {
+		t.Fatalf("expected REVIEW_DRIFTED on pre-publish ErrBaselineDrifted, got %+v", raceDriftResp)
+	}
+	if writeCount() != writesBefore {
+		t.Fatalf("expected 0 Flagsmith writes on pre-publish ErrBaselineDrifted, got %d", writeCount()-writesBefore)
+	}
+
+	// 7. POST /api/demo/reset cleanly clears policy_reviews + policy_deployments with linked FKs.
+	request(t, handler, "POST", "/api/demo/reset", "", 200, nil)
+	var remainingReviews []db.PolicyReview
+	request(t, handler, "GET", "/api/reviews", "", 200, &remainingReviews)
+	var remainingDeployments []db.PolicyDeployment
+	request(t, handler, "GET", "/api/deployments", "", 200, &remainingDeployments)
+	if len(remainingReviews) != 0 || len(remainingDeployments) != 0 {
+		t.Fatalf("expected demo reset to clear reviews and deployments, got %d reviews, %d deployments",
+			len(remainingReviews), len(remainingDeployments))
 	}
 }

@@ -1,0 +1,384 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Namanjs/breaker/internal/db"
+	"github.com/Namanjs/breaker/internal/flagsmith"
+	"github.com/jackc/pgx/v5"
+)
+
+const (
+	reviewDriftedCode    = "REVIEW_DRIFTED"
+	reviewDriftedMessage = "Policy state or replay impact changed since review; review and approve the updated preview"
+)
+
+type reviewDriftResponse struct {
+	Error              string                  `json:"error"`
+	Code               string                  `json:"code"`
+	SupersededReviewID *int64                  `json:"superseded_review_id,omitempty"`
+	FreshReview        *db.PolicyReview        `json:"fresh_review"`
+	DryRun             *flagsmith.DryRunReport `json:"dry_run"`
+}
+
+func operatorID(r *http.Request, explicit string) string {
+	if v := strings.TrimSpace(explicit); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(r.Header.Get("X-Operator-Id")); v != "" {
+		return v
+	}
+	return "operator"
+}
+
+func (s *Server) listReviews(w http.ResponseWriter, r *http.Request) {
+	if s.Store == nil {
+		fail(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	reviews, err := s.Store.ListPolicyReviews(r.Context())
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "reviews unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, reviews)
+}
+
+func (s *Server) getReview(w http.ResponseWriter, r *http.Request) {
+	if s.Store == nil {
+		fail(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id < 1 {
+		fail(w, http.StatusBadRequest, "review id must be a positive integer")
+		return
+	}
+	review, err := s.Store.GetPolicyReview(r.Context(), id)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		fail(w, http.StatusNotFound, "review not found")
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "review unavailable")
+	default:
+		writeJSON(w, http.StatusOK, review)
+	}
+}
+
+func (s *Server) createReview(w http.ResponseWriter, r *http.Request) {
+	if s.Store == nil {
+		fail(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	var input struct {
+		Prompt    string               `json:"prompt"`
+		Summary   string               `json:"summary"`
+		Rationale string               `json:"rationale"`
+		Ops       []flagsmith.PolicyOp `json:"ops"`
+	}
+	if !readJSON(w, r, &input, false) {
+		return
+	}
+	_, doc, runs, report := s.simulateWithInputs(w, r.Context(), input.Ops)
+	if report == nil {
+		return
+	}
+	review, err := buildAndPersistReview(r.Context(), s.Store, input.Prompt, input.Summary, input.Rationale, input.Ops, doc, runs, report)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "could not persist policy review")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"review":  review,
+		"dry_run": report,
+	})
+}
+
+func (s *Server) approveReview(w http.ResponseWriter, r *http.Request) {
+	if !s.requireManagement(w) {
+		return
+	}
+	if s.Store == nil {
+		fail(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id < 1 {
+		fail(w, http.StatusBadRequest, "review id must be a positive integer")
+		return
+	}
+	var input struct {
+		ReviewedBy string `json:"reviewed_by"`
+	}
+	if !readJSON(w, r, &input, true) {
+		return
+	}
+	reviewedBy := operatorID(r, input.ReviewedBy)
+
+	s.mutations.Lock()
+	defer s.mutations.Unlock()
+
+	review, err := s.Store.GetPolicyReview(r.Context(), id)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		fail(w, http.StatusNotFound, "review not found")
+		return
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "review unavailable")
+		return
+	case review.Status != "pending":
+		fail(w, http.StatusConflict, fmt.Sprintf("review %d is already %s", review.ID, review.Status))
+		return
+	}
+
+	var ops []flagsmith.PolicyOp
+	if err := json.Unmarshal(review.OpsJSON, &ops); err != nil {
+		fail(w, http.StatusInternalServerError, "cannot decode review operations")
+		return
+	}
+	proposal := flagsmith.PolicyProposal{
+		Summary:   review.Summary,
+		Rationale: review.Rationale,
+		Ops:       ops,
+	}
+
+	raw, doc, runs := s.replayInputs(w, r.Context())
+	if doc == nil {
+		return
+	}
+	freshReport := simulateInputs(w, r.Context(), raw, doc, runs, ops)
+	if freshReport == nil {
+		return
+	}
+	freshBaseline := flagsmith.BaselineRevisionHash(doc)
+	freshTraceFP := flagsmith.TraceFingerprint(runs)
+	freshReportHash, err := flagsmith.ReviewReportHash(freshBaseline, freshTraceFP, ops, freshReport)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "cannot hash dry-run report")
+		return
+	}
+	if freshBaseline != review.BaselineEnvRevision || freshTraceFP != review.TraceFingerprint || freshReportHash != review.ReportHash {
+		s.supersedeAndRespondDrift(w, r.Context(), &review, review.Prompt, review.Summary, review.Rationale, ops, doc, runs, freshReport)
+		return
+	}
+
+	deployment, result, approvedReview, drifted, ok := s.applyAndPersistReviewed(
+		w, r, review.Prompt, proposal, freshReport, "human_approved", freshBaseline, &review.ID, reviewedBy,
+	)
+	if drifted {
+		raw2, doc2, runs2 := s.replayInputs(w, r.Context())
+		if doc2 == nil {
+			return
+		}
+		freshReport2 := simulateInputs(w, r.Context(), raw2, doc2, runs2, ops)
+		if freshReport2 == nil {
+			return
+		}
+		s.supersedeAndRespondDrift(w, r.Context(), &review, review.Prompt, review.Summary, review.Rationale, ops, doc2, runs2, freshReport2)
+		return
+	}
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"review":       approvedReview,
+		"deployment":   deployment,
+		"apply_result": result,
+		"dry_run":      freshReport,
+	})
+}
+
+func buildReviewRecord(
+	prompt, summary, rationale string,
+	ops []flagsmith.PolicyOp,
+	doc *flagsmith.EnvironmentDocument,
+	runs []db.RunWithCalls,
+	report *flagsmith.DryRunReport,
+) (db.PolicyReview, error) {
+	opsJSON, err := json.Marshal(ops)
+	if err != nil {
+		return db.PolicyReview{}, err
+	}
+	reportJSON, err := json.Marshal(report)
+	if err != nil {
+		return db.PolicyReview{}, err
+	}
+	baselineRev := flagsmith.BaselineRevisionHash(doc)
+	traceFP := flagsmith.TraceFingerprint(runs)
+	reportHash, err := flagsmith.ReviewReportHash(baselineRev, traceFP, ops, report)
+	if err != nil {
+		return db.PolicyReview{}, err
+	}
+	return db.PolicyReview{
+		Prompt:              prompt,
+		Summary:             summary,
+		Rationale:           rationale,
+		OpsJSON:             opsJSON,
+		BaselineEnvRevision: baselineRev,
+		TraceFingerprint:    traceFP,
+		ReportJSON:          reportJSON,
+		ReportHash:          reportHash,
+		Status:              "pending",
+	}, nil
+}
+
+func buildAndPersistReview(
+	ctx context.Context,
+	store *db.Store,
+	prompt, summary, rationale string,
+	ops []flagsmith.PolicyOp,
+	doc *flagsmith.EnvironmentDocument,
+	runs []db.RunWithCalls,
+	report *flagsmith.DryRunReport,
+) (*db.PolicyReview, error) {
+	rec, err := buildReviewRecord(prompt, summary, rationale, ops, doc, runs, report)
+	if err != nil {
+		return nil, err
+	}
+	id, err := store.InsertPolicyReview(ctx, rec)
+	if err != nil {
+		return nil, err
+	}
+	created, err := store.GetPolicyReview(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &created, nil
+}
+
+func (s *Server) supersedeAndRespondDrift(
+	w http.ResponseWriter,
+	ctx context.Context,
+	oldReview *db.PolicyReview,
+	prompt, summary, rationale string,
+	ops []flagsmith.PolicyOp,
+	doc *flagsmith.EnvironmentDocument,
+	runs []db.RunWithCalls,
+	freshReport *flagsmith.DryRunReport,
+) {
+	freshRec, err := buildReviewRecord(prompt, summary, rationale, ops, doc, runs, freshReport)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "cannot build updated policy review")
+		return
+	}
+	var freshReview db.PolicyReview
+	err = s.Store.WithTx(ctx, func(tx *db.Store) error {
+		freshID, err := tx.InsertPolicyReview(ctx, freshRec)
+		if err != nil {
+			return err
+		}
+		if oldReview != nil {
+			if err := tx.MarkPolicyReviewSuperseded(ctx, oldReview.ID, freshID); err != nil {
+				return err
+			}
+		}
+		freshReview, err = tx.GetPolicyReview(ctx, freshID)
+		return err
+	})
+	if err != nil {
+		if errors.Is(err, db.ErrReviewNotPending) {
+			fail(w, http.StatusConflict, "review is no longer pending")
+			return
+		}
+		fail(w, http.StatusInternalServerError, "could not persist replacement policy review")
+		return
+	}
+	resp := reviewDriftResponse{
+		Error:       reviewDriftedMessage,
+		Code:        reviewDriftedCode,
+		FreshReview: &freshReview,
+		DryRun:      freshReport,
+	}
+	if oldReview != nil {
+		id := oldReview.ID
+		resp.SupersededReviewID = &id
+	}
+	writeJSON(w, http.StatusConflict, resp)
+}
+
+func (s *Server) applyAndPersistReviewed(
+	w http.ResponseWriter, r *http.Request, prompt string,
+	proposal flagsmith.PolicyProposal, report *flagsmith.DryRunReport, approvalMode string,
+	expectedBaselineRev string, reviewID *int64, approvedBy string,
+) (*db.PolicyDeployment, *flagsmith.ApplyResult, *db.PolicyReview, bool, bool) {
+	experimentChange := touchesExperiment(proposal.Ops)
+	if experimentChange && s.experimentIsRunning(w) {
+		return nil, nil, nil, false, false
+	}
+	opsJSON, err := json.Marshal(proposal.Ops)
+	if err != nil {
+		fail(w, http.StatusBadRequest, "cannot encode policy operations")
+		return nil, nil, nil, false, false
+	}
+	reportJSON, err := json.Marshal(report)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "cannot encode dry-run report")
+		return nil, nil, nil, false, false
+	}
+	if r.Context().Err() != nil {
+		return nil, nil, nil, false, false
+	}
+	// Finish tracking the write even if the browser disconnects.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
+	defer cancel()
+	result, err := s.Management.ApplyOpsWithBaselineCheck(ctx, proposal.Ops, expectedBaselineRev)
+	if err != nil {
+		if errors.Is(err, flagsmith.ErrBaselineDrifted) {
+			return nil, nil, nil, true, false
+		}
+		if result != nil {
+			s.undoApply(w, r, result.BeforeOps, http.StatusBadGateway, "Flagsmith apply failed")
+		} else {
+			fail(w, http.StatusBadGateway, "Flagsmith apply failed")
+		}
+		return nil, nil, nil, false, false
+	}
+	before, err := json.Marshal(result.BeforeOps)
+	if err != nil {
+		s.undoApply(w, r, result.BeforeOps, http.StatusInternalServerError, "cannot encode policy snapshot")
+		return nil, nil, nil, false, false
+	}
+	deploymentInput := db.PolicyDeployment{
+		Prompt: prompt, Summary: proposal.Summary, Rationale: proposal.Rationale,
+		OpsJSON: opsJSON, BeforeSnapshotJSON: before, WhatIfSummaryJSON: reportJSON,
+		Status: "applied", ApprovalMode: approvalMode, ReviewID: reviewID, ApprovedBy: approvedBy,
+	}
+	var deployment db.PolicyDeployment
+	var approvedReview *db.PolicyReview
+	var id int64
+	err = s.Store.WithTx(ctx, func(tx *db.Store) error {
+		var err error
+		id, err = tx.InsertPolicyDeployment(ctx, deploymentInput)
+		if err != nil {
+			return err
+		}
+		if reviewID != nil {
+			if err := tx.MarkPolicyReviewApproved(ctx, *reviewID, id, approvedBy); err != nil {
+				return err
+			}
+			rev, err := tx.GetPolicyReview(ctx, *reviewID)
+			if err != nil {
+				return err
+			}
+			approvedReview = &rev
+		}
+		deployment, err = tx.GetPolicyDeployment(ctx, id)
+		return err
+	})
+	if err != nil {
+		s.undoApply(w, r, result.BeforeOps, http.StatusInternalServerError, "could not record deployment")
+		return nil, nil, nil, false, false
+	}
+	s.syncAndPublish(ctx, "policy_applied", id, result)
+	if experimentChange {
+		s.publishExperimentUpdate(id)
+	}
+	return &deployment, result, approvedReview, false, true
+}

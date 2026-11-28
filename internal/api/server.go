@@ -50,6 +50,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/records", s.records)
 	mux.HandleFunc("GET /api/orders", s.records)
 	mux.HandleFunc("GET /api/deployments", s.deployments)
+	mux.HandleFunc("GET /api/reviews", s.listReviews)
+	mux.HandleFunc("POST /api/reviews", s.createReview)
+	mux.HandleFunc("GET /api/reviews/{id}", s.getReview)
+	mux.HandleFunc("POST /api/reviews/{id}/approve", s.approveReview)
 	mux.HandleFunc("POST /api/assistant/draft", s.draft)
 	mux.HandleFunc("POST /api/dry-run", s.dryRun)
 	mux.HandleFunc("POST /api/policies/apply", s.apply)
@@ -131,6 +135,7 @@ type draftResponse struct {
 	AutoApplied        bool                            `json:"auto_applied"`
 	Deployment         *db.PolicyDeployment            `json:"deployment,omitempty"`
 	ApplyResult        *flagsmith.ApplyResult          `json:"apply_result,omitempty"`
+	Review             *db.PolicyReview                `json:"review,omitempty"`
 }
 
 func (s *Server) draft(w http.ResponseWriter, r *http.Request) {
@@ -160,6 +165,21 @@ func (s *Server) draft(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		fail(w, http.StatusBadGateway, "unable to draft a valid policy")
 	default:
+		prompt := strings.TrimSpace(input.Prompt)
+		if prompt == "" && input.IncidentCallID != nil {
+			prompt = fmt.Sprintf("Auto-guard incident call #%d", *input.IncidentCallID)
+		}
+		var review *db.PolicyReview
+		if s.Store != nil {
+			review, err = buildAndPersistReview(
+				r.Context(), s.Store, prompt, result.Proposal.Summary, result.Proposal.Rationale,
+				result.Proposal.Ops, doc, runs, result.DryRun,
+			)
+			if err != nil {
+				fail(w, http.StatusInternalServerError, "could not persist policy review")
+				return
+			}
+		}
 		assessment := flagsmith.EvaluateAutoApproveGuard(doc, result.DryRun, result.Proposal.Ops, input.IncidentCallID)
 		resp := draftResponse{
 			Proposal:           result.Proposal,
@@ -167,29 +187,61 @@ func (s *Server) draft(w http.ResponseWriter, r *http.Request) {
 			EnvironmentSummary: result.EnvironmentSummary,
 			AutoApprove:        assessment,
 			AutoApplied:        false,
+			Review:             review,
 		}
 		if assessment.FlagEnabled && assessment.Eligible {
 			if s.Management == nil {
 				resp.AutoApprove.Mode = "human_required"
 				resp.AutoApprove.Reasons = append(resp.AutoApprove.Reasons, "FLAGSMITH_ORG_API_KEY is not configured; cannot auto-apply")
 			} else {
-				prompt := strings.TrimSpace(input.Prompt)
-				if prompt == "" && input.IncidentCallID != nil {
-					prompt = fmt.Sprintf("Auto-guard incident call #%d", *input.IncidentCallID)
+				var reviewID *int64
+				var expectedBaseline string
+				if review != nil {
+					reviewID = &review.ID
+					expectedBaseline = review.BaselineEnvRevision
 				}
-				s.mutations.Lock()
-				deployment, applyResult, ok := s.applyAndPersist(w, r, prompt, result.Proposal, result.DryRun, "autonomous_guard")
-				s.mutations.Unlock()
-				if !ok {
+				deployment, applyResult, approvedReview, drifted, ok := s.lockAndAutoApply(
+					w, r, prompt, result.Proposal, result.DryRun, expectedBaseline, reviewID, review,
+				)
+				if drifted || !ok {
 					return
 				}
 				resp.AutoApplied = true
 				resp.Deployment = deployment
 				resp.ApplyResult = applyResult
+				if approvedReview != nil {
+					resp.Review = approvedReview
+				}
 			}
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}
+}
+
+func (s *Server) lockAndAutoApply(
+	w http.ResponseWriter, r *http.Request, prompt string,
+	proposal flagsmith.PolicyProposal, dryRun *flagsmith.DryRunReport,
+	expectedBaseline string, reviewID *int64, review *db.PolicyReview,
+) (*db.PolicyDeployment, *flagsmith.ApplyResult, *db.PolicyReview, bool, bool) {
+	s.mutations.Lock()
+	defer s.mutations.Unlock()
+
+	deployment, applyResult, approvedReview, drifted, ok := s.applyAndPersistReviewed(
+		w, r, prompt, proposal, dryRun, "autonomous_guard", expectedBaseline, reviewID, flagsmith.AutoApproveFlag,
+	)
+	if drifted {
+		raw2, doc2, runs2 := s.replayInputs(w, r.Context())
+		if doc2 == nil {
+			return nil, nil, nil, true, false
+		}
+		freshReport := simulateInputs(w, r.Context(), raw2, doc2, runs2, proposal.Ops)
+		if freshReport == nil {
+			return nil, nil, nil, true, false
+		}
+		s.supersedeAndRespondDrift(w, r.Context(), review, prompt, proposal.Summary, proposal.Rationale, proposal.Ops, doc2, runs2, freshReport)
+		return nil, nil, nil, true, false
+	}
+	return deployment, applyResult, approvedReview, false, ok
 }
 
 func (s *Server) replayInputs(w http.ResponseWriter, ctx context.Context) ([]byte, *flagsmith.EnvironmentDocument, []db.RunWithCalls) {
@@ -207,11 +259,20 @@ func (s *Server) replayInputs(w http.ResponseWriter, ctx context.Context) ([]byt
 }
 
 func (s *Server) simulate(w http.ResponseWriter, ctx context.Context, ops []flagsmith.PolicyOp) *flagsmith.DryRunReport {
+	_, _, _, report := s.simulateWithInputs(w, ctx, ops)
+	return report
+}
+
+func (s *Server) simulateWithInputs(w http.ResponseWriter, ctx context.Context, ops []flagsmith.PolicyOp) ([]byte, *flagsmith.EnvironmentDocument, []db.RunWithCalls, *flagsmith.DryRunReport) {
 	raw, doc, runs := s.replayInputs(w, ctx)
 	if doc == nil {
-		return nil
+		return nil, nil, nil, nil
 	}
-	return simulateInputs(w, ctx, raw, doc, runs, ops)
+	report := simulateInputs(w, ctx, raw, doc, runs, ops)
+	if report == nil {
+		return nil, nil, nil, nil
+	}
+	return raw, doc, runs, report
 }
 
 func simulateInputs(w http.ResponseWriter, ctx context.Context, raw []byte, doc *flagsmith.EnvironmentDocument, runs []db.RunWithCalls, ops []flagsmith.PolicyOp) *flagsmith.DryRunReport {
@@ -231,15 +292,35 @@ func simulateInputs(w http.ResponseWriter, ctx context.Context, raw []byte, doc 
 	return report
 }
 
+type dryRunResponse struct {
+	*flagsmith.DryRunReport
+	Review *db.PolicyReview `json:"review,omitempty"`
+}
+
 func (s *Server) dryRun(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Ops []flagsmith.PolicyOp `json:"ops"`
+		Prompt    string               `json:"prompt"`
+		Summary   string               `json:"summary"`
+		Rationale string               `json:"rationale"`
+		Ops       []flagsmith.PolicyOp `json:"ops"`
 	}
-	if readJSON(w, r, &input, false) {
-		if report := s.simulate(w, r.Context(), input.Ops); report != nil {
-			writeJSON(w, http.StatusOK, report)
+	if !readJSON(w, r, &input, false) {
+		return
+	}
+	_, doc, runs, report := s.simulateWithInputs(w, r.Context(), input.Ops)
+	if report == nil {
+		return
+	}
+	var review *db.PolicyReview
+	if s.Store != nil {
+		var err error
+		review, err = buildAndPersistReview(r.Context(), s.Store, input.Prompt, input.Summary, input.Rationale, input.Ops, doc, runs, report)
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "could not persist policy review")
+			return
 		}
 	}
+	writeJSON(w, http.StatusOK, dryRunResponse{DryRunReport: report, Review: review})
 }
 
 func (s *Server) apply(w http.ResponseWriter, r *http.Request) {
@@ -247,84 +328,144 @@ func (s *Server) apply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Prompt string `json:"prompt"`
+		Prompt             string `json:"prompt"`
+		ReviewID           *int64 `json:"review_id,omitempty"`
+		ExpectedReportHash string `json:"expected_report_hash,omitempty"`
+		ReviewedBy         string `json:"reviewed_by,omitempty"`
 		flagsmith.PolicyProposal
 	}
 	if !readJSON(w, r, &input, false) {
 		return
 	}
+	reviewedBy := operatorID(r, input.ReviewedBy)
+	expectedHash := strings.TrimSpace(input.ExpectedReportHash)
+
 	s.mutations.Lock()
 	defer s.mutations.Unlock()
 
-	report := s.simulate(w, r.Context(), input.Ops)
+	if input.ReviewID == nil && expectedHash == "" {
+		report := s.simulate(w, r.Context(), input.Ops)
+		if report == nil {
+			return
+		}
+		deployment, result, _, _, ok := s.applyAndPersistReviewed(
+			w, r, input.Prompt, input.PolicyProposal, report, "human_approved", "", nil, reviewedBy,
+		)
+		if !ok {
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"deployment": *deployment, "apply_result": result, "dry_run": report})
+		return
+	}
+
+	if s.Store == nil {
+		fail(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+
+	var oldReview *db.PolicyReview
+	ops := input.Ops
+	prompt := input.Prompt
+	summary := input.Summary
+	rationale := input.Rationale
+
+	if input.ReviewID != nil {
+		rev, err := s.Store.GetPolicyReview(r.Context(), *input.ReviewID)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			fail(w, http.StatusNotFound, "review not found")
+			return
+		case err != nil:
+			fail(w, http.StatusInternalServerError, "review unavailable")
+			return
+		case rev.Status != "pending":
+			fail(w, http.StatusConflict, fmt.Sprintf("review %d is already %s", rev.ID, rev.Status))
+			return
+		}
+		if expectedHash != "" && expectedHash != rev.ReportHash {
+			fail(w, http.StatusConflict, "expected_report_hash does not match the specified review")
+			return
+		}
+		var reviewOps []flagsmith.PolicyOp
+		if err := json.Unmarshal(rev.OpsJSON, &reviewOps); err != nil {
+			fail(w, http.StatusInternalServerError, "cannot decode review operations")
+			return
+		}
+		if len(ops) == 0 {
+			ops = reviewOps
+		} else {
+			hInput, err1 := flagsmith.ReviewReportHash("", "", ops, &flagsmith.DryRunReport{})
+			hReview, err2 := flagsmith.ReviewReportHash("", "", reviewOps, &flagsmith.DryRunReport{})
+			if err1 != nil || err2 != nil || hInput != hReview {
+				fail(w, http.StatusConflict, "ops do not match the specified review")
+				return
+			}
+		}
+		if prompt == "" {
+			prompt = rev.Prompt
+		}
+		if summary == "" {
+			summary = rev.Summary
+		}
+		if rationale == "" {
+			rationale = rev.Rationale
+		}
+		oldReview = &rev
+	}
+
+	_, doc, runs, report := s.simulateWithInputs(w, r.Context(), ops)
 	if report == nil {
 		return
 	}
-	deployment, result, ok := s.applyAndPersist(w, r, input.Prompt, input.PolicyProposal, report, "human_approved")
+	freshBaseline := flagsmith.BaselineRevisionHash(doc)
+	freshTraceFP := flagsmith.TraceFingerprint(runs)
+	freshHash, err := flagsmith.ReviewReportHash(freshBaseline, freshTraceFP, ops, report)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "cannot hash dry-run report")
+		return
+	}
+	drifted := false
+	if oldReview != nil {
+		drifted = freshBaseline != oldReview.BaselineEnvRevision ||
+			freshTraceFP != oldReview.TraceFingerprint ||
+			freshHash != oldReview.ReportHash
+	} else if expectedHash != "" && freshHash != expectedHash {
+		drifted = true
+	}
+	if drifted {
+		s.supersedeAndRespondDrift(w, r.Context(), oldReview, prompt, summary, rationale, ops, doc, runs, report)
+		return
+	}
+
+	proposal := flagsmith.PolicyProposal{Summary: summary, Rationale: rationale, Ops: ops}
+	deployment, result, approvedReview, publishDrifted, ok := s.applyAndPersistReviewed(
+		w, r, prompt, proposal, report, "human_approved", freshBaseline, input.ReviewID, reviewedBy,
+	)
+	if publishDrifted {
+		_, doc2, runs2, report2 := s.simulateWithInputs(w, r.Context(), ops)
+		if report2 != nil {
+			s.supersedeAndRespondDrift(w, r.Context(), oldReview, prompt, summary, rationale, ops, doc2, runs2, report2)
+		}
+		return
+	}
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"deployment": *deployment, "apply_result": result, "dry_run": report})
+	resp := map[string]any{"deployment": *deployment, "apply_result": result, "dry_run": report}
+	if approvedReview != nil {
+		resp["review"] = *approvedReview
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) applyAndPersist(
 	w http.ResponseWriter, r *http.Request, prompt string,
 	proposal flagsmith.PolicyProposal, report *flagsmith.DryRunReport, approvalMode string,
 ) (*db.PolicyDeployment, *flagsmith.ApplyResult, bool) {
-	experimentChange := touchesExperiment(proposal.Ops)
-	if experimentChange && s.experimentIsRunning(w) {
-		return nil, nil, false
-	}
-	opsJSON, err := json.Marshal(proposal.Ops)
-	if err != nil {
-		fail(w, http.StatusBadRequest, "cannot encode policy operations")
-		return nil, nil, false
-	}
-	reportJSON, err := json.Marshal(report)
-	if err != nil {
-		fail(w, http.StatusInternalServerError, "cannot encode dry-run report")
-		return nil, nil, false
-	}
-	if r.Context().Err() != nil {
-		return nil, nil, false
-	}
-	// Finish tracking the write even if the browser disconnects.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
-	defer cancel()
-	result, err := s.Management.ApplyOps(ctx, proposal.Ops)
-	if err != nil {
-		if result != nil {
-			s.undoApply(w, r, result.BeforeOps, http.StatusBadGateway, "Flagsmith apply failed")
-		} else {
-			fail(w, http.StatusBadGateway, "Flagsmith apply failed")
-		}
-		return nil, nil, false
-	}
-	before, err := json.Marshal(result.BeforeOps)
-	if err != nil {
-		s.undoApply(w, r, result.BeforeOps, http.StatusInternalServerError, "cannot encode policy snapshot")
-		return nil, nil, false
-	}
-	deployment := db.PolicyDeployment{
-		Prompt: prompt, Summary: proposal.Summary, Rationale: proposal.Rationale,
-		OpsJSON: opsJSON, BeforeSnapshotJSON: before, WhatIfSummaryJSON: reportJSON,
-		Status: "applied", ApprovalMode: approvalMode,
-	}
-	id, err := s.Store.InsertPolicyDeployment(ctx, deployment)
-	if err != nil {
-		s.undoApply(w, r, result.BeforeOps, http.StatusInternalServerError, "could not record deployment")
-		return nil, nil, false
-	}
-	s.syncAndPublish(ctx, "policy_applied", id, result)
-	if experimentChange {
-		s.publishExperimentUpdate(id)
-	}
-	deployment, err = s.Store.GetPolicyDeployment(ctx, id)
-	if err != nil {
-		fail(w, http.StatusInternalServerError, "policy applied but could not load deployment "+strconv.FormatInt(id, 10))
-		return nil, nil, false
-	}
-	return &deployment, result, true
+	deployment, result, _, _, ok := s.applyAndPersistReviewed(
+		w, r, prompt, proposal, report, approvalMode, "", nil, "operator",
+	)
+	return deployment, result, ok
 }
 
 func (s *Server) undoApply(w http.ResponseWriter, r *http.Request, ops []flagsmith.PolicyOp, status int, message string) {
@@ -559,7 +700,7 @@ func cors(next http.Handler) http.Handler {
 		case origin == "http://localhost:5173" || origin == "http://127.0.0.1:5173":
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, MCP-Protocol-Version, MCP-Session-Id, Last-Event-ID")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, MCP-Protocol-Version, MCP-Session-Id, Last-Event-ID, X-Operator-Id")
 		case origin == "" || origin == "http://"+r.Host || origin == "https://"+r.Host:
 		default:
 			if strings.HasPrefix(r.URL.Path, "/api/") && r.Method != http.MethodGet {

@@ -3,11 +3,14 @@ package flagsmith
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
 	"time"
 )
+
+var ErrBaselineDrifted = errors.New("Flagsmith baseline environment drifted since review")
 
 type ApplyResult struct {
 	BeforeOps []PolicyOp          `json:"before_ops"`
@@ -81,9 +84,18 @@ func CaptureBeforeSnapshot(doc *EnvironmentDocument, ops []PolicyOp) ([]PolicyOp
 }
 
 func (m *ManagementClient) ApplyOps(ctx context.Context, ops []PolicyOp) (*ApplyResult, error) {
+	return m.ApplyOpsWithBaselineCheck(ctx, ops, "")
+}
+
+func (m *ManagementClient) ApplyOpsWithBaselineCheck(ctx context.Context, ops []PolicyOp, expectedBaselineRev string) (*ApplyResult, error) {
 	_, doc, err := m.edge.FetchEnvironmentDocument(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("fetch live environment: %w", err)
+	}
+	if expectedBaselineRev != "" {
+		if actual := BaselineRevisionHash(doc); actual != expectedBaselineRev {
+			return nil, fmt.Errorf("%w: expected %s, got %s", ErrBaselineDrifted, expectedBaselineRev, actual)
+		}
 	}
 	before, err := CaptureBeforeSnapshot(doc, ops)
 	if err != nil {

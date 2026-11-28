@@ -241,6 +241,98 @@ func TestStore(t *testing.T) {
 			t.Fatalf("rolling back twice changed timestamp from %v to %v", rolledBack.RolledBackAt, again.RolledBackAt)
 		}
 	})
+
+	t.Run("policy reviews lifecycle and deployment linkage", func(t *testing.T) {
+		rev1 := PolicyReview{
+			Prompt:              "Cap standard transfers at $50",
+			Summary:             "Standard cap $50",
+			Rationale:           "Prevent large unreviewed transfers",
+			OpsJSON:             json.RawMessage(`[{"type":"upsert_segment_override","feature_name":"policy_transfer_funds"}]`),
+			BaselineEnvRevision: "base-rev-1",
+			TraceFingerprint:    "trace-fp-1",
+			ReportJSON:          json.RawMessage(`{"total_calls":15,"blocked_count":2}`),
+			ReportHash:          "report-hash-1",
+		}
+		rev1ID, err := store.InsertPolicyReview(ctx, rev1)
+		requireOK(t, err)
+
+		got1, err := store.GetPolicyReview(ctx, rev1ID)
+		requireOK(t, err)
+		if got1.ID != rev1ID || got1.Status != "pending" || got1.BaselineEnvRevision != "base-rev-1" ||
+			got1.TraceFingerprint != "trace-fp-1" || got1.ReportHash != "report-hash-1" ||
+			got1.ReviewedBy != nil || got1.SupersededByReviewID != nil || got1.DeploymentID != nil || got1.DecidedAt != nil {
+			t.Fatalf("GetPolicyReview(rev1) = %+v", got1)
+		}
+
+		rev2 := rev1
+		rev2.BaselineEnvRevision = "base-rev-2"
+		rev2.ReportHash = "report-hash-2"
+		rev2ID, err := store.InsertPolicyReview(ctx, rev2)
+		requireOK(t, err)
+
+		reviews, err := store.ListPolicyReviews(ctx)
+		requireOK(t, err)
+		if len(reviews) != 2 || reviews[0].ID != rev2ID || reviews[1].ID != rev1ID {
+			t.Fatalf("ListPolicyReviews() order mismatch: %+v", reviews)
+		}
+
+		// Supersede rev1 with rev2.
+		requireOK(t, store.MarkPolicyReviewSuperseded(ctx, rev1ID, rev2ID))
+		superseded, err := store.GetPolicyReview(ctx, rev1ID)
+		requireOK(t, err)
+		if superseded.Status != "superseded" || superseded.SupersededByReviewID == nil || *superseded.SupersededByReviewID != rev2ID || superseded.DecidedAt == nil {
+			t.Fatalf("superseded review mismatch: %+v", superseded)
+		}
+		// Immutable: superseded review cannot be approved or superseded again.
+		if err := store.MarkPolicyReviewApproved(ctx, rev1ID, 1, "alice@ops"); !errors.Is(err, ErrReviewNotPending) {
+			t.Fatalf("approving superseded review returned %v, want ErrReviewNotPending", err)
+		}
+
+		// Approve rev2 and link to a deployment.
+		dep := PolicyDeployment{
+			Prompt:             rev2.Prompt,
+			Summary:            rev2.Summary,
+			Rationale:          rev2.Rationale,
+			OpsJSON:            rev2.OpsJSON,
+			BeforeSnapshotJSON: json.RawMessage(`[]`),
+			WhatIfSummaryJSON:  rev2.ReportJSON,
+			Status:             "applied",
+			ApprovalMode:       "human_approved",
+			ReviewID:           &rev2ID,
+			ApprovedBy:         "naman@ops",
+		}
+		depID, err := store.InsertPolicyDeployment(ctx, dep)
+		requireOK(t, err)
+		requireOK(t, store.MarkPolicyReviewApproved(ctx, rev2ID, depID, "naman@ops"))
+
+		approved, err := store.GetPolicyReview(ctx, rev2ID)
+		requireOK(t, err)
+		if approved.Status != "approved" || approved.ReviewedBy == nil || *approved.ReviewedBy != "naman@ops" ||
+			approved.DeploymentID == nil || *approved.DeploymentID != depID || approved.DecidedAt == nil {
+			t.Fatalf("approved review mismatch: %+v", approved)
+		}
+		gotDep, err := store.GetPolicyDeployment(ctx, depID)
+		requireOK(t, err)
+		if gotDep.ReviewID == nil || *gotDep.ReviewID != rev2ID || gotDep.ApprovedBy != "naman@ops" {
+			t.Fatalf("linked deployment mismatch: %+v", gotDep)
+		}
+		// Immutable: approved review cannot be superseded or re-approved.
+		if err := store.MarkPolicyReviewSuperseded(ctx, rev2ID, rev1ID); !errors.Is(err, ErrReviewNotPending) {
+			t.Fatalf("superseding approved review returned %v, want ErrReviewNotPending", err)
+		}
+		if err := store.MarkPolicyReviewApproved(ctx, 9999999, depID, "bob@ops"); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("approving missing review returned %v, want pgx.ErrNoRows", err)
+		}
+
+		// Clean deletion with circular FK links.
+		requireOK(t, store.DeletePolicyReviews(ctx))
+		requireOK(t, store.DeletePolicyDeployments(ctx))
+		remaining, err := store.ListPolicyReviews(ctx)
+		requireOK(t, err)
+		if len(remaining) != 0 {
+			t.Fatalf("expected 0 reviews after DeletePolicyReviews, got %+v", remaining)
+		}
+	})
 }
 
 func requireOK(t *testing.T, err error) {

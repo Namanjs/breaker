@@ -223,6 +223,9 @@ func seedDemo(ctx context.Context, store *db.Store, reset bool) (Counts, error) 
 			if err := tx.DeleteLiveRuns(ctx); err != nil {
 				return fmt.Errorf("delete live runs: %w", err)
 			}
+			if err := tx.DeletePolicyReviews(ctx); err != nil {
+				return fmt.Errorf("delete policy reviews: %w", err)
+			}
 			if err := tx.DeletePolicyDeployments(ctx); err != nil {
 				return fmt.Errorf("delete policy deployments: %w", err)
 			}

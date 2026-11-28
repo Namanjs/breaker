@@ -99,3 +99,27 @@ CREATE TABLE IF NOT EXISTS policy_deployments (
 
 ALTER TABLE policy_deployments
     ADD COLUMN IF NOT EXISTS approval_mode TEXT NOT NULL DEFAULT 'human_approved' CHECK (approval_mode IN ('human_approved','autonomous_guard'));
+
+CREATE TABLE IF NOT EXISTS policy_reviews (
+    id BIGSERIAL PRIMARY KEY,
+    prompt TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    ops_json JSONB NOT NULL,
+    baseline_env_revision TEXT NOT NULL,
+    trace_fingerprint TEXT NOT NULL,
+    report_json JSONB NOT NULL,
+    report_hash TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'superseded', 'rejected')),
+    reviewed_by TEXT,
+    superseded_by_review_id BIGINT NULL REFERENCES policy_reviews(id),
+    deployment_id BIGINT NULL REFERENCES policy_deployments(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    decided_at TIMESTAMPTZ NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_policy_reviews_created ON policy_reviews(created_at DESC, id DESC);
+
+ALTER TABLE policy_deployments
+    ADD COLUMN IF NOT EXISTS review_id BIGINT NULL REFERENCES policy_reviews(id),
+    ADD COLUMN IF NOT EXISTS approved_by TEXT NOT NULL DEFAULT '';
