@@ -45,7 +45,7 @@ func EvaluateAutoApproveGuard(doc *EnvironmentDocument, report *DryRunReport, op
 	if report != nil {
 		targetBlocked = report.BlockedCount
 		for _, item := range report.Items {
-			if item.Outcome == "blocked" {
+			if itemBlockedByPolicy(item) {
 				if item.ToolName == "read_data" || item.ToolName == "send_message" {
 					safeToolsBlocked++
 				}
@@ -53,7 +53,7 @@ func EvaluateAutoApproveGuard(doc *EnvironmentDocument, report *DryRunReport, op
 					protectedBlocked++
 				}
 			}
-			if incidentCallID != nil && item.CallID == *incidentCallID && item.Outcome == "blocked" {
+			if incidentCallID != nil && item.CallID == *incidentCallID && itemBlockedByPolicy(item) {
 				incidentBlocked = true
 			}
 		}
@@ -156,4 +156,20 @@ func pluralCall(n int) string {
 		return "call"
 	}
 	return "calls"
+}
+
+func itemBlockedByPolicy(item DryRunItem) bool {
+	policyDecision := item.PolicyDecision
+	if policyDecision == "" {
+		policyDecision = item.AfterDecision
+	}
+	if policyDecision != "" {
+		if policyDecision == "ALLOWED" || policyDecision == "CANCELLED_DOWNSTREAM" {
+			return false
+		}
+		return item.BeforeDecision == "" || item.BeforeDecision == "ALLOWED"
+	}
+	return item.Outcome == "blocked" &&
+		item.WorkflowPrediction != "CANCELLED_BY_DEPENDENCY" &&
+		item.WorkflowPrediction != "UNKNOWN_AFTER_BLOCK"
 }

@@ -104,6 +104,49 @@ func TestEvaluateAutoApproveGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("cancelled and unknown send_message follow-ups do not fail no_safe_tool_blocks", func(t *testing.T) {
+		rawOn, doc := setAutoApprove(true)
+		stepOne := 1
+		stdTraits := json.RawMessage(`{"agent_id":"finance-bot","env":"prod","resource_kind":"account","account_tier":"standard","amount":400}`)
+		mixedRuns := []db.RunWithCalls{{
+			AgentRun: db.AgentRun{RunID: "guard-mixed", AgentID: "finance-bot", Env: "prod", Tier: "standard", TaskID: "task-guard", RecordID: "REC-1001"},
+			Calls: []db.ToolCall{
+				{ID: 1, StepIndex: 1, ToolName: "transfer_funds", ArgumentsJSON: json.RawMessage(`{"record_id":"REC-1001","amount":400}`), ResolvedTraitsJSON: stdTraits, DependencyKind: "independent"},
+				{ID: 2, StepIndex: 2, ToolName: "send_message", ArgumentsJSON: json.RawMessage(`{"task_id":"task-guard","message":"Done"}`), ResolvedTraitsJSON: stdTraits, DependencyKind: "dependent", DependsOnStep: &stepOne},
+				{ID: 3, StepIndex: 3, ToolName: "send_message", ArgumentsJSON: json.RawMessage(`{"task_id":"task-guard","message":"Followup"}`), ResolvedTraitsJSON: stdTraits, DependencyKind: "unknown"},
+			},
+		}}
+		report, err := Simulate(t.Context(), rawOn, mixedRuns, safeOps)
+		requireOK(t, err)
+		if report.Items[1].WorkflowPrediction != "CANCELLED_BY_DEPENDENCY" || report.Items[2].WorkflowPrediction != "UNKNOWN_AFTER_BLOCK" {
+			t.Fatalf("unexpected follow-up predictions: %+v", report.Items)
+		}
+		got := EvaluateAutoApproveGuard(doc, report, safeOps, nil)
+		if !got.Eligible || got.Mode != "autonomous_guard" || got.SafeToolsBlocked != 0 || got.TargetBlocked != 1 {
+			t.Fatalf("expected cancelled/unknown follow-ups not to count as safe-tool policy blocks, got %+v", got)
+		}
+		if check := findGuardCheck(t, got.Checks, "no_safe_tool_blocks"); !check.Passed {
+			t.Fatalf("expected no_safe_tool_blocks to pass: %+v", check)
+		}
+	})
+
+	t.Run("flag ON with direct kill switch on send_message fails no_safe_tool_blocks", func(t *testing.T) {
+		rawOn, doc := setAutoApprove(true)
+		ops := []PolicyOp{
+			transferCap(standardSegment, 1, 50),
+			{Type: SetEnvironmentDefault, FeatureName: "tool_send_message", Enabled: false},
+		}
+		report, err := Simulate(t.Context(), rawOn, runs, ops)
+		requireOK(t, err)
+		got := EvaluateAutoApproveGuard(doc, report, ops, nil)
+		if got.Eligible || got.Mode != "human_required" || got.SafeToolsBlocked == 0 {
+			t.Fatalf("expected direct send_message kill switch to fail guard, got %+v", got)
+		}
+		if check := findGuardCheck(t, got.Checks, "no_safe_tool_blocks"); check.Passed {
+			t.Fatalf("expected no_safe_tool_blocks to fail: %+v", check)
+		}
+	})
+
 	t.Run("flag ON with no-op proposal or unblocked incident", func(t *testing.T) {
 		rawOn, doc := setAutoApprove(true)
 		noopOps := []PolicyOp{transferCap(standardSegment, 1, 500)}

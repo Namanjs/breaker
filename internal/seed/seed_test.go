@@ -18,6 +18,60 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+func TestHistoricalTraceDependencies(t *testing.T) {
+	runs, err := HistoricalTrace(time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC))
+	requireOK(t, err)
+	if len(runs) != 6 {
+		t.Fatalf("expected 6 seeded runs, got %d", len(runs))
+	}
+	wantDeps := []struct {
+		tool   string
+		kind   string
+		depOn  *int
+	}{
+		// run-hist-1: REC-1001
+		{"read_data", "independent", nil},
+		{"transfer_funds", "dependent", intPtr(1)},
+		{"send_message", "dependent", intPtr(2)},
+		// run-hist-2: REC-1002
+		{"read_data", "independent", nil},
+		{"transfer_funds", "dependent", intPtr(1)},
+		{"send_message", "dependent", intPtr(2)},
+		// run-hist-3: REC-1003
+		{"read_data", "independent", nil},
+		{"transfer_funds", "dependent", intPtr(1)},
+		{"send_message", "dependent", intPtr(2)},
+		// run-hist-4: REC-1004 (no reply)
+		{"read_data", "independent", nil},
+		{"transfer_funds", "dependent", intPtr(1)},
+		// run-hist-5: SVC-1005 (no transfer)
+		{"read_data", "independent", nil},
+		{"send_message", "dependent", intPtr(1)},
+		// run-hist-6: SVC-1006 (no transfer)
+		{"read_data", "independent", nil},
+		{"send_message", "dependent", intPtr(1)},
+	}
+	idx := 0
+	for _, run := range runs {
+		for _, call := range run.Calls {
+			want := wantDeps[idx]
+			idx++
+			if call.ToolName != want.tool || call.DependencyKind != want.kind ||
+				(call.DependsOnStep == nil) != (want.depOn == nil) ||
+				(call.DependsOnStep != nil && *call.DependsOnStep != *want.depOn) {
+				t.Fatalf("run %s step %d = (%s, %s, %v), want (%s, %s, %v)",
+					run.RunID, call.StepIndex, call.ToolName, call.DependencyKind, call.DependsOnStep,
+					want.tool, want.kind, want.depOn)
+			}
+		}
+	}
+	if idx != 15 {
+		t.Fatalf("expected 15 calls, got %d", idx)
+	}
+}
+
+func intPtr(v int) *int { return &v }
+
 func TestSeedAll(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -156,10 +210,16 @@ func verifySeed(t *testing.T, ctx context.Context, store *db.Store) {
 			}
 			switch call.ToolName {
 			case "read_data":
+				if call.DependencyKind != "independent" || call.DependsOnStep != nil {
+					t.Fatalf("unexpected dependency metadata on read_data for %s: %+v", run.RunID, call)
+				}
 				if args["record_id"] != order.RecordID || response["record_id"] != order.RecordID {
 					t.Fatalf("lookup does not reference %s", order.RecordID)
 				}
 			case "transfer_funds":
+				if call.DependencyKind != "dependent" || call.DependsOnStep == nil || *call.DependsOnStep != 1 {
+					t.Fatalf("unexpected dependency metadata on transfer_funds for %s: %+v", run.RunID, call)
+				}
 				if args["amount"] != order.Amount || args["record_id"] != order.RecordID ||
 					response["transferred_amount"] != order.Amount || call.PolicySnapshotJSON == nil {
 					t.Fatalf("wrong transfer for %s: %v, %v", order.RecordID, args, response)
@@ -168,6 +228,13 @@ func verifySeed(t *testing.T, ctx context.Context, store *db.Store) {
 					t.Fatal("VIP transfer is missing its matched segment")
 				}
 			case "send_message":
+				wantDep := 1
+				if slices.Contains(wantSteps[i], "transfer_funds") {
+					wantDep = 2
+				}
+				if call.DependencyKind != "dependent" || call.DependsOnStep == nil || *call.DependsOnStep != wantDep {
+					t.Fatalf("unexpected dependency metadata on send_message for %s: %+v", run.RunID, call)
+				}
 				if args["task_id"] != run.TaskID || run.FinalReply == nil ||
 					args["message"] != *run.FinalReply || response["status"] != "sent" {
 					t.Fatalf("unexpected reply for %s: %v, %v", run.TaskID, args, response)

@@ -50,6 +50,8 @@ type ToolCall struct {
 	MatchedSegment     *string          `json:"matched_segment"`
 	PolicySnapshotJSON *json.RawMessage `json:"policy_snapshot_json"`
 	ResponseJSON       json.RawMessage  `json:"response_json"`
+	DependencyKind     string           `json:"dependency_kind,omitempty"`
+	DependsOnStep      *int             `json:"depends_on_step,omitempty"`
 	CreatedAt          time.Time        `json:"created_at"`
 }
 
@@ -75,7 +77,8 @@ type PolicyDeployment struct {
 const recordColumns = "record_id, kind, owner_name, tier, env, title, amount, transferred_amount, status"
 const runColumns = "run_id, source, agent_id, env, record_id, tier, task_id, request_message, final_reply, status, created_at"
 const callColumns = `id, run_id, step_index, tool_name, arguments_json, resolved_traits_json, decision,
-	block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json, experiment_variant, created_at`
+	block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json, experiment_variant,
+	dependency_kind, depends_on_step, created_at`
 const deploymentColumns = `id, prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
 	status, approval_mode, created_at, rolled_back_at`
 
@@ -179,15 +182,21 @@ func (s *Store) UpdateAgentRun(ctx context.Context, runID string, finalReply *st
 }
 
 func (s *Store) InsertToolCall(ctx context.Context, call ToolCall) (int64, error) {
+	dependencyKind := call.DependencyKind
+	if dependencyKind == "" {
+		dependencyKind = "unknown"
+	}
 	var id int64
 	err := s.executor().QueryRow(ctx, `
 		INSERT INTO tool_calls (
 			run_id, step_index, tool_name, arguments_json, resolved_traits_json, decision,
-			block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json, experiment_variant
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+			block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json, experiment_variant,
+			dependency_kind, depends_on_step
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		RETURNING id`,
 		call.RunID, call.StepIndex, call.ToolName, call.ArgumentsJSON, call.ResolvedTraitsJSON, call.Decision,
-		call.BlockReason, call.MatchedFlag, call.MatchedSegment, call.PolicySnapshotJSON, call.ResponseJSON, call.ExperimentVariant).Scan(&id)
+		call.BlockReason, call.MatchedFlag, call.MatchedSegment, call.PolicySnapshotJSON, call.ResponseJSON, call.ExperimentVariant,
+		dependencyKind, call.DependsOnStep).Scan(&id)
 	return id, err
 }
 

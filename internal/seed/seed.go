@@ -107,7 +107,7 @@ func buildCalls(run *db.RunWithCalls, resource db.OpsRecord, transfer bool, repl
 		return err
 	}
 
-	record := func(tool string, args, response any, segment *string, policy *json.RawMessage) error {
+	record := func(tool string, args, response any, segment *string, policy *json.RawMessage, depKind string, dependsOnStep *int) error {
 		argumentsJSON, err := json.Marshal(args)
 		if err != nil {
 			return err
@@ -124,11 +124,14 @@ func buildCalls(run *db.RunWithCalls, resource db.OpsRecord, transfer bool, repl
 			RunID: run.RunID, StepIndex: len(run.Calls) + 1, ToolName: tool, ArgumentsJSON: argumentsJSON,
 			ResolvedTraitsJSON: traits, Decision: "ALLOWED", MatchedFlag: &flag,
 			MatchedSegment: segment, PolicySnapshotJSON: policy, ResponseJSON: responseJSON,
+			DependencyKind: depKind, DependsOnStep: dependsOnStep,
 		})
 		return nil
 	}
 
-	if err := record("read_data", map[string]any{"record_id": resource.RecordID}, resource, nil, nil); err != nil {
+	stepOne := 1
+	stepTwo := 2
+	if err := record("read_data", map[string]any{"record_id": resource.RecordID}, resource, nil, nil, "independent", nil); err != nil {
 		return err
 	}
 	if transfer {
@@ -142,14 +145,18 @@ func buildCalls(run *db.RunWithCalls, resource db.OpsRecord, transfer bool, repl
 		args := map[string]any{"record_id": resource.RecordID, "amount": resource.Amount}
 		response := resource
 		response.TransferredAmount, response.Status = resource.Amount, "settled"
-		if err := record("transfer_funds", args, response, segment, &policy); err != nil {
+		if err := record("transfer_funds", args, response, segment, &policy, "dependent", &stepOne); err != nil {
 			return err
 		}
 	}
 	if reply != "" {
 		args := map[string]any{"task_id": run.TaskID, "message": reply}
 		response := map[string]any{"task_id": run.TaskID, "status": "sent", "message": reply, "channel": ""}
-		if err := record("send_message", args, response, nil, nil); err != nil {
+		depStep := &stepOne
+		if transfer {
+			depStep = &stepTwo
+		}
+		if err := record("send_message", args, response, nil, nil, "dependent", depStep); err != nil {
 			return err
 		}
 	}

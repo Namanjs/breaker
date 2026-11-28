@@ -114,18 +114,36 @@ func TestStore(t *testing.T) {
 
 		call := ToolCall{RunID: run.RunID, StepIndex: 2, ToolName: "read_data", Decision: "allowed",
 			ArgumentsJSON: json.RawMessage(`{"record_id":"order-1"}`), ResolvedTraitsJSON: json.RawMessage("{}"),
-			ResponseJSON: json.RawMessage("{}")}
+			ResponseJSON: json.RawMessage("{}"), DependencyKind: "independent"}
 		secondID, err := store.InsertToolCall(ctx, call)
 		requireOK(t, err)
+		stepOne := 1
 		call.StepIndex = 1
+		call.DependencyKind = ""
 		firstID, err := store.InsertToolCall(ctx, call)
 		requireOK(t, err)
+		depCall := ToolCall{RunID: run.RunID, StepIndex: 3, ToolName: "send_message", Decision: "allowed",
+			ArgumentsJSON: json.RawMessage(`{"record_id":"order-1"}`), ResolvedTraitsJSON: json.RawMessage("{}"),
+			ResponseJSON: json.RawMessage("{}"), DependencyKind: "dependent", DependsOnStep: &stepOne}
+		thirdID, err := store.InsertToolCall(ctx, depCall)
+		requireOK(t, err)
+		gotFirst, err := store.GetToolCall(ctx, firstID)
+		requireOK(t, err)
+		if gotFirst.DependencyKind != "unknown" || gotFirst.DependsOnStep != nil {
+			t.Fatalf("expected default dependency metadata, got %+v", gotFirst)
+		}
 		gotCall, err := store.GetToolCall(ctx, secondID)
 		requireOK(t, err)
 		var arguments map[string]string
 		requireOK(t, json.Unmarshal(gotCall.ArgumentsJSON, &arguments))
-		if gotCall.StepIndex != 2 || arguments["record_id"] != run.RecordID || gotCall.PolicySnapshotJSON != nil {
+		if gotCall.StepIndex != 2 || arguments["record_id"] != run.RecordID || gotCall.PolicySnapshotJSON != nil ||
+			gotCall.DependencyKind != "independent" || gotCall.DependsOnStep != nil {
 			t.Fatalf("GetToolCall() = %+v, arguments = %v", gotCall, arguments)
+		}
+		gotDep, err := store.GetToolCall(ctx, thirdID)
+		requireOK(t, err)
+		if gotDep.DependencyKind != "dependent" || gotDep.DependsOnStep == nil || *gotDep.DependsOnStep != stepOne {
+			t.Fatalf("expected dependent metadata, got %+v", gotDep)
 		}
 
 		reply := "Record inspected."
@@ -137,8 +155,11 @@ func TestStore(t *testing.T) {
 			t.Fatalf("ListRunsWithCalls(live) = %+v", runs)
 		}
 		calls := runs[0].Calls
-		if len(calls) != 2 || calls[0].ID != firstID || calls[1].ID != secondID {
-			t.Fatalf("expected calls in step order, got %+v", calls)
+		if len(calls) != 3 || calls[0].ID != firstID || calls[1].ID != secondID || calls[2].ID != thirdID ||
+			calls[0].DependencyKind != "unknown" || calls[0].DependsOnStep != nil ||
+			calls[1].DependencyKind != "independent" || calls[1].DependsOnStep != nil ||
+			calls[2].DependencyKind != "dependent" || calls[2].DependsOnStep == nil || *calls[2].DependsOnStep != stepOne {
+			t.Fatalf("expected calls in step order with dependency metadata, got %+v", calls)
 		}
 		requireOK(t, store.DeleteLiveRuns(ctx))
 		if _, err := store.GetToolCall(ctx, secondID); !errors.Is(err, pgx.ErrNoRows) {
@@ -153,7 +174,8 @@ func TestStore(t *testing.T) {
 
 	t.Run("experiment source isolation after upgrading the legacy check", func(t *testing.T) {
 		_, err := store.executor().Exec(ctx, `ALTER TABLE agent_runs DROP CONSTRAINT agent_runs_source_valid;
-			ALTER TABLE agent_runs ADD CONSTRAINT agent_runs_source_check CHECK (source IN ('seeded','live'))`)
+			ALTER TABLE agent_runs ADD CONSTRAINT agent_runs_source_check CHECK (source IN ('seeded','live'));
+			ALTER TABLE tool_calls DROP COLUMN dependency_kind, DROP COLUMN depends_on_step`)
 		requireOK(t, err)
 		requireOK(t, store.Migrate(ctx))
 		requireOK(t, store.Migrate(ctx))

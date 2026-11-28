@@ -72,10 +72,14 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     matched_segment TEXT,
     policy_snapshot_json JSONB,
     response_json JSONB NOT NULL,
+    dependency_kind TEXT NOT NULL DEFAULT 'unknown' CHECK (dependency_kind IN ('dependent', 'independent', 'unknown')),
+    depends_on_step INTEGER NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS experiment_variant TEXT;
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS dependency_kind TEXT NOT NULL DEFAULT 'unknown' CHECK (dependency_kind IN ('dependent', 'independent', 'unknown'));
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS depends_on_step INTEGER NULL;
 
 CREATE INDEX IF NOT EXISTS idx_tool_calls_run_step ON tool_calls(run_id, step_index);
 
