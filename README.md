@@ -102,6 +102,18 @@ The command checks both JSONL files for those outcomes, reports the gateway's de
 
 **Resetting the demo:** To run again or switch between 2A and 2B, stop `breaker serve`, create a fresh database, rerun `"$demo_dir/breaker" setup --external` in the dedicated Flagsmith environment, and restart `breaker serve` with your chosen `BREAKER_OPERATOR_TOKENS` setting (changing operator roles always requires a server restart).
 
+### Run the operator dashboard (`web/`)
+
+With `breaker serve` running on `http://127.0.0.1:3001`, start the React + Vite operator console:
+
+```sh
+cd web
+npm install
+npm run dev
+```
+
+Open `http://127.0.0.1:5173/dashboard` (Vite proxies `/api/*` directly to `http://127.0.0.1:3001`). If `BREAKER_OPERATOR_TOKENS` is configured on the server, paste your author or approver bearer token in the bottom-left operator menu.
+
 ## Architecture
 
 ```mermaid
@@ -326,8 +338,8 @@ When `BREAKER_OPERATOR_TOKENS` is set, all `/api/*` routes require `Authorizatio
 | --- | --- |
 | Health check | `GET /healthz` |
 | Inspect traces and current policy | `GET /api/traces`, `GET /api/flagsmith/state`, `GET /api/records` |
-| Draft, replay, and review policies | `POST /api/assistant/draft`, `GET /api/reviews`, `POST /api/reviews`, `GET /api/reviews/{id}` |
-| Approve, revert, and verify | `POST /api/reviews/{id}/approve`, `GET /api/deployments`, `GET /api/deployments/{id}/verify`, `POST /api/policies/{id}/revert` |
+| Draft, replay, and review policies | `POST /api/assistant/draft`, `POST /api/dry-run`, `GET /api/reviews`, `POST /api/reviews`, `GET /api/reviews/{id}` |
+| Approve, revert, reconcile, and verify | `POST /api/reviews/{id}/approve`, `GET /api/deployments`, `GET /api/deployments/{id}/verify`, `POST /api/deployments/{id}/reconcile`, `POST /api/policies/{id}/revert` |
 | Observe and control the live demo | `GET /api/events` (SSE), `GET /api/demo/status`, `POST /api/demo/run-batch`, `POST /api/demo/pause`, `POST /api/demo/resume`, `POST /api/demo/stop` |
 
 ## Project layout & tests
@@ -342,6 +354,7 @@ When `BREAKER_OPERATOR_TOKENS` is set, all `/api/*` routes require `Authorizatio
 | `internal/flagsmith` | Edge and Management API clients, offline SDK replay, baseline/trace/report hashing, generic policy parser (`max_amount`, `blocked_envs`, `arg_rules`), and review checks |
 | `internal/copilot`, `internal/llm`, `internal/runner` | Natural-language rule drafting with discovered tool catalog, Gemini client, and live multi-agent batch runner |
 | `internal/api`, `internal/db`, `internal/seed` | REST/SSE API, operator auth, CORS, immutable policy reviews, deployment verification, Postgres repository/schema, and seeded demo data |
+| `web` | React + Vite operator console (Overview, Draft Policy with live `/api/dry-run` replay, Policies, Reviews, and Deployments) |
 
 With Postgres 16 running on port `5439`, run the full Go test suite with race detection:
 

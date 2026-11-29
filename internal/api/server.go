@@ -56,6 +56,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/deployments/{id}/reconcile", s.reconcileDeployment)
 	mux.HandleFunc("GET /api/reviews", s.listReviews)
 	mux.HandleFunc("POST /api/reviews", s.createReview)
+	mux.HandleFunc("POST /api/dry-run", s.dryRun)
 	mux.HandleFunc("GET /api/reviews/{id}", s.getReview)
 	mux.HandleFunc("POST /api/reviews/{id}/approve", s.approveReview)
 	mux.HandleFunc("POST /api/assistant/draft", s.draft)
@@ -95,7 +96,14 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadGateway, "Flagsmith state unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, doc.Summary())
+	tools := []mcp.ToolInfo{}
+	if s.ToolCatalog != nil {
+		tools = append(tools, s.ToolCatalog()...)
+	}
+	writeJSON(w, http.StatusOK, struct {
+		*flagsmith.EnvironmentSummary
+		Tools []mcp.ToolInfo `json:"tools"`
+	}{doc.Summary(), tools})
 }
 
 func (s *Server) traces(w http.ResponseWriter, r *http.Request) {
@@ -199,7 +207,7 @@ func (s *Server) draft(w http.ResponseWriter, r *http.Request) {
 			prompt = fmt.Sprintf("Review incident call #%d", *input.IncidentCallID)
 		}
 		var review *db.PolicyReview
-		if s.Store != nil {
+		if s.Store != nil && !input.PreviewOnly {
 			proposedBy, authorAuthed := authenticatedAuthor(r)
 			review, err = buildAndPersistReview(
 				r.Context(), s.Store, prompt, result.Proposal.Summary, result.Proposal.Rationale,
@@ -222,6 +230,24 @@ func (s *Server) draft(w http.ResponseWriter, r *http.Request) {
 			Review:             review,
 		}
 		writeJSON(w, http.StatusOK, resp)
+	}
+}
+
+// dryRun evaluates proposed operations without writing reviews or remote flags.
+func (s *Server) dryRun(w http.ResponseWriter, r *http.Request) {
+	if s.Store == nil || s.Edge == nil {
+		fail(w, http.StatusServiceUnavailable, "simulation dependencies unavailable")
+		return
+	}
+	var input struct {
+		Ops []flagsmith.PolicyOp `json:"ops"`
+	}
+	if !readJSON(w, r, &input, false) {
+		return
+	}
+	_, _, _, report := s.simulateWithInputs(w, r.Context(), input.Ops)
+	if report != nil {
+		writeJSON(w, http.StatusOK, report)
 	}
 }
 

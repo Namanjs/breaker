@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -227,13 +228,17 @@ func serve(ctx context.Context, cfg config.Config, store *db.Store) (err error) 
 		return fmt.Errorf("initial Flagsmith sync: %w", err)
 	}
 
-	addr := fmt.Sprintf("127.0.0.1:%d", cfg.Port)
+	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
+	connectHost := cfg.Host
+	if connectHost == "0.0.0.0" || connectHost == "::" || connectHost == "" {
+		connectHost = "127.0.0.1"
+	}
 	var support *llm.Client
 	if cfg.SupportLLMAPIKey != "" {
 		support = llm.NewClient(cfg.SupportLLMBaseURL, cfg.SupportLLMAPIKey, cfg.SupportLLMModel)
 	}
 	demo := runner.New(runner.Options{
-		Endpoint:     "http://" + addr + "/mcp",
+		Endpoint:     "http://" + net.JoinHostPort(connectHost, strconv.Itoa(cfg.Port)) + "/mcp",
 		Poller:       poller,
 		Store:        store,
 		LLM:          support,

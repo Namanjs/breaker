@@ -59,7 +59,7 @@ func TestServerRouting(t *testing.T) {
 	if rec := get("/healthz"); rec.Code != http.StatusOK {
 		t.Fatalf("health check returned %d, want 200", rec.Code)
 	}
-	for _, path := range []string{"/api", "/api/orders", "/api/experiments", "/api/demo/reset", "/api/policies/apply", "/api/dry-run", "/api/does-not-exist"} {
+	for _, path := range []string{"/api", "/api/orders", "/api/experiments", "/api/demo/reset", "/api/policies/apply", "/api/does-not-exist"} {
 		var result map[string]string
 		rec := get(path)
 		if rec.Code != http.StatusNotFound || rec.Header().Get("Content-Type") != "application/json" ||
@@ -85,6 +85,9 @@ func TestServerRouting(t *testing.T) {
 	handler.ServeHTTP(sameRec, sameOrigin)
 	if sameRec.Code != http.StatusNoContent {
 		t.Fatalf("same-origin preflight returned %d, want 204", sameRec.Code)
+	}
+	if rec := get("/api/dry-run"); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("dry-run GET returned %d, want 405", rec.Code)
 	}
 	if rec := get("/api/demo/run-batch"); rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("known API route with unsupported method returned %d", rec.Code)
@@ -141,10 +144,16 @@ func TestConsoleAPI(t *testing.T) {
 		if len(runs) != 6 {
 			t.Fatalf("unexpected traces count: %+v", runs)
 		}
-		var environment flagsmith.EnvironmentSummary
+		var environment struct {
+			*flagsmith.EnvironmentSummary
+			Tools []mcp.ToolInfo `json:"tools"`
+		}
 		request(t, handler, "GET", "/api/flagsmith/state", "", 200, &environment)
 		if !environment.Flags["tool_transfer_funds"].Enabled {
 			t.Fatal("expected live Flagsmith flag")
+		}
+		if environment.Tools == nil || len(environment.Tools) != 0 {
+			t.Fatalf("expected empty tools slice when ToolCatalog is nil, got %+v", environment.Tools)
 		}
 		for _, origin := range []string{"http://localhost:5173", "http://127.0.0.1:5173", "https://foreign.example"} {
 			req := httptest.NewRequest("OPTIONS", "/api/demo/run-batch", nil)
@@ -167,6 +176,27 @@ func TestConsoleAPI(t *testing.T) {
 				t.Fatalf("unexpected dry-run: %+v", report)
 			}
 		}
+		before, err := store.ListPolicyReviews(t.Context())
+		requireOK(t, err)
+		var direct flagsmith.DryRunReport
+		for range 3 {
+			request(t, handler, "POST", "/api/dry-run", `{"ops":`+capOps+`}`, 200, &direct)
+			assertCap(&direct)
+		}
+		request(t, handler, "POST", "/api/dry-run", `{"ops":[]}`, 400, nil)
+		request(t, handler, "POST", "/api/dry-run", `{"ops":[{"type":"set_environment_default","feature_name":"policy_transfer_funds","enabled":true,"remote_config":{"max_amount":50}}]}`, 400, nil)
+		var previewDraft draftResponse
+		request(t, handler, "POST", "/api/assistant/draft", `{"prompt":"Cap standard transfers at $50","preview_only":true}`, 200, &previewDraft)
+		assertCap(previewDraft.DryRun)
+		if previewDraft.Review != nil {
+			t.Fatal("preview-only draft created a review")
+		}
+		after, err := store.ListPolicyReviews(t.Context())
+		requireOK(t, err)
+		if len(before) != len(after) {
+			t.Fatal("read-only previews inserted review rows")
+		}
+
 		var preview struct {
 			DryRun flagsmith.DryRunReport `json:"dry_run"`
 		}
@@ -253,6 +283,54 @@ func TestConsoleAPI(t *testing.T) {
 			t.Fatalf("expected live data to survive, got %+v", runs)
 		}
 	})
+}
+
+func TestStateToolCatalog(t *testing.T) {
+	edgeURL := mockFlagsmith(t)
+	edge := flagsmith.NewEdgeClient(edgeURL, "fixture-server")
+	broker := NewSSEBroker()
+	defer broker.Close()
+
+	checkState := func(t *testing.T, catalog func() []mcp.ToolInfo, wantRawTools string, wantCount int) []mcp.ToolInfo {
+		t.Helper()
+		handler := (&Server{
+			Edge:        edge,
+			Broker:      broker,
+			Gateway:     http.NotFoundHandler(),
+			ToolCatalog: catalog,
+		}).Handler()
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/flagsmith/state", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/flagsmith/state returned %d: %s", rec.Code, rec.Body)
+		}
+		var raw map[string]json.RawMessage
+		requireOK(t, json.Unmarshal(rec.Body.Bytes(), &raw))
+		if wantRawTools != "" && string(raw["tools"]) != wantRawTools {
+			t.Fatalf("tools JSON = %s, want %s", raw["tools"], wantRawTools)
+		}
+		var body struct {
+			*flagsmith.EnvironmentSummary
+			Tools []mcp.ToolInfo `json:"tools"`
+		}
+		requireOK(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		if body.Tools == nil || len(body.Tools) != wantCount {
+			t.Fatalf("got %d tools (%+v), want %d", len(body.Tools), body.Tools, wantCount)
+		}
+		return body.Tools
+	}
+
+	checkState(t, nil, "[]", 0)
+
+	catalog := []mcp.ToolInfo{
+		{Name: "read_cache_status", Description: "Read cache status", ReadOnlyHint: true},
+		{Name: "purge_cache", Description: "Purge cache", ReadOnlyHint: false},
+	}
+	got := checkState(t, func() []mcp.ToolInfo { return catalog }, "", 2)
+	if got[0].Name != "read_cache_status" || !got[0].ReadOnlyHint || got[1].Name != "purge_cache" || got[1].ReadOnlyHint {
+		t.Fatalf("unexpected tools payload: %+v", got)
+	}
 }
 
 func TestAssistantAlwaysRequiresApproval(t *testing.T) {
@@ -1273,6 +1351,7 @@ func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 		{http.MethodGet, "/api/reviews", ""},
 		{http.MethodGet, "/api/reviews/1", ""},
 		{http.MethodGet, "/api/demo/status", ""},
+		{http.MethodPost, "/api/dry-run", `{"ops":` + capOps + `}`},
 		{http.MethodPost, "/api/reviews", `{"ops":` + capOps + `}`},
 		{http.MethodPost, "/api/reviews/1/approve", `{}`},
 		{http.MethodPost, "/api/policies/1/revert", ""},
@@ -1317,7 +1396,7 @@ func TestOperatorAuthAndSinglePublishPath(t *testing.T) {
 		}
 	}
 
-	for _, path := range []string{"/api/policies/apply", "/api/dry-run", "/api/demo/reset"} {
+	for _, path := range []string{"/api/policies/apply", "/api/demo/reset"} {
 		res := doReq(http.MethodPost, path, "Bearer op-token-alice-author", "{}", nil)
 		if res.Code != http.StatusNotFound {
 			t.Fatalf("retired route %s returned %d, want 404", path, res.Code)

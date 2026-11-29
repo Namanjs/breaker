@@ -10,7 +10,7 @@ func clearConfigEnv(t *testing.T) {
 	t.Helper()
 	t.Chdir(t.TempDir())
 	for _, name := range []string{
-		"DATABASE_URL", "PORT", "FLAGSMITH_SERVER_KEY", "FLAGSMITH_ORG_API_KEY",
+		"DATABASE_URL", "HOST", "PORT", "FLAGSMITH_SERVER_KEY", "FLAGSMITH_ORG_API_KEY",
 		"FLAGSMITH_EDGE_URL", "FLAGSMITH_API_URL", "UPSTREAM_CMD", "UPSTREAMS",
 		"BREAKER_CLIENT_TOKENS", "BREAKER_OPERATOR_TOKENS", "BREAKER_DEMO_CLIENT_TOKEN",
 		"BREAKER_PROTECTED_TOOLS", "CORS_ORIGINS", "GEMINI_API_KEY",
@@ -34,6 +34,7 @@ func TestLoadDefaults(t *testing.T) {
 
 	want := Config{
 		DatabaseURL:       "postgres://breaker:breaker@localhost:5439/breaker?sslmode=disable",
+		Host:              "127.0.0.1",
 		Port:              3001,
 		FlagsmithEdgeURL:  "https://edge.api.flagsmith.com/api/v1",
 		FlagsmithAPIURL:   "https://api.flagsmith.com/api/v1",
@@ -62,6 +63,7 @@ GEMINI_API_KEY=gemini-example
 	if err := os.WriteFile(".env", []byte(dotenv), 0600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("HOST", "0.0.0.0")
 	t.Setenv("PORT", "8080")
 	t.Setenv("DATABASE_URL", "postgres://example/test")
 	t.Setenv("FLAGSMITH_EDGE_URL", "https://edge.example/api/v1")
@@ -79,6 +81,7 @@ GEMINI_API_KEY=gemini-example
 	}
 	want := Config{
 		DatabaseURL:        "postgres://example/test",
+		Host:               "0.0.0.0",
 		Port:               8080,
 		FlagsmithServerKey: "ser.example",
 		FlagsmithOrgAPIKey: "org-example",

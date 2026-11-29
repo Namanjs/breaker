@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -770,4 +771,27 @@ func withExtraFeatures(t *testing.T, raw []byte, names ...string) []byte {
 	out, err := json.Marshal(docMap)
 	requireOK(t, err)
 	return out
+}
+
+func TestReplayDecisionReason(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+		want string
+	}{
+		{"environment", map[string]any{"blocked_env": "prod"}, "blocked_envs"},
+		{"allowlist", map[string]any{"failed_arg_field": "channel"}, "allowed_values"},
+		{"blocklist", map[string]any{"failed_arg_field": "channel", "blocked_value": false}, "blocked_values"},
+		{"amount", map[string]any{"max_amount": 50, "requested_amount": 100}, "max_amount"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := replayDecisionReason(ToolDecision{Reason: "Escalate to on-call.", BlockResponse: tc.body})
+			if !strings.Contains(got, tc.want) || !strings.Contains(got, "Escalate to on-call.") {
+				t.Fatalf("missing rule context or fallback in %q", got)
+			}
+		})
+	}
+	if got := replayDecisionReason(ToolDecision{Decision: "ALLOWED"}); got != "" {
+		t.Fatalf("allowed call received a block reason: %q", got)
+	}
 }

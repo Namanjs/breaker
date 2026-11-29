@@ -55,6 +55,7 @@ type OperatorCredential struct {
 
 type Config struct {
 	DatabaseURL        string
+	Host               string
 	Port               int
 	FlagsmithServerKey string
 	FlagsmithOrgAPIKey string
@@ -104,6 +105,7 @@ func Load() (Config, error) {
 
 	cfg := Config{
 		DatabaseURL:        envOr("DATABASE_URL", "postgres://breaker:breaker@localhost:5439/breaker?sslmode=disable"),
+		Host:               envOr("HOST", "127.0.0.1"),
 		Port:               port,
 		FlagsmithServerKey: strings.TrimSpace(os.Getenv("FLAGSMITH_SERVER_KEY")),
 		FlagsmithOrgAPIKey: strings.TrimSpace(os.Getenv("FLAGSMITH_ORG_API_KEY")),

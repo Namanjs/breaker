@@ -3,3 +3,8 @@ bin/
 .env
 .DS_Store
 *.log
+*.jsonl
+.env.*
+!.env.example
+web/.env
+web/.env.*

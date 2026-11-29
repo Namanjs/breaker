@@ -29,6 +29,7 @@ type ToolCatalogEntry struct {
 }
 
 type DraftRequest struct {
+	PreviewOnly    bool               `json:"preview_only,omitempty"`
 	Prompt         string             `json:"prompt"`
 	IncidentCallID *int64             `json:"incident_call_id,omitempty"`
 	Tools          []ToolCatalogEntry `json:"tools,omitempty"`
@@ -58,7 +59,7 @@ Operation types: set_environment_default (omit segment_name), upsert_segment_ove
 Use exact feature and segment names from the live environment and exact tool and argument field names from discovered_tools when provided.
 policy_auto_approve is operator-managed and must never be targeted by any operation.
 tool_<tool> features are global kill switches (enabled true/false): use set_environment_default on tool_<tool> only when disabling or re-enabling an entire tool globally, and never upsert segment overrides on a kill switch.
-Use policy_<tool> for per-segment, environment, amount, or argument-level rules. When changing a policy for one named segment or tier, emit one upsert_segment_override on policy_<tool> for that segment and leave environment defaults and other segments alone.
+Use policy_<tool> for per-segment, environment, amount, or argument-level rules. For environment-wide rules (such as blocking prod while allowing staging, or restricting argument values for all agents), emit one set_environment_default on policy_<tool> with blocked_envs or arg_rules—do not add a redundant prod_env segment override or invent an unrelated max_amount. When changing a policy for one named segment or customer tier (such as vip_accounts or standard_accounts), emit one upsert_segment_override on policy_<tool> for that segment and leave environment defaults and other segments alone.
 If the operator asks to keep an existing rule, preserve it without emitting an operation for it.
 A policy_<tool> write requires a remote_config object with fallback_message giving clear human escalation guidance and at least one rule:
 - max_amount: a non-negative number

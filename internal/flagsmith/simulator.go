@@ -130,7 +130,7 @@ func Simulate(ctx context.Context, rawDoc []byte, runs []db.RunWithCalls, ops []
 				BeforeDecision: before.Decision, PolicyDecision: after.Decision, AfterDecision: after.Decision,
 				MatchedFlag:   after.Flag,
 				BeforeSegment: replaySegment(beforeSummary, beforeEval, before.Flag),
-				AfterSegment:  replaySegment(afterSummary, afterEval, after.Flag), Reason: after.Reason,
+				AfterSegment:  replaySegment(afterSummary, afterEval, after.Flag), Reason: replayDecisionReason(after),
 				DependencyKind: depKind, DependsOnStep: call.DependsOnStep,
 			}
 			if tier, ok := traits["account_tier"].(string); ok && tier != "" {
@@ -210,6 +210,24 @@ func Simulate(ctx context.Context, rawDoc []byte, runs []db.RunWithCalls, ops []
 	}
 	report.SummaryLine = report.summaryLine()
 	return report, nil
+}
+
+func replayDecisionReason(decision ToolDecision) string {
+	var detail string
+	switch {
+	case decision.BlockResponse["blocked_env"] != nil:
+		detail = fmt.Sprintf("Blocked by blocked_envs for environment %q.", decision.BlockResponse["blocked_env"])
+	case decision.BlockResponse["blocked_value"] != nil:
+		detail = fmt.Sprintf("Argument %q matched a blocked_values rule.", decision.BlockResponse["failed_arg_field"])
+	case decision.BlockResponse["failed_arg_field"] != nil:
+		detail = fmt.Sprintf("Argument %q did not meet its allowed_values rule.", decision.BlockResponse["failed_arg_field"])
+	case decision.BlockResponse["max_amount"] != nil:
+		detail = fmt.Sprintf("Requested amount %v exceeds max_amount %v.", decision.BlockResponse["requested_amount"], decision.BlockResponse["max_amount"])
+	}
+	if detail == "" {
+		return decision.Reason
+	}
+	return strings.TrimSpace(detail + " " + decision.Reason)
 }
 
 func decodeReplayObject(raw json.RawMessage) (map[string]any, error) {
