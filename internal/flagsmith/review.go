@@ -13,47 +13,15 @@ import (
 	"github.com/Namanjs/breaker/internal/db"
 )
 
-// BaselineRevisionHash computes a deterministic SHA-256 fingerprint of the
-// normalized Flagsmith summary so any policy state or revision change alters
-// the hash.
+// BaselineRevisionHash identifies the policy used for review and live verification.
 func BaselineRevisionHash(doc *EnvironmentDocument) string {
-	if doc == nil {
-		return ""
-	}
-	summary := doc.Summary()
-	segments := slices.Clone(summary.Segments)
-	slices.SortStableFunc(segments, func(a, b SegmentSummary) int {
-		return cmp.Or(cmp.Compare(a.ID, b.ID), cmp.Compare(a.Name, b.Name))
-	})
-	overrides := slices.Clone(summary.Overrides)
-	slices.SortStableFunc(overrides, func(a, b FeatureOverride) int {
-		return cmp.Or(cmp.Compare(a.FeatureName, b.FeatureName), cmp.Compare(a.SegmentName, b.SegmentName), cmp.Compare(a.Priority, b.Priority))
-	})
-
-	payload := struct {
-		ProjectID     int                 `json:"project_id"`
-		EnvironmentID int                 `json:"environment_id"`
-		UpdatedAt     string              `json:"updated_at"`
-		Flags         map[string]FlagEval `json:"flags"`
-		Segments      []SegmentSummary    `json:"segments"`
-		Overrides     []FeatureOverride   `json:"overrides"`
-	}{
-		ProjectID:     summary.ProjectID,
-		EnvironmentID: summary.EnvironmentID,
-		UpdatedAt:     summary.UpdatedAt,
-		Flags:         summary.Flags,
-		Segments:      segments,
-		Overrides:     overrides,
-	}
-	raw, _ := json.Marshal(payload)
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
+	return PolicyStateFingerprint(doc)
 }
 
 // PolicyStateFingerprint computes a timestamp-free SHA-256 fingerprint over all
 // evaluation-relevant policy state in doc (flags, values, multivariate
 // allocations, segments, segment rules, segment overrides, priorities, and
-// identity overrides). Used for reconciliation where updated_at changes on publish.
+// identity overrides). Shared by revision tracking and publish reconciliation.
 func PolicyStateFingerprint(doc *EnvironmentDocument) string {
 	if doc == nil {
 		return ""

@@ -30,11 +30,19 @@ func TestBaselineRevisionHashDeterminismAndSensitivity(t *testing.T) {
 		t.Fatalf("BaselineRevisionHash changed when input slices were reordered: %s vs %s", h1, h2)
 	}
 
-	// Changing UpdatedAt changes the hash.
+	// A timestamp-only refresh leaves the policy revision unchanged.
 	updatedDoc := *doc
 	updatedDoc.UpdatedAt = "2026-11-26T00:00:00Z"
-	if hUpdated := BaselineRevisionHash(&updatedDoc); hUpdated == h1 {
-		t.Fatal("BaselineRevisionHash did not change when UpdatedAt changed")
+	if hUpdated := BaselineRevisionHash(&updatedDoc); hUpdated != h1 {
+		t.Fatal("BaselineRevisionHash changed when only UpdatedAt changed")
+	}
+
+	// Segment rules affect policy even without a new provider timestamp.
+	rulesChanged, err := parseEnvironmentDocument(raw)
+	requireOK(t, err)
+	rulesChanged.Project.Segments[0].Rules = json.RawMessage(`[{"type":"ALL","conditions":[{"operator":"EQUAL","property":"account_tier","value":"another-tier"}]}]`)
+	if BaselineRevisionHash(rulesChanged) == h1 {
+		t.Fatal("BaselineRevisionHash did not change when segment rules changed")
 	}
 
 	// Mutating a flag/override changes the hash even if UpdatedAt is unchanged.

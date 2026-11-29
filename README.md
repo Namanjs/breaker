@@ -158,7 +158,7 @@ Previews bound replay to the most recent `200` runs (`MaxReplayRuns`) and `2000`
 
 Breaker persists an immutable `policy_reviews` record whenever a preview is created (`POST /api/reviews` or `POST /api/assistant/draft`), capturing:
 
-- **`baseline_env_revision`**: Deterministic SHA-256 hash of the normalized Flagsmith environment document (`project_id`, `environment_id`, `updated_at`, `flags`, `segments`, `overrides`).
+- **`baseline_env_revision`**: Deterministic SHA-256 hash of normalized Flagsmith policy state, including flags, segment rules, overrides, and multivariate allocations. Provider timestamps are excluded.
 - **`trace_fingerprint`**: Deterministic SHA-256 hash of the ordered replayed runs, calls, arguments, traits, and dependency metadata.
 - **`reviewed_call_ids`**: Frozen list of `tool_calls.id` values included in the review's replay.
 - **`report_hash`**: Deterministic SHA-256 hash over `baseline_env_revision`, `trace_fingerprint`, canonical `ops`, and the full `DryRunReport`.
@@ -234,6 +234,8 @@ Assistant drafts surface warnings for proposed changes to protected tools, newly
 - `insufficient_evidence` means the sample contains no matching attempts, or the deployment has no usable snapshot.
 
 This verifies gateway decisions for sampled calls. The standalone MCP servers' JSONL files show what executed upstream. Revert returns `409` if a newer active deployment touches the same target, the live target has changed, or the old deployment lacks a saved snapshot.
+
+When upgrading from the timestamp-based revision hash, review pending proposals again. Existing deployments retain their historical evidence under the recorded revision. To collect fresh evidence for the walkthrough, start a new demo using the reset steps above.
 
 ## Multi-Upstream MCP Proxy, Session-Scoped Revocation & Trust Boundary
 

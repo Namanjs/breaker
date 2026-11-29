@@ -1281,6 +1281,10 @@ func TestExternalDemoTwoPersonCLI(t *testing.T) {
 	}
 	depID := fmt.Sprint(deployments[0].ID)
 
+	// A timestamp-only refresh must still attribute the fresh runs to the deployment.
+	mock.setFlag(t, "tool_purge_cache", true, nil)
+	requireOK(t, poller.SyncNow(t.Context()))
+
 	// Retry verification twice with fresh run IDs without re-approving.
 	for attempt := 1; attempt <= 2; attempt++ {
 		verifyOut, err := runCLI("bob-approver-tok", "", "demo", "verify", depID, baselineID, infraLog, notifyLog)
