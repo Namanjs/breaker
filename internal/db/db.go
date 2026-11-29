@@ -20,6 +20,8 @@ type Store struct {
 	tx   pgx.Tx
 }
 
+var ErrDatabaseConnect = errors.New("database connection failed")
+
 func New(ctx context.Context, databaseURL string) (*Store, error) {
 	pool, err := pgxpool.New(ctx, databaseURL)
 	if err != nil {
@@ -32,7 +34,10 @@ func New(ctx context.Context, databaseURL string) (*Store, error) {
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("ping database: %w", err)
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("ping database: %w", ctx.Err())
+		}
+		return nil, fmt.Errorf("ping database: %w", ErrDatabaseConnect)
 	}
 	return &Store{pool: pool}, nil
 }

@@ -24,6 +24,22 @@ func TestNewRedactsInvalidDatabaseURL(t *testing.T) {
 	if strings.Contains(err.Error(), secret) {
 		t.Fatalf("database error leaked password: %v", err)
 	}
+
+	// Ping failures must also avoid echoing username/password/DSN details.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	_, pingErr := New(ctx, "postgres://secret-user:"+secret+"@127.0.0.1:1/secret-db?sslmode=disable")
+	if pingErr == nil {
+		t.Fatal("expected ping failure")
+	}
+	if !errors.Is(pingErr, ErrDatabaseConnect) && !errors.Is(pingErr, context.DeadlineExceeded) {
+		t.Fatalf("unexpected ping error: %v", pingErr)
+	}
+	for _, leaked := range []string{"secret-user", secret, "secret-db"} {
+		if strings.Contains(pingErr.Error(), leaked) {
+			t.Fatalf("database ping error leaked %q: %v", leaked, pingErr)
+		}
+	}
 }
 
 func TestStore(t *testing.T) {
@@ -40,7 +56,7 @@ func TestStore(t *testing.T) {
 		// An explicit URL asks for integration coverage, so connection failures
 		// must fail the test. Skip only when the local default is unavailable.
 		var connectionError *pgconn.ConnectError
-		if !explicitURL && errors.As(err, &connectionError) {
+		if !explicitURL && (errors.Is(err, ErrDatabaseConnect) || errors.As(err, &connectionError)) {
 			t.Skipf("local Breaker Postgres unavailable: %v", err)
 		}
 		t.Fatal(err)

@@ -1,6 +1,7 @@
 package flagsmith
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -139,9 +140,16 @@ func (m *ManagementClient) RevertReviewedOps(ctx context.Context, ops, beforeOps
 		want, wantExists := target.state(deployed)
 		current, exists := target.state(live)
 		if exists != wantExists || (exists && (current.Feature.ID != want.Feature.ID ||
-			current.Enabled != want.Enabled || statePriority(current) != statePriority(want) ||
-			!reflect.DeepEqual(current.Value, want.Value))) {
+			!reflect.DeepEqual(normalizeFeatureState(current, op.SegmentName != ""), normalizeFeatureState(want, op.SegmentName != "")))) {
 			return nil, fmt.Errorf("%w: %s (segment %q)", ErrRevertDrifted, op.FeatureName, op.SegmentName)
+		}
+		if op.SegmentName != "" {
+			depIdx := findSegment(deployed.Project.Segments, op.SegmentName)
+			liveIdx := findSegment(live.Project.Segments, op.SegmentName)
+			if depIdx < 0 || liveIdx < 0 ||
+				!bytes.Equal(canonicalRawJSONOrNull(deployed.Project.Segments[depIdx].Rules), canonicalRawJSONOrNull(live.Project.Segments[liveIdx].Rules)) {
+				return nil, fmt.Errorf("%w: segment %q rules changed", ErrRevertDrifted, op.SegmentName)
+			}
 		}
 	}
 	if len(beforeOps) == 0 {

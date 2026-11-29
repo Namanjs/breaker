@@ -3,6 +3,8 @@ package flagsmith
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 	"time"
@@ -179,4 +181,72 @@ func TestApplyOpsWithBaselineCheckAbortsOnDrift(t *testing.T) {
 	if !result.Synced {
 		t.Fatalf("expected synced apply with current revision, got %+v", result)
 	}
+}
+
+func TestRevertReviewedOpsDetectsMultivariateAndSegmentRuleDrift(t *testing.T) {
+	rawBaseline := readFixture(t)
+	ops := []PolicyOp{transferCap(standardSegment, 1, 50)}
+	deployedRaw, err := PatchEnvironmentDocument(rawBaseline, ops)
+	requireOK(t, err)
+	deployedDoc, err := parseEnvironmentDocument(deployedRaw)
+	requireOK(t, err)
+	beforeOps, err := CaptureBeforeSnapshot(deployedDoc, ops)
+	requireOK(t, err)
+
+	makeMutatedEdge := func(t *testing.T, mutate func(doc map[string]any)) *EdgeClient {
+		t.Helper()
+		var doc map[string]any
+		requireOK(t, json.Unmarshal(deployedRaw, &doc))
+		mutate(doc)
+		mutated, err := json.Marshal(doc)
+		requireOK(t, err)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(mutated)
+		}))
+		t.Cleanup(srv.Close)
+		return NewEdgeClient(srv.URL, "fixture-server")
+	}
+
+	t.Run("rejects revert when multivariate allocations added to target override", func(t *testing.T) {
+		edge := makeMutatedEdge(t, func(doc map[string]any) {
+			project := doc["project"].(map[string]any)
+			for _, segAny := range project["segments"].([]any) {
+				seg := segAny.(map[string]any)
+				if seg["name"] == standardSegment {
+					for _, fsAny := range seg["feature_states"].([]any) {
+						fs := fsAny.(map[string]any)
+						feat := fs["feature"].(map[string]any)
+						if feat["name"] == transferPolicy {
+							fs["multivariate_feature_state_values"] = []map[string]any{
+								{"id": 10, "percentage_allocation": 50, "multivariate_feature_option": map[string]any{"id": 100, "value": "variant-a"}},
+							}
+						}
+					}
+				}
+			}
+		})
+		mgmt := NewManagementClient("http://127.0.0.1:1", "fixture-org", edge)
+		if _, err := mgmt.RevertReviewedOps(t.Context(), ops, beforeOps, deployedRaw); !errors.Is(err, ErrRevertDrifted) {
+			t.Fatalf("expected ErrRevertDrifted on multivariate drift, got %v", err)
+		}
+	})
+
+	t.Run("rejects revert when target segment rules changed", func(t *testing.T) {
+		edge := makeMutatedEdge(t, func(doc map[string]any) {
+			project := doc["project"].(map[string]any)
+			for _, segAny := range project["segments"].([]any) {
+				seg := segAny.(map[string]any)
+				if seg["name"] == standardSegment {
+					seg["rules"] = []map[string]any{
+						{"type": "ALL", "conditions": []map[string]any{{"operator": "EQUAL", "property": "account_tier", "value": "drifted"}}},
+					}
+				}
+			}
+		})
+		mgmt := NewManagementClient("http://127.0.0.1:1", "fixture-org", edge)
+		if _, err := mgmt.RevertReviewedOps(t.Context(), ops, beforeOps, deployedRaw); !errors.Is(err, ErrRevertDrifted) {
+			t.Fatalf("expected ErrRevertDrifted on segment rule drift, got %v", err)
+		}
+	})
 }
