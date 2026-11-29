@@ -255,19 +255,6 @@ function summarizeCall(call: ToolCall): string {
       summary = money ? `Amount ${money}${destination ? ` to ${destination}` : ""}` : destination && `Destination ${destination}`;
       break;
     }
-    case "refund_order": {
-      const order = field("order_id");
-      summary = join(order && `Order ${order}`, money, field("reason"));
-      break;
-    }
-    case "query_ledger": {
-      const account = field("account_id");
-      const start = field("period_start");
-      const end = field("period_end");
-      const period = start && end ? `${start} to ${end}` : start ? `From ${start}` : end ? `Through ${end}` : "";
-      summary = join(account && `Account ${account}`, period);
-      break;
-    }
   }
 
   if (summary) return summary;

@@ -70,7 +70,7 @@ const scenarios: SimulatorScenario[] = [
     tool: "read_cache_status",
     target: "prod",
     payload: 'read_cache_status({ env: "prod" })',
-    flagKey: "policy_read_cache_status",
+    flagKey: "tool_read_cache_status",
     allowed: true,
     latency: "12ms",
     reason: "Read-only tool · passed",
