@@ -148,13 +148,20 @@ func NewGateway(ctx context.Context, cfg config.Config, store *db.Store, edge *f
 		g.server.AddTool(g.tools[name], g.forward)
 	}
 	g.server.AddReceivingMiddleware(g.guard)
-	mcpHandler := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return g.server }, nil)
+	mcpHandler := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return g.server }, &sdk.StreamableHTTPOptions{
+		DisableLocalhostProtection: isPublicBindHost(cfg.Host),
+	})
 	if len(g.clientTokens) > 0 {
 		g.handler = g.requireBearerAuth(mcpHandler)
 	} else {
 		g.handler = mcpHandler
 	}
 	return g, nil
+}
+
+func isPublicBindHost(host string) bool {
+	trimmed := strings.TrimSpace(host)
+	return trimmed != "" && trimmed != "127.0.0.1" && trimmed != "localhost" && trimmed != "::1"
 }
 
 func resolveUpstreamSpecs(cfg config.Config) ([]resolvedUpstream, error) {
