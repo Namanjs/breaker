@@ -185,7 +185,7 @@ func itemBlockedByPolicy(item DryRunItem) bool {
 		policyDecision = item.AfterDecision
 	}
 	if policyDecision != "" {
-		if policyDecision == "ALLOWED" || policyDecision == "CANCELLED_DOWNSTREAM" {
+		if policyDecision == "ALLOWED" {
 			return false
 		}
 		return item.BeforeDecision == "" || item.BeforeDecision == "ALLOWED"

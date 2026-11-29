@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/Namanjs/breaker/internal/flagsmith"
 )
 
 type Poller struct {
@@ -17,9 +19,9 @@ type Poller struct {
 	closed  bool
 	workers sync.WaitGroup
 
-	syncMu    sync.Mutex
-	synced    bool
-	updatedAt string
+	syncMu   sync.Mutex
+	synced   bool
+	revision string
 }
 
 func NewPoller(gateway *Gateway, interval time.Duration) *Poller {
@@ -108,8 +110,9 @@ func (p *Poller) SyncNow(ctx context.Context) error {
 		return err
 	}
 	changes := p.gateway.SyncToolVisibility(doc)
-	updated := !p.synced || p.updatedAt != doc.UpdatedAt
-	p.synced, p.updatedAt = true, doc.UpdatedAt
+	revision := flagsmith.BaselineRevisionHash(doc)
+	updated := !p.synced || p.revision != revision
+	p.synced, p.revision = true, revision
 	p.syncMu.Unlock()
 
 	if updated || len(changes) > 0 {

@@ -74,46 +74,6 @@ func TestChatPreservesToolCallExtraContent(t *testing.T) {
 	}
 }
 
-func TestJSONSchemaFallback(t *testing.T) {
-	for _, reject := range []bool{false, true} {
-		t.Run(fmt.Sprintf("provider_rejects_schema=%t", reject), func(t *testing.T) {
-			var count atomic.Int32
-			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				n := count.Add(1)
-				var input ChatRequest
-				if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input.ResponseFormat == nil {
-					t.Error("missing response format")
-					w.WriteHeader(500)
-					return
-				}
-				if n == 1 {
-					if input.ResponseFormat.Type != "json_schema" || !json.Valid(input.ResponseFormat.JSONSchema) {
-						t.Error("first request did not include its JSON schema")
-					}
-					if reject {
-						http.Error(w, "json_schema is unsupported", 400)
-						return
-					}
-				} else if input.ResponseFormat.Type != "json_object" || input.ResponseFormat.JSONSchema != nil {
-					t.Error("fallback did not request json_object")
-				}
-				fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"{}"}}]}`)
-			}))
-			defer mock.Close()
-			client := NewClient(mock.URL, "fixture-token", "", 0)
-			format := &ResponseFormat{Type: "json_schema", JSONSchema: json.RawMessage(`{"name":"test","schema":{"type":"object"}}`)}
-			got, err := client.Chat(t.Context(), ChatRequest{ResponseFormat: format})
-			want := int32(1)
-			if reject {
-				want = 2
-			}
-			if err != nil || got.Content != "{}" || count.Load() != want || format.Type != "json_schema" {
-				t.Fatalf("unexpected completion: %+v, %v, %d requests", got, err, count.Load())
-			}
-		})
-	}
-}
-
 func TestChatRetryAfter(t *testing.T) {
 	var count atomic.Int32
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

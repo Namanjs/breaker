@@ -3,7 +3,9 @@ package db
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
+	"net/url"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -21,6 +23,11 @@ type Store struct {
 func New(ctx context.Context, databaseURL string) (*Store, error) {
 	pool, err := pgxpool.New(ctx, databaseURL)
 	if err != nil {
+		var parseErr *pgconn.ParseConfigError
+		var urlErr *url.Error
+		if errors.As(err, &parseErr) || errors.As(err, &urlErr) {
+			return nil, errors.New("configure database pool: invalid DATABASE_URL")
+		}
 		return nil, fmt.Errorf("configure database pool: %w", err)
 	}
 	if err := pool.Ping(ctx); err != nil {
@@ -63,7 +70,7 @@ func (s *Store) executor() executor {
 	return s.pool
 }
 
-// WithSeedTransaction serializes demo seed/reset operations and commits their writes together.
+// WithSeedTransaction serializes demo seed operations and commits their writes together.
 func (s *Store) WithSeedTransaction(ctx context.Context, fn func(*Store) error) error {
 	return pgx.BeginFunc(ctx, s.executor(), func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('breaker.demo_seed'))"); err != nil {

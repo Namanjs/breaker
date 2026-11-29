@@ -49,8 +49,7 @@ type FunctionDefinition struct {
 }
 
 type ResponseFormat struct {
-	Type       string          `json:"type"`
-	JSONSchema json.RawMessage `json:"json_schema,omitempty"`
+	Type string `json:"type"`
 }
 
 type ChatRequest struct {
@@ -143,11 +142,6 @@ func (c *Client) Chat(ctx context.Context, request ChatRequest) (Message, error)
 			return result.Choices[0].Message, nil
 		}
 
-		if request.ResponseFormat != nil && request.ResponseFormat.Type == "json_schema" &&
-			(status == 400 || status == 422) {
-			request.ResponseFormat = &ResponseFormat{Type: "json_object"}
-			continue
-		}
 		if retries == 3 || !retryable(status) {
 			// Provider error bodies and transport errors may reflect credentials.
 			return Message{}, fmt.Errorf("LLM chat request failed (HTTP %d)", status)

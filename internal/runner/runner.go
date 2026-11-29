@@ -516,7 +516,7 @@ func (r *Runner) handleTask(b *batch, list *toolList, headers *taskTransport, t 
 			depKind, dependsOnStep := callDependency(name, writeTool, readStep, writeStep, writeSucceeded)
 			headers.setDependency(depKind, dependsOnStep)
 
-			// Wait for an in-flight mutation to settle before Stop lets reset touch its rows.
+			// Wait for an in-flight mutation to settle before Stop completes.
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(b.ctx), 40*time.Second)
 			result, err := list.session.CallTool(ctx, &sdk.CallToolParams{Name: name, Arguments: args})
 			cancel()

@@ -164,7 +164,7 @@ func TestGateway(t *testing.T) {
 		{RecordID: "prod-service", Kind: "service", Env: "prod", Tier: "vip", Status: "active"},
 		{RecordID: "staging-service", Kind: "service", Env: "staging", Tier: "standard", Status: "active"},
 	} {
-		requireOK(t, store.UpsertRecord(ctx, order))
+		requireOK(t, store.InsertRecordIfMissing(ctx, order))
 	}
 
 	mock := newEdgeMock(t)
@@ -437,7 +437,7 @@ func TestGenericHeaderTraits(t *testing.T) {
 			t.Fatalf("send_message result = %+v", result)
 		}
 	}
-	runs, err := store.ListRunsWithCalls(ctx, "live")
+	runs, err := store.ListRecentRunsWithCalls(ctx, "live", db.MaxReplayRuns)
 	requireOK(t, err)
 	if len(runs) != 1 || runs[0].RunID == "" || len(runs[0].Calls) != 2 {
 		t.Fatalf("external client trace = %+v", runs)
@@ -677,10 +677,10 @@ func TestTrustBoundaryAndDependencyHeaders(t *testing.T) {
 	store := isolatedStore(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
-	requireOK(t, store.UpsertRecord(ctx, db.OpsRecord{
+	requireOK(t, store.InsertRecordIfMissing(ctx, db.OpsRecord{
 		RecordID: "prod-service", Kind: "service", Env: "prod", Tier: "vip", Status: "active",
 	}))
-	requireOK(t, store.UpsertRecord(ctx, db.OpsRecord{
+	requireOK(t, store.InsertRecordIfMissing(ctx, db.OpsRecord{
 		RecordID: "staging-service", Kind: "service", Env: "staging", Tier: "standard", Status: "active",
 	}))
 
@@ -1086,7 +1086,7 @@ func decodeObject(t *testing.T, raw []byte) map[string]any {
 
 func traceRun(t *testing.T, ctx context.Context, store *db.Store, id string) db.RunWithCalls {
 	t.Helper()
-	runs, err := store.ListRunsWithCalls(ctx, "live")
+	runs, err := store.ListRecentRunsWithCalls(ctx, "live", db.MaxReplayRuns)
 	requireOK(t, err)
 	for _, run := range runs {
 		if run.RunID == id {
@@ -1152,5 +1152,88 @@ func TestExternalUpstreamCredentialInheritanceIsolation(t *testing.T) {
 	}
 	if got["UPSTREAM_EXPLICIT_TOKEN"] != "scoped-123" {
 		t.Fatalf("expected explicit upstream env UPSTREAM_EXPLICIT_TOKEN=scoped-123, got %q", got["UPSTREAM_EXPLICIT_TOKEN"])
+	}
+}
+
+func TestPollerSyncNowPolicyRevisionTracking(t *testing.T) {
+	store := isolatedStore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	makeDoc := func(updatedAt, segmentValue string, echoEnabled bool) []byte {
+		return []byte(fmt.Sprintf(`{
+			"id":17,"api_key":"fixture-environment-key","updated_at":%q,
+			"project":{"id":23,"organisation":{"id":1},"segments":[
+				{"id":31,"name":"vip_accounts","rules":[{"type":"ALL","conditions":[{"operator":"EQUAL","property_":"account_tier","value":%q}]}],
+				 "feature_states":[]}
+			]},
+			"feature_states":[
+				{"django_id":111,"enabled":%t,"feature":{"id":111,"name":"tool_echo_message","type":"STANDARD"},"feature_state_value":null}
+			]
+		}`, updatedAt, segmentValue, echoEnabled))
+	}
+
+	mock := newEdgeMock(t)
+	initialDoc := makeDoc("2026-11-29T10:00:00Z", "vip", true)
+	mock.document.Store(&initialDoc)
+	edge := flagsmith.NewEdgeClient(mock.URL, "test-server-key")
+
+	var eventMu sync.Mutex
+	var syncEvents []Event
+	cfg := config.Config{UpstreamCmd: strconv.Quote(os.Args[0]) + ` store-mcp "generic upstream"`}
+	gateway, err := NewGateway(ctx, cfg, store, edge, HeaderAndArgResolver{}, func(event Event) {
+		if event.Type != "flagsmith_sync" {
+			return
+		}
+		eventMu.Lock()
+		defer eventMu.Unlock()
+		syncEvents = append(syncEvents, event)
+	})
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, gateway.Close()) })
+
+	poller := NewPoller(gateway, 0)
+	t.Cleanup(poller.Close)
+
+	syncCount := func() int {
+		eventMu.Lock()
+		defer eventMu.Unlock()
+		return len(syncEvents)
+	}
+
+	// 1. Initial sync emits flagsmith_sync.
+	requireOK(t, poller.SyncNow(ctx))
+	if got := syncCount(); got != 1 {
+		t.Fatalf("initial sync emitted %d flagsmith_sync events, want 1", got)
+	}
+
+	// 2. Timestamp-only CDN churn with identical policy state must NOT emit a spurious event.
+	timestampOnly := makeDoc("2026-11-29T10:00:05Z", "vip", true)
+	mock.document.Store(&timestampOnly)
+	requireOK(t, poller.SyncNow(ctx))
+	if got := syncCount(); got != 1 {
+		t.Fatalf("timestamp-only update emitted spurious flagsmith_sync (%d events, want 1)", got)
+	}
+
+	// 3. Segment-rule change under the SAME timestamp (with no tool visibility change) MUST emit flagsmith_sync.
+	segmentChanged := makeDoc("2026-11-29T10:00:05Z", "enterprise", true)
+	mock.document.Store(&segmentChanged)
+	requireOK(t, poller.SyncNow(ctx))
+	if got := syncCount(); got != 2 {
+		t.Fatalf("segment-rule change under same timestamp did not emit flagsmith_sync (%d events, want 2)", got)
+	}
+
+	// 4. Repeating the unchanged state emits nothing.
+	requireOK(t, poller.SyncNow(ctx))
+	if got := syncCount(); got != 2 {
+		t.Fatalf("unchanged resync emitted spurious flagsmith_sync (%d events, want 2)", got)
+	}
+
+	// 5. Flag state change under the same timestamp also emits flagsmith_sync.
+	flagChanged := makeDoc("2026-11-29T10:00:05Z", "enterprise", false)
+	mock.document.Store(&flagChanged)
+	requireOK(t, poller.SyncNow(ctx))
+	if got := syncCount(); got != 3 {
+		t.Fatalf("flag change under same timestamp did not emit flagsmith_sync (%d events, want 3)", got)
 	}
 }

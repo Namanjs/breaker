@@ -203,7 +203,7 @@ func TestRunnerIntegration(t *testing.T) {
 			t.Fatalf("MCP session count = %d, want 1", sessionCount)
 		}
 
-		runs, err := store.ListRunsWithCalls(t.Context(), "live")
+		runs, err := store.ListRecentRunsWithCalls(t.Context(), "live", db.MaxReplayRuns)
 		requireOK(t, err)
 		if len(runs) != 4 {
 			t.Fatalf("live runs = %d, want 4", len(runs))
@@ -290,7 +290,7 @@ func TestRunnerIntegration(t *testing.T) {
 			return event.Type == "run_update" && event.Run.RunID == runID && event.Run.Status == "stopped"
 		})
 		awaitState(t, events, "stopped")
-		runs, err := store.ListRunsWithCalls(t.Context(), "live")
+		runs, err := store.ListRecentRunsWithCalls(t.Context(), "live", db.MaxReplayRuns)
 		requireOK(t, err)
 		if !slices.ContainsFunc(runs, func(run db.RunWithCalls) bool {
 			return run.RunID == runID && run.Status == "stopped" && len(run.Calls) == 0
@@ -797,7 +797,7 @@ func TestRunnerClientTokenAuth(t *testing.T) {
 			t.Fatal("expected authenticated /mcp requests")
 		}
 
-		runs, err := store.ListRunsWithCalls(t.Context(), "live")
+		runs, err := store.ListRecentRunsWithCalls(t.Context(), "live", db.MaxReplayRuns)
 		requireOK(t, err)
 		if len(runs) != 4 {
 			t.Fatalf("live runs = %d, want 4", len(runs))
@@ -876,7 +876,7 @@ func TestUnexpectedToolCallLeavesDependencyUnknown(t *testing.T) {
 	})
 	requireOK(t, err)
 
-	runs, err := store.ListRunsWithCalls(t.Context(), "live")
+	runs, err := store.ListRecentRunsWithCalls(t.Context(), "live", db.MaxReplayRuns)
 	requireOK(t, err)
 	idx := slices.IndexFunc(runs, func(run db.RunWithCalls) bool { return run.RunID == runID })
 	if idx == -1 {

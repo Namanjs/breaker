@@ -105,7 +105,7 @@ func TestSeedAll(t *testing.T) {
 		requireOK(t, err)
 		order, err := store.GetRecord(ctx, "REC-2001")
 		requireOK(t, err)
-		runs, err := store.ListRunsWithCalls(ctx, "live")
+		runs, err := store.ListRecentRunsWithCalls(ctx, "live", db.MaxReplayRuns)
 		requireOK(t, err)
 		if order.TransferredAmount != 180 || len(runs) != 1 || len(runs[0].Calls) != 1 {
 			t.Fatal("setup changed existing live activity")
@@ -123,7 +123,7 @@ func verifySeed(t *testing.T, ctx context.Context, store *db.Store) {
 	if !slices.Equal(orders, expected) {
 		t.Fatalf("unexpected seeded orders: %+v", orders)
 	}
-	runs, err := store.ListRunsWithCalls(ctx, "seeded")
+	runs, err := store.ListRecentRunsWithCalls(ctx, "seeded", db.MaxReplayRuns)
 	requireOK(t, err)
 	if len(runs) != 6 {
 		t.Fatalf("expected six seeded runs, got %d", len(runs))

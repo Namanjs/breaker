@@ -147,7 +147,7 @@ func TestConsoleAPI(t *testing.T) {
 			t.Fatal("expected live Flagsmith flag")
 		}
 		for _, origin := range []string{"http://localhost:5173", "http://127.0.0.1:5173", "https://foreign.example"} {
-			req := httptest.NewRequest("OPTIONS", "/api/demo/reset", nil)
+			req := httptest.NewRequest("OPTIONS", "/api/demo/run-batch", nil)
 			req.Header.Set("Origin", origin)
 			res := httptest.NewRecorder()
 			handler.ServeHTTP(res, req)
@@ -247,7 +247,7 @@ func TestConsoleAPI(t *testing.T) {
 	t.Run("removed_reset_preserves_live_data", func(t *testing.T) {
 		requireOK(t, store.UpsertAgentRun(t.Context(), db.AgentRun{RunID: "keep-me", Source: "live", Status: "completed"}))
 		request(t, handler, "POST", "/api/demo/reset", "", 404, nil)
-		runs, err := store.ListRunsWithCalls(t.Context(), "live")
+		runs, err := store.ListRecentRunsWithCalls(t.Context(), "live", db.MaxReplayRuns)
 		requireOK(t, err)
 		if len(runs) != 1 || runs[0].RunID != "keep-me" {
 			t.Fatalf("expected live data to survive, got %+v", runs)
@@ -523,6 +523,15 @@ func isolatedStoreAndDSN(t *testing.T) (*db.Store, string) {
 	t.Cleanup(store.Close)
 	requireOK(t, store.Migrate(ctx))
 	return store, isolated.String()
+}
+
+func deleteLiveRuns(t *testing.T, dsn string) {
+	t.Helper()
+	conn, err := pgx.Connect(t.Context(), dsn)
+	requireOK(t, err)
+	defer func() { requireOK(t, conn.Close(context.Background())) }()
+	_, err = conn.Exec(t.Context(), "DELETE FROM agent_runs WHERE source = 'live'")
+	requireOK(t, err)
 }
 
 func mockFlagsmith(t *testing.T) string {
@@ -813,7 +822,7 @@ func requireOK(t *testing.T, err error) {
 }
 
 func TestPolicyReviewsAndDriftSafety(t *testing.T) {
-	store := isolatedStore(t)
+	store, dsn := isolatedStoreAndDSN(t)
 	_, err := seed.SeedAll(t.Context(), store)
 	requireOK(t, err)
 	edgeURL, setAutoApprove, writeCount := newStatefulMockFlagsmith(t)
@@ -968,7 +977,7 @@ func TestPolicyReviewsAndDriftSafety(t *testing.T) {
 	if len(vanishCreate.Review.ReviewedCallIDs) != 17 {
 		t.Fatalf("expected 17 frozen call IDs, got %d", len(vanishCreate.Review.ReviewedCallIDs))
 	}
-	requireOK(t, store.DeleteLiveRuns(t.Context()))
+	deleteLiveRuns(t, dsn)
 	writesBefore = writeCount()
 	var traceDrift reviewDriftResponse
 	request(t, handler, "POST", fmt.Sprintf("/api/reviews/%d/approve", vanishCreate.Review.ID), `{"reviewed_by":"naman@ops"}`, 409, &traceDrift)

@@ -619,7 +619,7 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 			t.Fatalf("unexpected baseline notify.jsonl entries: %+v", notifyEntries)
 		}
 
-		runs, err := store.ListRunsWithCalls(ctx, "live")
+		runs, err := store.ListRecentRunsWithCalls(ctx, "live", db.MaxReplayRuns)
 		requireOK(t, err)
 		var baselineRun *db.RunWithCalls
 		for i := range runs {
@@ -691,7 +691,7 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 			t.Fatalf("unexpected DryRunReport counts: %+v", report)
 		}
 
-		// Verify ReadOnlyHint from read_cache_status works cleanly with zero-collateral guard evaluation.
+		// Verify ReadOnlyHint from read_cache_status works cleanly with review guard evaluation.
 		var reviewOps []flagsmith.PolicyOp
 		requireOK(t, json.Unmarshal(review1.OpsJSON, &reviewOps))
 		var readOnlyTools []string
@@ -905,7 +905,7 @@ func TestPredictionVsRealityTwoExternalUpstreams(t *testing.T) {
 		}
 
 		// Verify DB calls are stamped with deployedPolicy.EffectivePolicyRevision.
-		liveRuns, err := store.ListRunsWithCalls(ctx, "live")
+		liveRuns, err := store.ListRecentRunsWithCalls(ctx, "live", db.MaxReplayRuns)
 		requireOK(t, err)
 		var postRun *db.RunWithCalls
 		for i := range liveRuns {

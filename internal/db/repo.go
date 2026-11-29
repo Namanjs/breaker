@@ -119,34 +119,15 @@ const (
 
 const recordColumns = "record_id, kind, owner_name, tier, env, title, amount, transferred_amount, status"
 const runColumns = "run_id, source, agent_id, env, record_id, tier, task_id, request_message, final_reply, status, created_at"
-const callColumns = `id, run_id, step_index, tool_name, arguments_json, resolved_traits_json, decision,
-	block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json,
-	dependency_kind, depends_on_step, policy_revision, created_at`
 const deploymentColumns = `id, prompt, summary, rationale, ops_json, before_snapshot_json, what_if_summary_json,
 	status, approval_mode, review_id, proposed_by, approved_by, effective_policy_revision, deployed_env_json, baseline_env_json, expected_env_json, published_at, created_at, rolled_back_at`
 const reviewColumns = `id, prompt, summary, rationale, ops_json, baseline_env_revision, trace_fingerprint,
 	reviewed_call_ids, report_json, report_hash, status, proposed_by, author_authenticated, reviewed_by, superseded_by_review_id, deployment_id, created_at, decided_at`
 
-func (s *Store) UpsertRecord(ctx context.Context, record OpsRecord) error {
-	return s.insertRecord(ctx, record, `DO UPDATE SET
-  kind = EXCLUDED.kind,
-  owner_name = EXCLUDED.owner_name,
-  tier = EXCLUDED.tier,
-  env = EXCLUDED.env,
-  title = EXCLUDED.title,
-  amount = EXCLUDED.amount,
-  transferred_amount = EXCLUDED.transferred_amount,
-  status = EXCLUDED.status`)
-}
-
 func (s *Store) InsertRecordIfMissing(ctx context.Context, record OpsRecord) error {
-	return s.insertRecord(ctx, record, "DO NOTHING")
-}
-
-func (s *Store) insertRecord(ctx context.Context, record OpsRecord, onConflict string) error {
 	_, err := s.executor().Exec(ctx, `
   INSERT INTO ops_records (`+recordColumns+`) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-  ON CONFLICT (record_id) `+onConflict,
+  ON CONFLICT (record_id) DO NOTHING`,
 		record.RecordID, record.Kind, record.OwnerName, record.Tier, record.Env, record.Title, record.Amount, record.TransferredAmount, record.Status)
 	return err
 }
@@ -245,11 +226,6 @@ func (s *Store) InsertToolCall(ctx context.Context, call ToolCall) (int64, error
 	return id, err
 }
 
-// ListRunsWithCalls lists recent runs with their calls, bounded by MaxReplayRuns.
-func (s *Store) ListRunsWithCalls(ctx context.Context, sourceFilter string) ([]RunWithCalls, error) {
-	return s.ListRecentRunsWithCalls(ctx, sourceFilter, MaxReplayRuns)
-}
-
 // ListRecentRunsWithCalls lists up to maxRuns recent runs with their calls,
 // enforcing MaxReplayCalls directly in SQL so unbounded call lists are never
 // aggregated into JSONB before Go receives them.
@@ -322,10 +298,6 @@ func (s *Store) ListRunsByCallIDs(ctx context.Context, callIDs []int64) ([]RunWi
 	return runs, err
 }
 
-func (s *Store) GetToolCall(ctx context.Context, id int64) (ToolCall, error) {
-	return queryOne[ToolCall](ctx, s, "SELECT "+callColumns+" FROM tool_calls WHERE id = $1", id)
-}
-
 // ListLiveCallsByRevisionSince returns live tool calls for one revision recorded at
 // or after since, newest first and bounded by limit.
 func (s *Store) ListLiveCallsByRevisionSince(ctx context.Context, since time.Time, revision string, limit int) ([]ObservedCall, error) {
@@ -348,11 +320,6 @@ func (s *Store) ListLiveCallsByRevisionSince(ctx context.Context, since time.Tim
 		calls = []ObservedCall{}
 	}
 	return calls, err
-}
-
-func (s *Store) DeleteLiveRuns(ctx context.Context) error {
-	_, err := s.executor().Exec(ctx, "DELETE FROM agent_runs WHERE source = 'live'")
-	return err
 }
 
 var ErrReviewNotPending = errors.New("policy review is not pending")

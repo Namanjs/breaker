@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +14,17 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+func TestNewRedactsInvalidDatabaseURL(t *testing.T) {
+	const secret = "super-secret-db-password"
+	_, err := New(t.Context(), "postgres://breaker:"+secret+"@127.0.0.1:invalid/breaker")
+	if err == nil {
+		t.Fatal("expected invalid DATABASE_URL error")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("database error leaked password: %v", err)
+	}
+}
 
 func TestStore(t *testing.T) {
 	databaseURL := os.Getenv("DATABASE_URL")
@@ -64,9 +76,10 @@ func TestStore(t *testing.T) {
 	t.Run("ops records", func(t *testing.T) {
 		order := OpsRecord{RecordID: "order-1", Kind: "account", Env: "prod", OwnerName: "Test Customer", Tier: "vip",
 			Title: "Test Item", Amount: 0.30, Status: "paid"}
-		requireOK(t, store.UpsertRecord(ctx, order))
-		order.Tier = "standard"
-		requireOK(t, store.UpsertRecord(ctx, order))
+		requireOK(t, store.InsertRecordIfMissing(ctx, order))
+		duplicate := order
+		duplicate.Tier = "standard"
+		requireOK(t, store.InsertRecordIfMissing(ctx, duplicate))
 		got, err := store.GetRecord(ctx, order.RecordID)
 		requireOK(t, err)
 		if got != order {
@@ -127,20 +140,20 @@ func TestStore(t *testing.T) {
 			ResponseJSON: json.RawMessage("{}"), DependencyKind: "dependent", DependsOnStep: &stepOne}
 		thirdID, err := store.InsertToolCall(ctx, depCall)
 		requireOK(t, err)
-		gotFirst, err := store.GetToolCall(ctx, firstID)
+		gotFirst, err := getToolCall(ctx, store, firstID)
 		requireOK(t, err)
 		if gotFirst.DependencyKind != "unknown" || gotFirst.DependsOnStep != nil {
 			t.Fatalf("expected default dependency metadata, got %+v", gotFirst)
 		}
-		gotCall, err := store.GetToolCall(ctx, secondID)
+		gotCall, err := getToolCall(ctx, store, secondID)
 		requireOK(t, err)
 		var arguments map[string]string
 		requireOK(t, json.Unmarshal(gotCall.ArgumentsJSON, &arguments))
 		if gotCall.StepIndex != 2 || arguments["record_id"] != run.RecordID || gotCall.PolicySnapshotJSON != nil ||
 			gotCall.DependencyKind != "independent" || gotCall.DependsOnStep != nil {
-			t.Fatalf("GetToolCall() = %+v, arguments = %v", gotCall, arguments)
+			t.Fatalf("getToolCall() = %+v, arguments = %v", gotCall, arguments)
 		}
-		gotDep, err := store.GetToolCall(ctx, thirdID)
+		gotDep, err := getToolCall(ctx, store, thirdID)
 		requireOK(t, err)
 		if gotDep.DependencyKind != "dependent" || gotDep.DependsOnStep == nil || *gotDep.DependsOnStep != stepOne {
 			t.Fatalf("expected dependent metadata, got %+v", gotDep)
@@ -148,11 +161,11 @@ func TestStore(t *testing.T) {
 
 		reply := "Record inspected."
 		requireOK(t, store.UpdateAgentRun(ctx, run.RunID, &reply, "completed"))
-		runs, err := store.ListRunsWithCalls(ctx, "live")
+		runs, err := store.ListRecentRunsWithCalls(ctx, "live", MaxReplayRuns)
 		requireOK(t, err)
 		if len(runs) != 1 || runs[0].RunID != run.RunID || runs[0].Status != "completed" ||
 			runs[0].FinalReply == nil || *runs[0].FinalReply != reply {
-			t.Fatalf("ListRunsWithCalls(live) = %+v", runs)
+			t.Fatalf("ListRecentRunsWithCalls(live) = %+v", runs)
 		}
 		calls := runs[0].Calls
 		if len(calls) != 3 || calls[0].ID != firstID || calls[1].ID != secondID || calls[2].ID != thirdID ||
@@ -161,11 +174,11 @@ func TestStore(t *testing.T) {
 			calls[2].DependencyKind != "dependent" || calls[2].DependsOnStep == nil || *calls[2].DependsOnStep != stepOne {
 			t.Fatalf("expected calls in step order with dependency metadata, got %+v", calls)
 		}
-		requireOK(t, store.DeleteLiveRuns(ctx))
-		if _, err := store.GetToolCall(ctx, secondID); !errors.Is(err, pgx.ErrNoRows) {
+		deleteLiveRuns(t, ctx, store)
+		if _, err := getToolCall(ctx, store, secondID); !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatalf("deleted run's tool call lookup returned %v, want pgx.ErrNoRows", err)
 		}
-		runs, err = store.ListRunsWithCalls(ctx, "")
+		runs, err = store.ListRecentRunsWithCalls(ctx, "", MaxReplayRuns)
 		requireOK(t, err)
 		if len(runs) != 1 || runs[0].RunID != seeded.RunID || runs[0].Calls == nil || len(runs[0].Calls) != 0 {
 			t.Fatalf("expected the seeded run with an empty call list, got %+v", runs)
@@ -185,7 +198,7 @@ func TestStore(t *testing.T) {
 		call := ToolCall{ToolName: "transfer_funds", Decision: "ALLOWED",
 			ArgumentsJSON: json.RawMessage("{}"), ResolvedTraitsJSON: json.RawMessage("{}"), ResponseJSON: json.RawMessage("{}")}
 		requireOK(t, store.RecordRunToolCall(ctx, run, &call, func(count int) error { return nil }))
-		got, err := store.GetToolCall(ctx, call.ID)
+		got, err := getToolCall(ctx, store, call.ID)
 		requireOK(t, err)
 		if got.DependencyKind != "unknown" {
 			t.Fatalf("expected default dependency_kind=unknown, got %+v", got)
@@ -194,14 +207,14 @@ func TestStore(t *testing.T) {
 			t.Fatal("run ID was reused across sources")
 		}
 		for source, want := range map[string]int{"": 2, "seeded": 1, "live": 1, "all": 2, "unknown": 0} {
-			runs, err := store.ListRunsWithCalls(ctx, source)
+			runs, err := store.ListRecentRunsWithCalls(ctx, source, MaxReplayRuns)
 			requireOK(t, err)
 			if len(runs) != want {
 				t.Fatalf("source %q returned %+v, want %d runs", source, runs, want)
 			}
 		}
-		requireOK(t, store.DeleteLiveRuns(ctx))
-		if _, err := store.GetToolCall(ctx, call.ID); !errors.Is(err, pgx.ErrNoRows) {
+		deleteLiveRuns(t, ctx, store)
+		if _, err := getToolCall(ctx, store, call.ID); !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatalf("deleted live tool call lookup = %v", err)
 		}
 	})
@@ -217,7 +230,7 @@ func TestStore(t *testing.T) {
 		if len(deployments) != 1 || deployments[0].ID != id || deployments[0].Status != "applied" || deployments[0].ApprovalMode != "human_approved" {
 			t.Fatalf("ListPolicyDeployments() = %+v", deployments)
 		}
-		autoDeployment := PolicyDeployment{Prompt: "Auto-guard standard transfers", Summary: "Standard cap", Rationale: "Zero-collateral guard",
+		autoDeployment := PolicyDeployment{Prompt: "Auto-guard standard transfers", Summary: "Standard cap", Rationale: "Automated guard",
 			OpsJSON: json.RawMessage("[]"), BeforeSnapshotJSON: json.RawMessage("{}"),
 			WhatIfSummaryJSON: json.RawMessage("{}"), Status: "applied", ApprovalMode: "autonomous_guard"}
 		autoID, err := store.InsertPolicyDeployment(ctx, autoDeployment)
@@ -368,7 +381,7 @@ func TestStore(t *testing.T) {
 	})
 
 	t.Run("ListRunsByCallIDs freezes exact calls across new runs and new steps", func(t *testing.T) {
-		requireOK(t, store.DeleteLiveRuns(ctx))
+		deleteLiveRuns(t, ctx, store)
 		requireOK(t, store.DeleteSeededRuns(ctx))
 
 		t1 := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
@@ -432,7 +445,7 @@ func TestStore(t *testing.T) {
 	})
 
 	t.Run("policy revision attribution and ListLiveCallsByRevisionSince", func(t *testing.T) {
-		requireOK(t, store.DeleteLiveRuns(ctx))
+		deleteLiveRuns(t, ctx, store)
 		requireOK(t, store.DeleteSeededRuns(ctx))
 
 		t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
@@ -496,6 +509,20 @@ func TestStore(t *testing.T) {
 			t.Fatalf("bounded ListLiveCallsByRevisionSince(limit=2) = %+v", bounded)
 		}
 	})
+}
+
+func getToolCall(ctx context.Context, store *Store, id int64) (ToolCall, error) {
+	return queryOne[ToolCall](ctx, store, `
+		SELECT id, run_id, step_index, tool_name, arguments_json, resolved_traits_json, decision,
+			block_reason, matched_flag, matched_segment, policy_snapshot_json, response_json,
+			dependency_kind, depends_on_step, policy_revision, created_at
+		FROM tool_calls WHERE id = $1`, id)
+}
+
+func deleteLiveRuns(t *testing.T, ctx context.Context, store *Store) {
+	t.Helper()
+	_, err := store.executor().Exec(ctx, "DELETE FROM agent_runs WHERE source = 'live'")
+	requireOK(t, err)
 }
 
 func requireOK(t *testing.T, err error) {

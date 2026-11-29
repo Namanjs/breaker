@@ -100,7 +100,7 @@ The second MCP run in either mode should report:
 
 The command checks both JSONL files for those outcomes, reports the gateway's deployment verification, and prints the elapsed time.
 
-**Demo reset:** To run again or switch between 2A and 2B, stop `breaker serve`, create a fresh database, rerun `"$demo_dir/breaker" setup --external` in the dedicated Flagsmith environment, and restart `breaker serve` with your chosen `BREAKER_OPERATOR_TOKENS` setting (changing operator roles always requires a server restart).
+**Resetting the demo:** To run again or switch between 2A and 2B, stop `breaker serve`, create a fresh database, rerun `"$demo_dir/breaker" setup --external` in the dedicated Flagsmith environment, and restart `breaker serve` with your chosen `BREAKER_OPERATOR_TOKENS` setting (changing operator roles always requires a server restart).
 
 ## Architecture
 
@@ -238,7 +238,7 @@ Assistant drafts surface warnings for proposed changes to protected tools, newly
 
 This verifies gateway decisions for sampled calls. The standalone MCP servers' JSONL files show what executed upstream. Revert returns `409` if a newer active deployment touches the same target, the live target has changed, or the old deployment lacks a saved snapshot.
 
-When upgrading from the timestamp-based revision hash, review pending proposals again. Existing deployments retain their historical evidence under the recorded revision. To collect fresh evidence for the walkthrough, start a new demo using the reset steps above.
+When upgrading from the timestamp-based revision hash, review pending proposals again. Existing deployments retain their historical evidence under the recorded revision. To collect fresh evidence for the walkthrough, start a new demo using the steps above.
 
 ## Multi-Upstream MCP Proxy, Session-Scoped Revocation & Trust Boundary
 
@@ -334,7 +334,7 @@ When `BREAKER_OPERATOR_TOKENS` is set, all `/api/*` routes require `Authorizatio
 
 | Path | What lives there |
 | --- | --- |
-| `cmd/breaker` | CLI (`serve`, `store-mcp`, `setup`, `verify-flagsmith`) and HTTP server wiring |
+| `cmd/breaker` | CLI (`serve`, `store-mcp`, `setup`, `demo`, `verify-flagsmith`) and HTTP server wiring |
 | `cmd/example-infra-mcp` | Standalone stdio MCP server (`purge_cache`, `read_cache_status`) with JSONL execution logging |
 | `cmd/example-notify-mcp` | Standalone stdio MCP server (`send_confirmation`, `post_incident_update`) with JSONL execution logging |
 | `internal/config` | Environment config loading and validation (`UPSTREAMS`, `UPSTREAM_CMD`, `BREAKER_CLIENT_TOKENS`, `BREAKER_DEMO_CLIENT_TOKEN`, `BREAKER_OPERATOR_TOKENS`, `BREAKER_PROTECTED_TOOLS`, `CORS_ORIGINS`) |
