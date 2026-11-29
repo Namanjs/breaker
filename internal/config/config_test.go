@@ -47,7 +47,7 @@ func TestLoadDefaults(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Load() = %+v, want %+v", got, want)
 	}
-	if got.RequireFlagsmithServerKey() == nil || got.RequireFlagsmithOrgKey() == nil || got.RequireLLMKey() == nil {
+	if got.RequireFlagsmithServerKey() == nil || got.RequireFlagsmithOrgKey() == nil {
 		t.Fatal("expected validation to require missing API keys")
 	}
 }
@@ -98,21 +98,10 @@ GEMINI_API_KEY=gemini-example
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Load() = %+v, want %+v", got, want)
 	}
-	for _, validate := range []func() error{got.RequireFlagsmithServerKey, got.RequireFlagsmithOrgKey, got.RequireLLMKey} {
+	for _, validate := range []func() error{got.RequireFlagsmithServerKey, got.RequireFlagsmithOrgKey} {
 		if err := validate(); err != nil {
 			t.Error(err)
 		}
-	}
-}
-
-func TestRequireLLMKeyPerRoute(t *testing.T) {
-	cfg := Config{CopilotLLMAPIKey: "copilot-example"}
-	if cfg.RequireLLMKey() == nil {
-		t.Fatal("expected an error for the missing support key")
-	}
-	cfg.SupportLLMAPIKey = "support-example"
-	if err := cfg.RequireLLMKey(); err != nil {
-		t.Fatal(err)
 	}
 }
 

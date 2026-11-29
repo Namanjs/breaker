@@ -89,12 +89,6 @@ func transientTraits(traits map[string]any) []*sdk.Trait {
 	return result
 }
 
-func (e *EdgeClient) WaitForEdgeSync(ctx context.Context, previousUpdatedAt string, timeout time.Duration) ([]byte, *EnvironmentDocument, error) {
-	return e.waitForDocument(ctx, timeout, func(doc *EnvironmentDocument) bool {
-		return doc.UpdatedAt != "" && doc.UpdatedAt != previousUpdatedAt
-	})
-}
-
 func (e *EdgeClient) waitForDocument(ctx context.Context, timeout time.Duration, ready func(*EnvironmentDocument) bool) ([]byte, *EnvironmentDocument, error) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second

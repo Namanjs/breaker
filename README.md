@@ -8,6 +8,17 @@ Breaker is a Streamable HTTP MCP gateway and Flagsmith policy engine that sits b
 
 An agent purges a production cache, confirms the purge, and posts a separate incident update. Use Breaker to preview a rule that blocks the production purge while preserving the update and staging access. The two example MCP servers simulate those actions and write their own execution logs.
 
+### Run the test without cloud credentials
+
+Run the credential-free smoke test immediately with local Postgres and both real MCP subprocesses, using a fixture in place of Flagsmith Cloud:
+
+```sh
+docker compose up -d --wait
+go test -race -run TestPredictionVsRealityTwoExternalUpstreams ./internal/api
+```
+
+### Flagsmith Cloud setup
+
 Use Go 1.27+, Docker Compose, a fresh Flagsmith demo environment, and a Gemini API key. Copy `.env.example` to `.env` and set `FLAGSMITH_SERVER_KEY` (a server-side SDK key for that environment), `FLAGSMITH_ORG_API_KEY`, and `GEMINI_API_KEY`. Setup writes the six demo flag defaults in the selected environment, so use an environment dedicated to this walkthrough.
 
 ### 1. Shared setup
@@ -90,15 +101,6 @@ The second MCP run in either mode should report:
 The command checks both JSONL files for those outcomes, reports the gateway's deployment verification, and prints the elapsed time.
 
 **Demo reset:** To run again or switch between 2A and 2B, stop `breaker serve`, create a fresh database, rerun `"$demo_dir/breaker" setup --external` in the dedicated Flagsmith environment, and restart `breaker serve` with your chosen `BREAKER_OPERATOR_TOKENS` setting (changing operator roles always requires a server restart).
-
-### Run the test without cloud credentials
-
-```sh
-docker compose up -d --wait
-go test -race -run TestPredictionVsRealityTwoExternalUpstreams ./internal/api
-```
-
-The test uses local Postgres and both real MCP subprocesses, with a fixture in place of Flagsmith Cloud.
 
 ## Architecture
 
@@ -231,6 +233,7 @@ Assistant drafts surface warnings for proposed changes to protected tools, newly
 
 - `verified` means the sampled policy outcomes matched and include at least one expected block.
 - `regression_detected` means the sample contains an unexpected allow, unexpected denial, or mismatched block.
+- `out_of_scope_discrepancy` means targeted flags matched, but sampled calls governed by flags outside the deployment's changed targets disagreed with the saved snapshot.
 - `insufficient_evidence` means the sample contains no matching attempts, or the deployment has no usable snapshot.
 
 This verifies gateway decisions for sampled calls. The standalone MCP servers' JSONL files show what executed upstream. Revert returns `409` if a newer active deployment touches the same target, the live target has changed, or the old deployment lacks a saved snapshot.

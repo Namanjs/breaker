@@ -286,18 +286,6 @@ func (c Config) RequireFlagsmithOrgKey() error {
 	return nil
 }
 
-// RequireLLMKey checks the effective key for both routes.
-func (c Config) RequireLLMKey() error {
-	if envKeyMissing(c.CopilotLLMAPIKey, c.LLMAPIKey) || envKeyMissing(c.SupportLLMAPIKey, c.LLMAPIKey) {
-		return errors.New("set GEMINI_API_KEY, LLM_API_KEY, or a key for each LLM route")
-	}
-	return nil
-}
-
-func envKeyMissing(routeKey, sharedKey string) bool {
-	return strings.TrimSpace(routeKey) == "" && strings.TrimSpace(sharedKey) == ""
-}
-
 func envOr(name, fallback string) string {
 	if value := strings.TrimSpace(os.Getenv(name)); value != "" {
 		return value

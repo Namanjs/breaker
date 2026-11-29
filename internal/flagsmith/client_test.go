@@ -181,12 +181,16 @@ func TestWaitForEdgeSync(t *testing.T) {
 	defer server.Close()
 	client := NewEdgeClient(server.URL, "server-key")
 
-	raw, doc, err := client.WaitForEdgeSync(t.Context(), "2026-11-25T10:00:00Z", 2*time.Second)
+	raw, doc, err := client.waitForDocument(t.Context(), 2*time.Second, func(doc *EnvironmentDocument) bool {
+		return doc.UpdatedAt == "2026-11-25T10:00:01Z"
+	})
 	requireOK(t, err)
 	if len(raw) == 0 || doc.UpdatedAt != "2026-11-25T10:00:01Z" {
 		t.Fatal("Edge polling did not return the changed document")
 	}
-	_, latest, err := client.WaitForEdgeSync(t.Context(), doc.UpdatedAt, 50*time.Millisecond)
+	_, latest, err := client.waitForDocument(t.Context(), 50*time.Millisecond, func(doc *EnvironmentDocument) bool {
+		return false
+	})
 	if !errors.Is(err, ErrEdgeSyncTimeout) || latest == nil || latest.UpdatedAt != doc.UpdatedAt {
 		t.Fatalf("expected latest document and timeout, got %+v, %v", latest, err)
 	}

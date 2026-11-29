@@ -357,14 +357,6 @@ func (s *Store) DeleteLiveRuns(ctx context.Context) error {
 
 var ErrReviewNotPending = errors.New("policy review is not pending")
 
-func (s *Store) DeletePolicyDeployments(ctx context.Context) error {
-	if _, err := s.executor().Exec(ctx, "UPDATE policy_reviews SET deployment_id = NULL WHERE deployment_id IS NOT NULL"); err != nil {
-		return err
-	}
-	_, err := s.executor().Exec(ctx, "DELETE FROM policy_deployments")
-	return err
-}
-
 func (s *Store) InsertPolicyDeployment(ctx context.Context, deployment PolicyDeployment) (int64, error) {
 	approvalMode := deployment.ApprovalMode
 	if approvalMode == "" {
@@ -506,24 +498,6 @@ func (s *Store) AbortPublishingDeployment(ctx context.Context, deploymentID, rev
 	return nil
 }
 
-func (s *Store) MarkPolicyReviewApproved(ctx context.Context, reviewID, deploymentID int64, reviewedBy string) error {
-	var reviewer *string
-	if reviewedBy != "" {
-		reviewer = &reviewedBy
-	}
-	result, err := s.executor().Exec(ctx, `
-		UPDATE policy_reviews
-		SET status = 'approved', deployment_id = $2, reviewed_by = $3, decided_at = NOW()
-		WHERE id = $1 AND status = 'pending'`, reviewID, deploymentID, reviewer)
-	if err != nil {
-		return err
-	}
-	if result.RowsAffected() == 0 {
-		return s.reviewTransitionError(ctx, reviewID)
-	}
-	return nil
-}
-
 func (s *Store) MarkPolicyReviewSuperseded(ctx context.Context, reviewID, replacementReviewID int64) error {
 	result, err := s.executor().Exec(ctx, `
 		UPDATE policy_reviews
@@ -545,17 +519,6 @@ func (s *Store) reviewTransitionError(ctx context.Context, reviewID int64) error
 		return err
 	}
 	return ErrReviewNotPending
-}
-
-func (s *Store) DeletePolicyReviews(ctx context.Context) error {
-	if _, err := s.executor().Exec(ctx, "UPDATE policy_deployments SET review_id = NULL WHERE review_id IS NOT NULL"); err != nil {
-		return err
-	}
-	if _, err := s.executor().Exec(ctx, "UPDATE policy_reviews SET superseded_by_review_id = NULL WHERE superseded_by_review_id IS NOT NULL"); err != nil {
-		return err
-	}
-	_, err := s.executor().Exec(ctx, "DELETE FROM policy_reviews")
-	return err
 }
 
 // WithTx executes fn inside a database transaction.

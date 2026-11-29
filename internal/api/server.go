@@ -236,7 +236,7 @@ func (s *Server) replayInputs(w http.ResponseWriter, ctx context.Context) ([]byt
 		fail(w, http.StatusInternalServerError, "traces unavailable")
 		return nil, nil, nil
 	}
-	return raw, doc, boundReplayRuns(runs, db.MaxReplayCalls)
+	return raw, doc, nonEmptyRuns(runs)
 }
 
 func (s *Server) replayFrozenInputs(w http.ResponseWriter, ctx context.Context, callIDs []int64) ([]byte, *flagsmith.EnvironmentDocument, []db.RunWithCalls) {
@@ -253,26 +253,14 @@ func (s *Server) replayFrozenInputs(w http.ResponseWriter, ctx context.Context, 
 	return raw, doc, runs
 }
 
-func boundReplayRuns(runs []db.RunWithCalls, maxCalls int) []db.RunWithCalls {
-	if maxCalls <= 0 {
-		return runs
-	}
-	bounded := make([]db.RunWithCalls, 0, len(runs))
-	remaining := maxCalls
+func nonEmptyRuns(runs []db.RunWithCalls) []db.RunWithCalls {
+	filtered := make([]db.RunWithCalls, 0, len(runs))
 	for _, run := range runs {
-		if len(run.Calls) == 0 {
-			continue
+		if len(run.Calls) > 0 {
+			filtered = append(filtered, run)
 		}
-		if remaining == 0 {
-			break
-		}
-		if len(run.Calls) > remaining {
-			run.Calls = append([]db.ToolCall(nil), run.Calls[:remaining]...)
-		}
-		bounded = append(bounded, run)
-		remaining -= len(run.Calls)
 	}
-	return bounded
+	return filtered
 }
 
 func (s *Server) simulateWithInputs(w http.ResponseWriter, ctx context.Context, ops []flagsmith.PolicyOp) ([]byte, *flagsmith.EnvironmentDocument, []db.RunWithCalls, *flagsmith.DryRunReport) {

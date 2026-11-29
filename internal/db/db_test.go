@@ -285,27 +285,62 @@ func TestStore(t *testing.T) {
 		if superseded.Status != "superseded" || superseded.SupersededByReviewID == nil || *superseded.SupersededByReviewID != rev2ID || superseded.DecidedAt == nil {
 			t.Fatalf("superseded review mismatch: %+v", superseded)
 		}
-		// Immutable: superseded review cannot be approved or superseded again.
-		if err := store.MarkPolicyReviewApproved(ctx, rev1ID, 1, "alice@ops"); !errors.Is(err, ErrReviewNotPending) {
-			t.Fatalf("approving superseded review returned %v, want ErrReviewNotPending", err)
+		// Immutable: superseded review cannot be published or superseded again.
+		if err := store.MarkPolicyReviewPublishing(ctx, rev1ID, 1, "alice@ops"); !errors.Is(err, ErrReviewNotPending) {
+			t.Fatalf("publishing superseded review returned %v, want ErrReviewNotPending", err)
 		}
 
-		// Approve rev2 and link to a deployment.
-		dep := PolicyDeployment{
+		// Aborted publish attempt transitions deployment to failed and restores review to pending.
+		abortDep := PolicyDeployment{
 			Prompt:             rev2.Prompt,
 			Summary:            rev2.Summary,
 			Rationale:          rev2.Rationale,
 			OpsJSON:            rev2.OpsJSON,
 			BeforeSnapshotJSON: json.RawMessage(`[]`),
 			WhatIfSummaryJSON:  rev2.ReportJSON,
-			Status:             "applied",
+			Status:             "publishing",
 			ApprovalMode:       "human_approved",
 			ReviewID:           &rev2ID,
 			ApprovedBy:         "naman@ops",
 		}
+		abortDepID, err := store.InsertPolicyDeployment(ctx, abortDep)
+		requireOK(t, err)
+		requireOK(t, store.MarkPolicyReviewPublishing(ctx, rev2ID, abortDepID, "naman@ops"))
+
+		publishingRev, err := store.GetPolicyReview(ctx, rev2ID)
+		requireOK(t, err)
+		if publishingRev.Status != "publishing" || publishingRev.DeploymentID == nil || *publishingRev.DeploymentID != abortDepID ||
+			publishingRev.ReviewedBy == nil || *publishingRev.ReviewedBy != "naman@ops" {
+			t.Fatalf("publishing review mismatch: %+v", publishingRev)
+		}
+
+		requireOK(t, store.AbortPublishingDeployment(ctx, abortDepID, rev2ID))
+		abortedDep, err := store.GetPolicyDeployment(ctx, abortDepID)
+		requireOK(t, err)
+		if abortedDep.Status != "failed" {
+			t.Fatalf("aborted deployment status = %q, want failed", abortedDep.Status)
+		}
+		restoredRev, err := store.GetPolicyReview(ctx, rev2ID)
+		requireOK(t, err)
+		if restoredRev.Status != "pending" || restoredRev.DeploymentID != nil || restoredRev.ReviewedBy != nil {
+			t.Fatalf("restored review mismatch after abort: %+v", restoredRev)
+		}
+
+		// Publish and finalize rev2 via the production two-phase lifecycle.
+		dep := abortDep
 		depID, err := store.InsertPolicyDeployment(ctx, dep)
 		requireOK(t, err)
-		requireOK(t, store.MarkPolicyReviewApproved(ctx, rev2ID, depID, "naman@ops"))
+		requireOK(t, store.MarkPolicyReviewPublishing(ctx, rev2ID, depID, "naman@ops"))
+
+		publishedAt := time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)
+		requireOK(t, store.FinalizePublishingDeployment(
+			ctx, depID, rev2ID,
+			json.RawMessage(`[{"type":"set_environment_default","feature_name":"policy_transfer_funds"}]`),
+			json.RawMessage(`{"id":17,"api_key":"k"}`),
+			"rev-final-1",
+			"naman@ops",
+			publishedAt,
+		))
 
 		approved, err := store.GetPolicyReview(ctx, rev2ID)
 		requireOK(t, err)
@@ -315,24 +350,20 @@ func TestStore(t *testing.T) {
 		}
 		gotDep, err := store.GetPolicyDeployment(ctx, depID)
 		requireOK(t, err)
-		if gotDep.ReviewID == nil || *gotDep.ReviewID != rev2ID || gotDep.ApprovedBy != "naman@ops" {
+		if gotDep.Status != "applied" || gotDep.ReviewID == nil || *gotDep.ReviewID != rev2ID ||
+			gotDep.ApprovedBy != "naman@ops" || gotDep.EffectivePolicyRevision != "rev-final-1" ||
+			gotDep.PublishedAt == nil || !gotDep.PublishedAt.Equal(publishedAt) {
 			t.Fatalf("linked deployment mismatch: %+v", gotDep)
 		}
-		// Immutable: approved review cannot be superseded or re-approved.
+		// Immutable: approved review cannot be superseded or re-published.
 		if err := store.MarkPolicyReviewSuperseded(ctx, rev2ID, rev1ID); !errors.Is(err, ErrReviewNotPending) {
 			t.Fatalf("superseding approved review returned %v, want ErrReviewNotPending", err)
 		}
-		if err := store.MarkPolicyReviewApproved(ctx, 9999999, depID, "bob@ops"); !errors.Is(err, pgx.ErrNoRows) {
-			t.Fatalf("approving missing review returned %v, want pgx.ErrNoRows", err)
+		if err := store.MarkPolicyReviewPublishing(ctx, rev2ID, depID, "naman@ops"); !errors.Is(err, ErrReviewNotPending) {
+			t.Fatalf("re-publishing approved review returned %v, want ErrReviewNotPending", err)
 		}
-
-		// Clean deletion with circular FK links.
-		requireOK(t, store.DeletePolicyReviews(ctx))
-		requireOK(t, store.DeletePolicyDeployments(ctx))
-		remaining, err := store.ListPolicyReviews(ctx)
-		requireOK(t, err)
-		if len(remaining) != 0 {
-			t.Fatalf("expected 0 reviews after DeletePolicyReviews, got %+v", remaining)
+		if err := store.MarkPolicyReviewPublishing(ctx, 9999999, depID, "bob@ops"); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("publishing missing review returned %v, want pgx.ErrNoRows", err)
 		}
 	})
 
