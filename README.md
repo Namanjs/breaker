@@ -2,6 +2,8 @@
 
 **Circuit breakers for AI agents — MCP guardrail gateway powered by Flagsmith.**
 
+**Live Demo:** https://breaker-rose.vercel.app · **Demo Video:** https://youtu.be/74zCdGHpOf0
+
 [![Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
 [![Flagsmith Go SDK v5](https://img.shields.io/badge/Flagsmith-Go%20SDK%20v5-6633FF?style=flat-square)](https://www.flagsmith.com/)
 [![MCP Streamable HTTP](https://img.shields.io/badge/MCP-Streamable%20HTTP-111111?style=flat-square)](https://modelcontextprotocol.io/)
