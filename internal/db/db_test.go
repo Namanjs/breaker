@@ -42,7 +42,7 @@ func TestNewRedactsInvalidDatabaseURL(t *testing.T) {
 	}
 }
 
-func TestStore(t *testing.T) {
+func isolatedStore(t *testing.T) (*Store, context.Context) {
 	databaseURL := os.Getenv("DATABASE_URL")
 	explicitURL := databaseURL != ""
 	if !explicitURL {
@@ -64,7 +64,7 @@ func TestStore(t *testing.T) {
 	t.Cleanup(base.Close)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	schemaName := "breaker_test_" + rand.Text()
 	schemaIdentifier := pgx.Identifier{schemaName}.Sanitize()
 	_, err = base.pool.Exec(ctx, "CREATE SCHEMA "+schemaIdentifier)
@@ -83,13 +83,19 @@ func TestStore(t *testing.T) {
 	requireOK(t, err)
 	store := &Store{pool: pool}
 	t.Cleanup(store.Close)
+	requireOK(t, store.Migrate(ctx))
+	return store, ctx
+}
 
+func TestStore(t *testing.T) {
 	t.Run("migration is idempotent", func(t *testing.T) {
+		store, ctx := isolatedStore(t)
 		requireOK(t, store.Migrate(ctx))
 		requireOK(t, store.Migrate(ctx))
 	})
 
 	t.Run("ops records", func(t *testing.T) {
+		store, ctx := isolatedStore(t)
 		order := OpsRecord{RecordID: "order-1", Kind: "account", Env: "prod", OwnerName: "Test Customer", Tier: "vip",
 			Title: "Test Item", Amount: 0.30, Status: "paid"}
 		requireOK(t, store.InsertRecordIfMissing(ctx, order))
@@ -133,6 +139,7 @@ func TestStore(t *testing.T) {
 	})
 
 	t.Run("runs and tool calls", func(t *testing.T) {
+		store, ctx := isolatedStore(t)
 		run := AgentRun{RunID: "run-1", Source: "live", TaskID: "ticket-1", RecordID: "order-1",
 			Tier: "vip", RequestMessage: "Inspect the record", Status: "running"}
 		requireOK(t, store.UpsertAgentRun(ctx, run))
@@ -202,6 +209,8 @@ func TestStore(t *testing.T) {
 	})
 
 	t.Run("migration upgrades legacy schema and enforces source isolation", func(t *testing.T) {
+		store, ctx := isolatedStore(t)
+		requireOK(t, store.UpsertAgentRun(ctx, AgentRun{RunID: "run-2", Source: "seeded", Status: "completed"}))
 		_, err := store.executor().Exec(ctx, `ALTER TABLE agent_runs DROP CONSTRAINT agent_runs_source_valid;
 			ALTER TABLE agent_runs ADD CONSTRAINT agent_runs_source_check CHECK (source IN ('seeded','live'));
 			ALTER TABLE tool_calls DROP COLUMN dependency_kind, DROP COLUMN depends_on_step, DROP COLUMN policy_revision;
@@ -236,6 +245,7 @@ func TestStore(t *testing.T) {
 	})
 
 	t.Run("policy deployments", func(t *testing.T) {
+		store, ctx := isolatedStore(t)
 		deployment := PolicyDeployment{Prompt: "Limit transfers", Summary: "Transfer guard", Rationale: "Test policy",
 			OpsJSON: json.RawMessage("[]"), BeforeSnapshotJSON: json.RawMessage("{}"),
 			WhatIfSummaryJSON: json.RawMessage("{}"), Status: "applied"}
@@ -271,6 +281,7 @@ func TestStore(t *testing.T) {
 	})
 
 	t.Run("policy reviews lifecycle and deployment linkage", func(t *testing.T) {
+		store, ctx := isolatedStore(t)
 		rev1 := PolicyReview{
 			Prompt:              "Cap standard transfers at $50",
 			Summary:             "Standard cap $50",
@@ -397,9 +408,7 @@ func TestStore(t *testing.T) {
 	})
 
 	t.Run("ListRunsByCallIDs freezes exact calls across new runs and new steps", func(t *testing.T) {
-		deleteLiveRuns(t, ctx, store)
-		requireOK(t, store.DeleteSeededRuns(ctx))
-
+		store, ctx := isolatedStore(t)
 		t1 := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
 		t2 := t1.Add(time.Minute)
 		t3 := t2.Add(time.Minute)
@@ -461,9 +470,7 @@ func TestStore(t *testing.T) {
 	})
 
 	t.Run("policy revision attribution and ListLiveCallsByRevisionSince", func(t *testing.T) {
-		deleteLiveRuns(t, ctx, store)
-		requireOK(t, store.DeleteSeededRuns(ctx))
-
+		store, ctx := isolatedStore(t)
 		t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 		t1 := t0.Add(1 * time.Minute)
 		t2 := t0.Add(2 * time.Minute)

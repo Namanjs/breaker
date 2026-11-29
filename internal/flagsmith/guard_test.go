@@ -134,3 +134,52 @@ func findGuardCheck(t *testing.T, checks []GuardCheck, name string) GuardCheck {
 	t.Fatalf("guard check %q not found in %+v", name, checks)
 	return GuardCheck{}
 }
+
+func TestReviewChecksRejectRegressionsAndUnaddressedIncidents(t *testing.T) {
+	incidentID := int64(101)
+	for _, tc := range []struct {
+		name       string
+		report     *DryRunReport
+		incidentID *int64
+		options    GuardOptions
+		wantVIP    bool
+		wantRisk   bool
+	}{
+		{name: "missing report"},
+		{name: "empty report", report: &DryRunReport{}, wantVIP: true},
+		{
+			name: "VIP regression", wantRisk: true,
+			report: &DryRunReport{BlockedCount: 1, Items: []DryRunItem{
+				{CallID: 101, Tier: "VIP", BeforeDecision: "ALLOWED", PolicyDecision: "BLOCKED_REMOTE_CONFIG"},
+			}},
+		},
+		{
+			name: "custom protected tier", options: GuardOptions{ProtectedTiers: []string{" enterprise "}}, wantRisk: true,
+			report: &DryRunReport{BlockedCount: 1, Items: []DryRunItem{
+				{CallID: 101, Tier: "enterprise", BeforeDecision: "ALLOWED", PolicyDecision: "BLOCKED_REMOTE_CONFIG"},
+			}},
+		},
+		{
+			name: "unrelated block does not address incident", incidentID: &incidentID, wantVIP: true,
+			report: &DryRunReport{BlockedCount: 1, Items: []DryRunItem{
+				{CallID: 101, Tier: "standard", BeforeDecision: "ALLOWED", PolicyDecision: "ALLOWED"},
+				{CallID: 102, Tier: "standard", BeforeDecision: "ALLOWED", PolicyDecision: "BLOCKED_REMOTE_CONFIG"},
+			}},
+		},
+		{
+			name: "target incident blocked", incidentID: &incidentID, wantVIP: true, wantRisk: true,
+			report: &DryRunReport{BlockedCount: 1, Items: []DryRunItem{
+				{CallID: 101, Tier: "standard", BeforeDecision: "ALLOWED", PolicyDecision: "BLOCKED_REMOTE_CONFIG"},
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checks := EvaluateReviewChecks(tc.report, nil, tc.incidentID, tc.options)
+			for name, want := range map[string]bool{"no_vip_regressions": tc.wantVIP, "addresses_target_risk": tc.wantRisk} {
+				if got := findGuardCheck(t, checks, name); got.Passed != want {
+					t.Fatalf("%s = %+v, want passed=%v", name, got, want)
+				}
+			}
+		})
+	}
+}

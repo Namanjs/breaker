@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,7 +34,7 @@ func TestNotifyServerToolsAndLog(t *testing.T) {
 	defer func() {
 		_ = session.Close()
 		cancel()
-		if runErr := <-errCh; runErr != nil && ctx.Err() == nil {
+		if runErr := <-errCh; runErr != nil && !errors.Is(runErr, context.Canceled) {
 			t.Fatalf("server run: %v", runErr)
 		}
 	}()

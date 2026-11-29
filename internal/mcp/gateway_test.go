@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -448,6 +449,46 @@ func TestGenericHeaderTraits(t *testing.T) {
 		traits["agent_id"] != "finance-bot" || traits["account_tier"] != nil || received == nil ||
 		(*received)["region"] != "eu-west" {
 		t.Fatalf("generic traits = %v, sent to Edge = %v", traits, received)
+	}
+}
+
+func TestGatewayHostHeaderProtection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	for _, tc := range []struct {
+		name, bindHost, requestHost string
+		wantStatus                  int
+	}{
+		{"public bind accepts proxy host", "0.0.0.0", "breaker-api.onrender.com", http.StatusOK},
+		{"loopback rejects public host", "127.0.0.1", "breaker-api.onrender.com", http.StatusForbidden},
+		{"loopback accepts localhost", "127.0.0.1", "localhost", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gateway, err := NewGateway(ctx, config.Config{
+				Host: tc.bindHost, UpstreamCmd: strconv.Quote(os.Args[0]) + ` store-mcp "generic upstream"`,
+			}, nil, nil, HeaderAndArgResolver{}, nil)
+			requireOK(t, err)
+			t.Cleanup(func() { requireOK(t, gateway.Close()) })
+			server := httptest.NewServer(gateway.HTTPHandler())
+			t.Cleanup(server.Close)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, strings.NewReader(
+				`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"host-test","version":"1"}}}`))
+			requireOK(t, err)
+			req.Host = tc.requestHost
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			response, err := server.Client().Do(req)
+			requireOK(t, err)
+			defer response.Body.Close()
+			body, err := io.ReadAll(response.Body)
+			requireOK(t, err)
+			if response.StatusCode != tc.wantStatus {
+				t.Fatalf("initialize with bind %q and Host %q returned %d, want %d: %s", tc.bindHost, tc.requestHost, response.StatusCode, tc.wantStatus, body)
+			}
+			if tc.wantStatus == http.StatusOK && !strings.Contains(string(body), `"serverInfo":{"name":"breaker"`) {
+				t.Fatalf("expected Breaker initialization response, got %s", body)
+			}
+		})
 	}
 }
 

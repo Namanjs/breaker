@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1311,6 +1312,77 @@ func TestExternalDemoTwoPersonCLI(t *testing.T) {
 	}
 	if got := len(readJSONLLog(t, infraLog)); got != infraCountBeforeDrift {
 		t.Fatalf("demo verify executed upstream tool calls after drift: before=%d after=%d", infraCountBeforeDrift, got)
+	}
+}
+
+func TestPublishResponseFailurePreservesRecoveryState(t *testing.T) {
+	store := isolatedStore(t)
+	mock := newExternalMockFlagsmith(t)
+	edge := flagsmith.NewEdgeClient(mock.URL(), "fixture-server")
+	var failedWrite atomic.Bool
+	management := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && !failedWrite.Swap(true) {
+			attempts, err := store.ListPolicyDeployments(r.Context())
+			if err != nil || len(attempts) != 1 || attempts[0].Status != "publishing" ||
+				len(attempts[0].BeforeSnapshotJSON) == 0 || len(attempts[0].BaselineEnvJSON) == 0 || len(attempts[0].ExpectedEnvJSON) == 0 {
+				t.Errorf("remote write started without durable recovery state: attempts=%+v, err=%v", attempts, err)
+			}
+			// The write lands, but the caller cannot tell whether it succeeded.
+			applied := httptest.NewRecorder()
+			mock.server.Config.Handler.ServeHTTP(applied, r)
+			if applied.Code != http.StatusNoContent {
+				t.Errorf("mock remote write returned %d: %s", applied.Code, applied.Body)
+			}
+			http.Error(w, "publish response lost", http.StatusServiceUnavailable)
+			return
+		}
+		mock.server.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(management.Close)
+	broker := NewSSEBroker()
+	t.Cleanup(broker.Close)
+	handler := (&Server{
+		Store: store, Edge: edge, Broker: broker, Gateway: http.NotFoundHandler(),
+		Management: flagsmith.NewManagementClient(management.URL, "fixture-org", edge),
+	}).Handler()
+
+	var created struct{ Review db.PolicyReview }
+	request(t, handler, http.MethodPost, "/api/reviews",
+		`{"ops":[{"type":"set_environment_default","feature_name":"policy_purge_cache","enabled":true,"remote_config":{"blocked_envs":["prod"],"fallback_message":"Escalate prod purges."}}]}`,
+		http.StatusOK, &created)
+	var failure struct {
+		Code         string `json:"code"`
+		DeploymentID int64  `json:"deployment_id"`
+		ReviewID     int64  `json:"review_id"`
+	}
+	request(t, handler, http.MethodPost, fmt.Sprintf("/api/reviews/%d/approve", created.Review.ID), "{}", http.StatusBadGateway, &failure)
+	if !failedWrite.Load() || failure.Code != "PUBLISH_INCOMPLETE" || failure.DeploymentID == 0 || failure.ReviewID != created.Review.ID ||
+		!mock.flagState(t, "policy_purge_cache").Enabled {
+		t.Fatalf("expected incomplete publish after landed remote write, got %+v", failure)
+	}
+	attempt, err := store.GetPolicyDeployment(t.Context(), failure.DeploymentID)
+	requireOK(t, err)
+	review, err := store.GetPolicyReview(t.Context(), created.Review.ID)
+	requireOK(t, err)
+	if attempt.Status != "publishing" || attempt.ReviewID == nil || *attempt.ReviewID != review.ID ||
+		review.Status != "publishing" || review.DeploymentID == nil || *review.DeploymentID != attempt.ID {
+		t.Fatalf("failed response lost pending recovery linkage: attempt=%+v, review=%+v", attempt, review)
+	}
+
+	writesBefore := mock.writeCount()
+	var reconciled struct {
+		Outcome    string              `json:"outcome"`
+		Deployment db.PolicyDeployment `json:"deployment"`
+		Review     db.PolicyReview     `json:"review"`
+	}
+	request(t, handler, http.MethodPost, fmt.Sprintf("/api/deployments/%d/reconcile", attempt.ID), "{}", http.StatusOK, &reconciled)
+	if reconciled.Outcome != "reconciled_applied" || reconciled.Deployment.Status != "applied" ||
+		reconciled.Review.Status != "approved" || reconciled.Deployment.EffectivePolicyRevision == "" || mock.writeCount() != writesBefore {
+		t.Fatalf("reconciliation failed or repeated the remote write: %+v", reconciled)
+	}
+	request(t, handler, http.MethodPost, fmt.Sprintf("/api/policies/%d/revert", attempt.ID), "{}", http.StatusOK, nil)
+	if mock.flagState(t, "policy_purge_cache").Enabled {
+		t.Fatal("rollback after failed publish response did not restore the saved baseline")
 	}
 }
 
